@@ -116,6 +116,8 @@ const FPlannedEdgeRoute* FindPlannedRoute(const FLayoutPlan& Plan, const FString
 												{ return Route.Edge.Value.Equals(Key, ESearchCase::CaseSensitive); });
 }
 
+FGraphSnapshot UsePlanAsAuthoredSnapshot(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan);
+
 bool NearlyEqual(const FVector2D& A, const FVector2D& B) { return A.Equals(B, PositionTolerance); }
 
 bool IsFinite(const FVector2D& Value) { return FMath::IsFinite(Value.X) && FMath::IsFinite(Value.Y); }
@@ -625,14 +627,18 @@ bool FK2LayoutScopedBranchSpacingTest::RunTest(const FString& Parameters)
 	Snapshot.Nodes.Add(MoveTemp(OrdinarySourceB));
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("OrdinaryTargetA"), 20.0, 20.0, FVector2D{ 100.0, 60.0 }));
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("OrdinaryTargetB"), 20.0, 20.0, FVector2D{ 100.0, 60.0 }));
+	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("OrdinaryMerge"), 20.0, 20.0, FVector2D{ 100.0, 60.0 }));
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
 		TEXT("Ordinary-A"), TEXT("OrdinarySourceA"), TEXT("ExecOut"), TEXT("OrdinaryTargetA"), TEXT("ExecIn")
 	));
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
 		TEXT("Ordinary-B"), TEXT("OrdinarySourceB"), TEXT("ExecOut"), TEXT("OrdinaryTargetB"), TEXT("ExecIn")
 	));
-	Snapshot.DataEdges.Add(MakeDataEdge(
-		TEXT("Ordinary-Component-Link"), TEXT("OrdinarySourceA"), TEXT("ValueOut"), TEXT("OrdinarySourceB"), TEXT("ValueIn")
+	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
+		TEXT("Ordinary-A-Merge"), TEXT("OrdinaryTargetA"), TEXT("ExecOut"), TEXT("OrdinaryMerge"), TEXT("ExecIn")
+	));
+	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
+		TEXT("Ordinary-B-Merge"), TEXT("OrdinaryTargetB"), TEXT("ExecOut"), TEXT("OrdinaryMerge"), TEXT("ExecIn")
 	));
 
 	FLayoutSettings Settings;
@@ -964,7 +970,6 @@ bool FK2LayoutDisconnectedComponentPackingTest::RunTest(const FString& Parameter
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(TEXT("B0-B1"), TEXT("B0"), TEXT("ExecOut"), TEXT("B1"), TEXT("ExecIn")));
 
 	FLayoutSettings Settings;
-	Settings.ComponentRowWidth = 16384.0;
 	Settings.ComponentSpacing = FVector2D{ 320.0, 224.0 };
 	const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
 	TestEqual(TEXT("two components were found"), Plan.Statistics.ComponentCount, 2);
@@ -981,11 +986,15 @@ bool FK2LayoutDisconnectedComponentPackingTest::RunTest(const FString& Parameter
 	TestEqual(TEXT("A nodes share a component"), A0->ComponentIndex, A1->ComponentIndex);
 	TestEqual(TEXT("B nodes share a component"), B0->ComponentIndex, B1->ComponentIndex);
 	TestNotEqual(TEXT("disconnected chains have distinct components"), A0->ComponentIndex, B0->ComponentIndex);
-	const double ARight = FMath::Max(A0->Position.X, A1->Position.X) + 128.0;
-	const double BLeft = FMath::Min(B0->Position.X, B1->Position.X);
+	const double ABottom = FMath::Max(A0->Position.Y, A1->Position.Y) + 80.0;
+	const double BTop = FMath::Min(B0->Position.Y, B1->Position.Y);
+	const double SnappedVerticalGap = 256.0;
 	TestTrue(
-		TEXT("components are packed without overlap and with configured spacing"),
-		ARight + Settings.ComponentSpacing.X <= BLeft + PositionTolerance
+		TEXT("components share one root column"), FMath::IsNearlyEqual(A0->Position.X, B0->Position.X, PositionTolerance)
+	);
+	TestTrue(
+		TEXT("components are stacked without overlap and with major-grid-aligned spacing"),
+		ABottom + SnappedVerticalGap <= BTop + PositionTolerance
 	);
 	return true;
 }
@@ -1047,6 +1056,23 @@ FLayoutSettings MakePreserveAuthoredSettings()
 	return Settings;
 }
 
+FLayoutSettings MakeCanonicalReflowSettings()
+{
+	FLayoutSettings Settings;
+	Settings.LayoutMode = ELayoutMode::Reflow;
+	Settings.LayoutCellSize = 50.0;
+	Settings.HorizontalSpacing = 50.0;
+	Settings.VerticalSpacing = 50.0;
+	Settings.BranchSpacing = 50.0;
+	Settings.PureNodeHorizontalSpacing = 50.0;
+	Settings.PureNodeVerticalSpacing = 50.0;
+	Settings.CollisionClearance = 0.0;
+	Settings.ComponentSpacing = FVector2D{ 50.0, 200.0 };
+	Settings.GridPolicy = EGridPolicy::HybridExecution;
+	Settings.GridSize = FVector2D{ 16.0, 16.0 };
+	return Settings;
+}
+
 FGraphSnapshot MakePreservedEventIslandsGraph(const bool bAddCrossIslandDataEdge)
 {
 	FGraphSnapshot Snapshot;
@@ -1073,6 +1099,121 @@ FGraphSnapshot MakePreservedEventIslandsGraph(const bool bAddCrossIslandDataEdge
 		));
 	}
 	return Snapshot;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutCanonicalReflowSubsectionsTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.CanonicalReflow.VerticalSubsectionsAndMajorGrid",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutCanonicalReflowSubsectionsTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FGraphSnapshot Snapshot;
+	FNodeSnapshot UpperRoot = MakeExecutionNode(TEXT("UpperRoot"), 24.0, 36.0, FVector2D{ 130.0, 80.0 });
+	UpperRoot.Ports.Add(MakePort(TEXT("SharedOut"), EPortDirection::Output, EPortKind::Data, 60.0));
+	Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(UpperRoot), FVector2D{ 700.0, 300.0 }));
+	FNodeSnapshot UpperTail = MakeExecutionNode(TEXT("UpperTail"), 20.0, 28.0, FVector2D{ 220.0, 120.0 });
+	UpperTail.Ports.Add(MakePort(TEXT("ValueIn"), EPortDirection::Input, EPortKind::Data, 72.0));
+	Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(UpperTail), FVector2D{ 1100.0, 300.0 }));
+	Snapshot.Nodes.Add(WithOriginalPosition(
+		MakePureProvider(TEXT("UpperProvider"), 20.0, FVector2D{ 170.0, 70.0 }), FVector2D{ 850.0, 100.0 }
+	));
+
+	FNodeSnapshot LowerRoot = MakeExecutionNode(TEXT("LowerRoot"), 24.0, 36.0, FVector2D{ 150.0, 90.0 });
+	LowerRoot.Ports.Add(MakePort(TEXT("SharedIn"), EPortDirection::Input, EPortKind::Data, 64.0));
+	Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(LowerRoot), FVector2D{ 720.0, 900.0 }));
+	Snapshot.Nodes.Add(WithOriginalPosition(
+		MakeExecutionNode(TEXT("LowerTail"), 20.0, 28.0, FVector2D{ 140.0, 100.0 }), FVector2D{ 1100.0, 900.0 }
+	));
+	Snapshot.Nodes.Add(WithOriginalPosition(
+		MakePureProvider(TEXT("LoosePure"), 20.0, FVector2D{ 120.0, 60.0 }), FVector2D{ 100.0, -400.0 }
+	));
+
+	Snapshot.ExecutionEdges.Add(
+		MakeExecutionEdge(TEXT("Upper.Execution"), TEXT("UpperRoot"), TEXT("ExecOut"), TEXT("UpperTail"), TEXT("ExecIn"))
+	);
+	Snapshot.ExecutionEdges.Add(
+		MakeExecutionEdge(TEXT("Lower.Execution"), TEXT("LowerRoot"), TEXT("ExecOut"), TEXT("LowerTail"), TEXT("ExecIn"))
+	);
+	Snapshot.DataEdges.Add(
+		MakeDataEdge(TEXT("Upper.Provider"), TEXT("UpperProvider"), TEXT("ValueOut"), TEXT("UpperTail"), TEXT("ValueIn"))
+	);
+	Snapshot.DataEdges.Add(
+		MakeDataEdge(TEXT("Cross.Subsection"), TEXT("UpperRoot"), TEXT("SharedOut"), TEXT("LowerRoot"), TEXT("SharedIn"))
+	);
+
+	const FLayoutSettings Settings = MakeCanonicalReflowSettings();
+	const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
+	const FPlannedNodePosition* UpperRootPlan = FindPlannedNode(Plan, TEXT("UpperRoot"));
+	const FPlannedNodePosition* UpperTailPlan = FindPlannedNode(Plan, TEXT("UpperTail"));
+	const FPlannedNodePosition* UpperProviderPlan = FindPlannedNode(Plan, TEXT("UpperProvider"));
+	const FPlannedNodePosition* LowerRootPlan = FindPlannedNode(Plan, TEXT("LowerRoot"));
+	const FPlannedNodePosition* LowerTailPlan = FindPlannedNode(Plan, TEXT("LowerTail"));
+	const FPlannedNodePosition* LoosePurePlan = FindPlannedNode(Plan, TEXT("LoosePure"));
+	if (UpperRootPlan == nullptr || UpperTailPlan == nullptr || UpperProviderPlan == nullptr || LowerRootPlan == nullptr
+		|| LowerTailPlan == nullptr || LoosePurePlan == nullptr)
+	{
+		AddError(TEXT("canonical reflow omitted a required node"));
+		return false;
+	}
+
+	TestFalse(TEXT("canonical reflow graph is valid"), Plan.HasErrors());
+	TestEqual(
+		TEXT("cross-subsection data stays separate and a loose pure island remains independent"),
+		Plan.Statistics.ComponentCount,
+		3
+	);
+	TestTrue(TEXT("first execution root is local origin"), NearlyEqual(UpperRootPlan->Position, FVector2D::ZeroVector));
+	TestTrue(
+		TEXT("execution roots share one document column"),
+		FMath::IsNearlyEqual(UpperRootPlan->Position.X, LowerRootPlan->Position.X, PositionTolerance)
+	);
+	TestTrue(TEXT("later execution roots use the four-cell cadence"), IsOnGrid(LowerRootPlan->Position.Y, 200.0));
+	TestTrue(
+		TEXT("a loose data-only island authored above the document is packed after execution subsections"),
+		LoosePurePlan->Position.Y > LowerRootPlan->Position.Y
+	);
+
+	double UpperBoundsBottom = -DBL_MAX;
+	double LowerBoundsTop = DBL_MAX;
+	for (const FPlannedNodePosition& Node : Plan.Nodes)
+	{
+		const FNodeSnapshot* SnapshotNode = FindSnapshotNode(Snapshot, *Node.Node.Value);
+		if (SnapshotNode == nullptr) { continue; }
+		if (Node.ComponentIndex == UpperRootPlan->ComponentIndex)
+		{
+			UpperBoundsBottom = FMath::Max(UpperBoundsBottom, Node.Position.Y + SnapshotNode->Size.Y);
+		}
+		if (Node.ComponentIndex == LowerRootPlan->ComponentIndex)
+		{
+			LowerBoundsTop = FMath::Min(LowerBoundsTop, Node.Position.Y);
+		}
+	}
+	TestTrue(
+		TEXT("complete subsection bounds retain a four-cell vertical gutter"),
+		LowerBoundsTop + PositionTolerance >= UpperBoundsBottom + 200.0
+	);
+	TestTrue(TEXT("execution columns use the major grid"), IsOnGrid(UpperTailPlan->Position.X, 50.0));
+	TestTrue(TEXT("provider columns use the major grid"), IsOnGrid(UpperProviderPlan->Position.X, 50.0));
+	TestTrue(
+		TEXT("widest prior node leaves at least one cell before the next execution column"),
+		UpperTailPlan->Position.X + PositionTolerance >= UpperRootPlan->Position.X + 130.0 + 50.0
+	);
+	TestTrue(
+		TEXT("primary upper execution pins are straight"),
+		FMath::IsNearlyEqual(UpperRootPlan->Position.Y + 36.0, UpperTailPlan->Position.Y + 20.0, PositionTolerance)
+	);
+	TestTrue(
+		TEXT("primary lower execution pins are straight"),
+		FMath::IsNearlyEqual(LowerRootPlan->Position.Y + 36.0, LowerTailPlan->Position.Y + 20.0, PositionTolerance)
+	);
+	TestAllNodePairsDoNotOverlap(*this, TEXT("canonical reflow"), Snapshot, Plan);
+
+	const FGraphSnapshot FixedPointSnapshot = UsePlanAsAuthoredSnapshot(Snapshot, Plan);
+	PlansMatch(*this, TEXT("canonical reflow fixed point"), Plan, BuildLayout(FixedPointSnapshot, Settings), false);
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(

@@ -329,7 +329,7 @@ FText SGraphFormatterBenchmark::GetPaneTitle(const int32 CandidateIndex) const
 		Title += FString::Printf(
 			TEXT(" — %s — %s — %.1f ms"),
 			DescribeBackend(Candidate.Backend),
-			Candidate.IsValid() ? TEXT("valid") : TEXT("INVALID"),
+			DescribeCandidateOutcome(Candidate.GetOutcome()),
 			Candidate.DurationMilliseconds
 		);
 	}
@@ -348,12 +348,21 @@ FText SGraphFormatterBenchmark::GetPaneMetrics(const int32 CandidateIndex) const
 
 FSlateColor SGraphFormatterBenchmark::GetPaneStatusColor(const int32 CandidateIndex) const
 {
-	if (CandidateIndex == INDEX_NONE || !Run->Candidates.IsValidIndex(CandidateIndex)
-		|| Run->Candidates[CandidateIndex].IsValid())
+	if (CandidateIndex == INDEX_NONE || !Run->Candidates.IsValidIndex(CandidateIndex))
 	{
 		return FSlateColor::UseForeground();
 	}
-	return FSlateColor(FLinearColor(1.0f, 0.2f, 0.15f));
+	// A safe no-op is valid but did not perform the requested formatting work.
+	switch (Run->Candidates[CandidateIndex].GetOutcome())
+	{
+		case EBenchmarkCandidateOutcome::ValidLayoutChange:
+			return FSlateColor::UseForeground();
+		case EBenchmarkCandidateOutcome::SafeNoOp:
+			return FSlateColor(FLinearColor(1.0f, 0.65f, 0.1f));
+		case EBenchmarkCandidateOutcome::Invalid:
+			return FSlateColor(FLinearColor(1.0f, 0.2f, 0.15f));
+	}
+	return FSlateColor::UseForeground();
 }
 
 FSlateColor SGraphFormatterBenchmark::GetChoiceColor(FString Criterion, FString Choice) const

@@ -203,8 +203,7 @@ private:
 	void BuildNodes();
 	void BuildEdges();
 	void BuildComponents();
-	void BuildReflowComponents();
-	void BuildPreservedComponents();
+	void BuildExecutionSubsectionComponents();
 	void BuildExecutionSccs();
 	void RankExecutionSccs();
 	void BuildExecutionVertices();
@@ -344,7 +343,7 @@ bool FLayoutBuilder::IsHybridGrid() const { return Settings.GridPolicy == EGridP
 bool FLayoutBuilder::IsPreserveMode() const
 { return Settings.LayoutMode == ELayoutMode::PreserveAuthored && bHasAuthoredLayout; }
 
-double FLayoutBuilder::LayoutCell() const { return IsPreserveMode() ? Settings.LayoutCellSize : 0.0; }
+double FLayoutBuilder::LayoutCell() const { return Settings.LayoutCellSize; }
 
 double FLayoutBuilder::GridX() const { return IsGridEnabled() ? Settings.GridSize.X : 0.0; }
 
@@ -805,72 +804,9 @@ void FLayoutBuilder::BuildEdges()
 	}
 }
 
-void FLayoutBuilder::BuildComponents()
-{
-	if (IsPreserveMode())
-	{
-		BuildPreservedComponents();
-		return;
-	}
-	BuildReflowComponents();
-}
+void FLayoutBuilder::BuildComponents() { BuildExecutionSubsectionComponents(); }
 
-void FLayoutBuilder::BuildReflowComponents()
-{
-	TArray<TArray<int32>> Neighbours;
-	Neighbours.SetNum(Nodes.Num());
-	const auto Connect = [&Neighbours](const int32 A, const int32 B)
-	{
-		Neighbours[A].Add(B);
-		Neighbours[B].Add(A);
-	};
-	for (const FExecutionEdgeState& Edge : ExecutionEdges)
-	{
-		Connect(Edge.SourceNode, Edge.TargetNode);
-	}
-	for (const FDataEdgeState& Edge : DataEdges)
-	{
-		Connect(Edge.SourceNode, Edge.TargetNode);
-	}
-	for (TArray<int32>& NodeNeighbours : Neighbours)
-	{
-		NodeNeighbours.Sort([this](const int32 A, const int32 B)
-							{ return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value); });
-		TArray<int32> Unique;
-		for (const int32 Neighbour : NodeNeighbours)
-		{
-			if (Unique.IsEmpty() || Unique.Last() != Neighbour) { Unique.Add(Neighbour); }
-		}
-		NodeNeighbours = MoveTemp(Unique);
-	}
-
-	for (int32 StartNode = 0; StartNode < Nodes.Num(); ++StartNode)
-	{
-		if (Nodes[StartNode].Component != INDEX_NONE) { continue; }
-		const int32 ComponentIndex = Components.AddDefaulted();
-		FComponentState& Component = Components[ComponentIndex];
-		Component.StableKey = Nodes[StartNode].Snapshot.Key.Value;
-		TArray<int32> Queue{ StartNode };
-		Nodes[StartNode].Component = ComponentIndex;
-		for (int32 Head = 0; Head < Queue.Num(); ++Head)
-		{
-			const int32 NodeIndex = Queue[Head];
-			Component.Nodes.Add(NodeIndex);
-			for (const int32 Neighbour : Neighbours[NodeIndex])
-			{
-				if (Nodes[Neighbour].Component == INDEX_NONE)
-				{
-					Nodes[Neighbour].Component = ComponentIndex;
-					Queue.Add(Neighbour);
-				}
-			}
-		}
-		Component.Nodes.Sort([this](const int32 A, const int32 B)
-							 { return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value); });
-	}
-}
-
-void FLayoutBuilder::BuildPreservedComponents()
+void FLayoutBuilder::BuildExecutionSubsectionComponents()
 {
 	TArray<TArray<int32>> ExecutionNeighbours;
 	TArray<TArray<int32>> DataNeighbours;
@@ -1033,6 +969,17 @@ void FLayoutBuilder::BuildPreservedComponents()
 		{
 			const FComponentState& Left = Components[A];
 			const FComponentState& Right = Components[B];
+			if (!IsPreserveMode())
+			{
+				const auto HasExecutionParticipant = [this](const FComponentState& Component)
+				{
+					return Component.Nodes.ContainsByPredicate([this](const int32 NodeIndex)
+															   { return IsExecutionParticipant(Nodes[NodeIndex]); });
+				};
+				const bool bLeftHasExecution = HasExecutionParticipant(Left);
+				const bool bRightHasExecution = HasExecutionParticipant(Right);
+				if (bLeftHasExecution != bRightHasExecution) { return bLeftHasExecution; }
+			}
 			if (Left.bHasAuthoredAnchor != Right.bHasAuthoredAnchor) { return Left.bHasAuthoredAnchor; }
 			if (Left.bHasAuthoredAnchor)
 			{
@@ -2014,7 +1961,7 @@ void FLayoutBuilder::PositionRankColumns(FComponentState& Component)
 		}
 	}
 	double X = 0.0;
-	const double ColumnGrid = IsPreserveMode() ? LayoutCell() : GridX();
+	const double ColumnGrid = LayoutCell();
 	const double MinimumGap = FMath::Max(Settings.HorizontalSpacing, LayoutCell());
 	for (int32 Rank = 0; Rank < Component.Layers.Num(); ++Rank)
 	{
@@ -2096,7 +2043,7 @@ void FLayoutBuilder::PositionAlignmentBlocks(FComponentState& Component, TArray<
 					FMath::Max(BaseY, BeforeBottom + Clearance + Settings.BranchSpacing - Vertices[VertexIndex].RelativeY);
 			}
 		}
-		const double BlockGrid = IsPreserveMode() ? LayoutCell() : GridY();
+		const double BlockGrid = LayoutCell();
 		Block.BaseY = IsGridEnabled() ? SnapUp(BaseY, BlockGrid) : BaseY;
 		for (const int32 VertexIndex : Block.Vertices)
 		{
@@ -2178,7 +2125,7 @@ double FLayoutBuilder::FindCollisionFreeY(
 	const FNodeState& Node, const double X, const double DesiredY, const TArray<FRect>& Obstacles
 ) const
 {
-	const double PlacementGrid = IsPreserveMode() ? LayoutCell() : GridY();
+	const double PlacementGrid = LayoutCell();
 	TArray<double> Candidates{ IsGridEnabled() ? SnapNearest(DesiredY, PlacementGrid) : DesiredY };
 	for (const FRect& Obstacle : Obstacles)
 	{
@@ -2283,15 +2230,14 @@ void FLayoutBuilder::PlacePureNode(
 		const double TargetPinY = Target.Position.Y + GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.Offset.Y;
 		DesiredPinYs.Add(TargetPinY - GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot.Offset.Y);
 	}
-	if (IsPreserveMode() && PrimaryTarget != INDEX_NONE)
+	if (PrimaryTarget != INDEX_NONE)
 	{
 		const double ProviderGap = FMath::Max(Settings.PureNodeHorizontalSpacing, LayoutCell());
 		DesiredX = Nodes[PrimaryTarget].Position.X - ProviderGap - ProviderColumnWidth;
 		bHasX = true;
 	}
-	const double ProviderGrid = IsPreserveMode() ? LayoutCell() : GridX();
+	const double ProviderGrid = LayoutCell();
 	DesiredX = IsGridEnabled() ? SnapDown(DesiredX, ProviderGrid) : DesiredX;
-	if (IsPreserveMode())
 	{
 		double MinimumX = 0.0;
 		bool bHasMinimumX = false;
@@ -2308,7 +2254,7 @@ void FLayoutBuilder::PlacePureNode(
 		if (bHasMinimumX) { DesiredX = SnapUp(FMath::Max(DesiredX, MinimumX), LayoutCell()); }
 	}
 	double DesiredY = Median(MoveTemp(DesiredPinYs));
-	if (IsPreserveMode() && PrimaryTarget != INDEX_NONE)
+	if (PrimaryTarget != INDEX_NONE)
 	{
 		const FNodeState& Target = Nodes[PrimaryTarget];
 		const double VerticalGap = FMath::Max(Settings.PureNodeVerticalSpacing, LayoutCell());
@@ -2318,9 +2264,7 @@ void FLayoutBuilder::PlacePureNode(
 			DesiredY = Target.Position.Y + Target.Snapshot.Size.Y + VerticalGap;
 		}
 	}
-	const double PositionY = IsPreserveMode()
-							   ? FindCollisionFreeProviderY(Node, DesiredX, DesiredY, ProviderSide, Obstacles)
-							   : FindCollisionFreeY(Node, DesiredX, DesiredY, Obstacles);
+	const double PositionY = FindCollisionFreeProviderY(Node, DesiredX, DesiredY, ProviderSide, Obstacles);
 	Node.Position = FVector2D{ DesiredX, PositionY };
 	Node.bPlaced = true;
 	const double VerticalClearance = FMath::Max(Settings.CollisionClearance, Settings.PureNodeVerticalSpacing);
@@ -2369,28 +2313,21 @@ void FLayoutBuilder::PlacePureWave(FComponentState& Component, TArray<int32>& Re
 											: StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
 				}
 			);
-			if (IsPreserveMode())
+			const FNodeState& Provider = Nodes[Candidate.Node];
+			const FNodeState& PrimaryTarget = Nodes[Candidate.PrimaryTarget];
+			if (IsPreserveMode() && Provider.Snapshot.bHasOriginalPosition && PrimaryTarget.Snapshot.bHasOriginalPosition)
 			{
-				const FNodeState& Provider = Nodes[Candidate.Node];
-				const FNodeState& PrimaryTarget = Nodes[Candidate.PrimaryTarget];
-				if (Provider.Snapshot.bHasOriginalPosition && PrimaryTarget.Snapshot.bHasOriginalPosition)
-				{
-					const double ProviderCenter = Provider.Snapshot.OriginalPosition.Y + Provider.Snapshot.Size.Y * 0.5;
-					const double TargetCenter = PrimaryTarget.Snapshot.OriginalPosition.Y
-											  + PrimaryTarget.Snapshot.Size.Y * 0.5;
-					Candidate.ProviderSide = ProviderCenter <= TargetCenter ? EProviderSide::Above : EProviderSide::Below;
-				}
-				else
-				{
-					Candidate.ProviderSide = Candidate.TargetPortOrder * 2 < PrimaryTarget.Ports.Num()
-											   ? EProviderSide::Above
-											   : EProviderSide::Below;
-				}
+				const double ProviderCenter = Provider.Snapshot.OriginalPosition.Y + Provider.Snapshot.Size.Y * 0.5;
+				const double TargetCenter = PrimaryTarget.Snapshot.OriginalPosition.Y + PrimaryTarget.Snapshot.Size.Y * 0.5;
+				Candidate.ProviderSide = ProviderCenter <= TargetCenter ? EProviderSide::Above : EProviderSide::Below;
+			}
+			else
+			{
+				Candidate.ProviderSide = Candidate.TargetPortOrder * 2 < PrimaryTarget.Ports.Num() ? EProviderSide::Above
+																								   : EProviderSide::Below;
 			}
 			Candidate.ProviderColumnKey =
-				IsPreserveMode()
-					? FMath::RoundToInt64(Nodes[Candidate.PrimaryTarget].Position.X / FMath::Max(1.0, LayoutCell()))
-					: static_cast<int64>(Candidate.PrimaryTarget);
+				FMath::RoundToInt64(Nodes[Candidate.PrimaryTarget].Position.X / FMath::Max(1.0, LayoutCell()));
 			Candidates.Add(MoveTemp(Candidate));
 		}
 	}
@@ -2402,14 +2339,13 @@ void FLayoutBuilder::PlacePureWave(FComponentState& Component, TArray<int32>& Re
 			if (bLeftShared != bRightShared) { return !bLeftShared; }
 			if (A.PrimaryTarget != B.PrimaryTarget)
 			{
+				const FVector2D& LeftPosition = Nodes[A.PrimaryTarget].Position;
+				const FVector2D& RightPosition = Nodes[B.PrimaryTarget].Position;
+				if (LeftPosition.Y != RightPosition.Y) { return LeftPosition.Y < RightPosition.Y; }
+				if (LeftPosition.X != RightPosition.X) { return LeftPosition.X < RightPosition.X; }
 				return IsPreserveMode()
 						 ? AuthoredNodeLess(A.PrimaryTarget, B.PrimaryTarget)
 						 : StableLess(Nodes[A.PrimaryTarget].Snapshot.Key.Value, Nodes[B.PrimaryTarget].Snapshot.Key.Value);
-			}
-			if (!IsPreserveMode())
-			{
-				if (A.TargetPortOrder != B.TargetPortOrder) { return A.TargetPortOrder < B.TargetPortOrder; }
-				return StableLess(Nodes[A.Node].Snapshot.Key.Value, Nodes[B.Node].Snapshot.Key.Value);
 			}
 			if (A.ProviderSide != B.ProviderSide) { return A.ProviderSide == EProviderSide::Above; }
 			if (A.TargetPortOrder != B.TargetPortOrder)
@@ -2649,34 +2585,24 @@ void FLayoutBuilder::PackComponents()
 		return;
 	}
 
-	double CursorX = 0.0;
-	double CursorY = 0.0;
-	double RowHeight = 0.0;
+	// Canonical reflow uses one document-wide root column and only advances downward.
+	// The first subsection root is local (0, 0); every later root is snapped to the
+	// subsection-gutter cadence after the complete previous bounds.
+	const double BandGap = SnapUp(FMath::Max(Settings.ComponentSpacing.Y, LayoutCell()), LayoutCell());
+	double PreviousBandBottom = 0.0;
+	bool bHasPreviousBand = false;
 	for (FComponentState& Component : Components)
 	{
 		const FRect Bounds = CalculateComponentBounds(Component);
-		const double Width = Bounds.Right - Bounds.Left;
-		const bool bWrap = CursorX > 0.0 && Settings.ComponentRowWidth > 0.0
-						&& CursorX + Width > Settings.ComponentRowWidth;
-		if (bWrap)
-		{
-			CursorX = 0.0;
-			CursorY = SnapUp(CursorY + RowHeight + Settings.ComponentSpacing.Y, GridY());
-			RowHeight = 0.0;
-		}
-		double OffsetX = CursorX - Bounds.Left;
-		double OffsetY = CursorY - Bounds.Top;
-		if (IsGridEnabled())
-		{
-			OffsetX = SnapUp(OffsetX, GridX());
-			OffsetY = SnapUp(OffsetY, GridY());
-		}
-		const FVector2D Offset{ OffsetX, OffsetY };
+		const FVector2D AnchorPosition = Component.AnchorNode != INDEX_NONE ? Nodes[Component.AnchorNode].Position
+																			: FVector2D{ Bounds.Left, Bounds.Top };
+		const double BoundsTopFromAnchor = Bounds.Top - AnchorPosition.Y;
+		const double RequiredAnchorY = bHasPreviousBand ? PreviousBandBottom + BandGap - BoundsTopFromAnchor : 0.0;
+		const double AnchorY = bHasPreviousBand ? SnapUp(RequiredAnchorY, BandGap) : 0.0;
+		const FVector2D Offset{ -AnchorPosition.X, AnchorY - AnchorPosition.Y };
 		OffsetComponent(Component, Offset);
-		const double ActualRight = Bounds.Right + OffsetX;
-		const double ActualBottom = Bounds.Bottom + OffsetY;
-		CursorX = SnapUp(ActualRight + Settings.ComponentSpacing.X, GridX());
-		RowHeight = FMath::Max(RowHeight, ActualBottom - CursorY);
+		PreviousBandBottom = Bounds.Bottom + Offset.Y;
+		bHasPreviousBand = true;
 	}
 }
 

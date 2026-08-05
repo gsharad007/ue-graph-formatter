@@ -24,8 +24,18 @@ enum class EFormatterBackend : uint8
 	ElkLayered,
 };
 
+enum class EBenchmarkCandidateOutcome : uint8
+{
+	ValidLayoutChange,
+	SafeNoOp,
+	Invalid,
+};
+
 [[nodiscard]]
 const TCHAR* DescribeBackend(EFormatterBackend Backend) noexcept;
+
+[[nodiscard]]
+const TCHAR* DescribeCandidateOutcome(EBenchmarkCandidateOutcome Outcome) noexcept;
 
 struct FBenchmarkCandidate
 {
@@ -52,6 +62,20 @@ struct FBenchmarkCandidate
 	[[nodiscard]]
 	bool IsValid() const noexcept
 	{ return bSucceeded && bTopologyPreserved && bReadabilitySafetyPassed; }
+
+	[[nodiscard]]
+	bool HasLayoutChange() const noexcept
+	{
+		return Metrics.MovedSemanticNodeCount > 0 || Metrics.MovedRerouteNodeCount > 0
+			|| Metrics.AddedRerouteNodeCount > 0;
+	}
+
+	[[nodiscard]]
+	EBenchmarkCandidateOutcome GetOutcome() const noexcept
+	{
+		if (!IsValid()) { return EBenchmarkCandidateOutcome::Invalid; }
+		return HasLayoutChange() ? EBenchmarkCandidateOutcome::ValidLayoutChange : EBenchmarkCandidateOutcome::SafeNoOp;
+	}
 };
 
 /** Owns read-only transient Blueprint copies for one source-preserving, blinded comparison run. */

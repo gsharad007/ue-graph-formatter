@@ -17,6 +17,7 @@
 #include "Engine/Blueprint.h"
 #include "FormatterSettings.h"
 #include "Framework/Application/SlateApplication.h"
+#include "GraphFormattingStyle.h"
 #include "GraphEditor.h"
 #include "GraphFormatterAdaptagrams.h"
 #include "HAL/FileManager.h"
@@ -56,6 +57,21 @@ const TCHAR* BackendStableId(const EFormatterBackend Backend) noexcept
 			return TEXT("graph_formatter_libavoid");
 		case EFormatterBackend::ElkLayered:
 			return TEXT("elk_layered_0_12_0");
+	}
+	return TEXT("unknown");
+}
+
+[[nodiscard]]
+const TCHAR* CandidateOutcomeStableId(const EBenchmarkCandidateOutcome Outcome) noexcept
+{
+	switch (Outcome)
+	{
+		case EBenchmarkCandidateOutcome::ValidLayoutChange:
+			return TEXT("valid_layout_change");
+		case EBenchmarkCandidateOutcome::SafeNoOp:
+			return TEXT("safe_no_op");
+		case EBenchmarkCandidateOutcome::Invalid:
+			return TEXT("invalid");
 	}
 	return TEXT("unknown");
 }
@@ -493,7 +509,9 @@ void DescribeCandidateConfiguration(
 	FBenchmarkCandidate& Candidate, const UFormatterSettings& Settings, const int32 InitialSemanticNodeCount, const int32 InitialLogicalWireCount
 )
 {
-	const TCHAR* NativePlacementMode = Settings.K2LayoutMode == EGraphFormatterK2LayoutMode::PreserveHumanLayout
+	// Report the same resolved style that the formatter executes, not a stale raw editor preference.
+	const FGraphFormattingStyle EffectiveStyle = FGraphFormattingStyle::Load(Settings);
+	const TCHAR* NativePlacementMode = EffectiveStyle.LayoutMode == EGraphFormatterK2LayoutMode::PreserveHumanLayout
 										 ? TEXT("preserve authored human layout")
 										 : TEXT("full graph reflow");
 	Candidate.Configuration.Add(TEXT("scope"), TEXT("whole active K2 graph"));
@@ -517,6 +535,16 @@ void DescribeCandidateConfiguration(
 		case EFormatterBackend::GraphFormatter:
 			Candidate.Configuration.Add(TEXT("layout"), TEXT("GraphFormatter semantic K2 placement"));
 			Candidate.Configuration.Add(TEXT("placement_mode"), NativePlacementMode);
+			Candidate.Configuration.Add(
+				TEXT("placement_mode_source"),
+				Settings.bUseProjectFormattingStyle ? TEXT("resolved project .graphformatter") : TEXT("editor setting")
+			);
+			Candidate.Configuration.Add(
+				TEXT("effective_style_valid"), EffectiveStyle.bIsValid ? TEXT("true") : TEXT("false")
+			);
+			Candidate.NumericConfiguration.Add(TEXT("minimum_column_gap_cells"), EffectiveStyle.MinimumColumnGapCells);
+			Candidate.NumericConfiguration.Add(TEXT("minimum_provider_gap_cells"), EffectiveStyle.MinimumProviderGapCells);
+			Candidate.NumericConfiguration.Add(TEXT("subsection_gap_cells"), EffectiveStyle.SubsectionGapCells);
 			Candidate.Configuration.Add(TEXT("router"), TEXT("GraphFormatter conservative native router"));
 			break;
 		case EFormatterBackend::BlueprintAutoLayout:
@@ -540,6 +568,16 @@ void DescribeCandidateConfiguration(
 		case EFormatterBackend::GraphFormatterLibavoid:
 			Candidate.Configuration.Add(TEXT("layout"), TEXT("GraphFormatter semantic K2 placement"));
 			Candidate.Configuration.Add(TEXT("placement_mode"), NativePlacementMode);
+			Candidate.Configuration.Add(
+				TEXT("placement_mode_source"),
+				Settings.bUseProjectFormattingStyle ? TEXT("resolved project .graphformatter") : TEXT("editor setting")
+			);
+			Candidate.Configuration.Add(
+				TEXT("effective_style_valid"), EffectiveStyle.bIsValid ? TEXT("true") : TEXT("false")
+			);
+			Candidate.NumericConfiguration.Add(TEXT("minimum_column_gap_cells"), EffectiveStyle.MinimumColumnGapCells);
+			Candidate.NumericConfiguration.Add(TEXT("minimum_provider_gap_cells"), EffectiveStyle.MinimumProviderGapCells);
+			Candidate.NumericConfiguration.Add(TEXT("subsection_gap_cells"), EffectiveStyle.SubsectionGapCells);
 			Candidate.Configuration.Add(
 				TEXT("router"), TEXT("libavoid orthogonal proposals behind GraphFormatter defect and safety gates")
 			);
@@ -1062,6 +1100,20 @@ const TCHAR* DescribeBackend(const EFormatterBackend Backend) noexcept
 	return TEXT("Unknown formatter");
 }
 
+const TCHAR* DescribeCandidateOutcome(const EBenchmarkCandidateOutcome Outcome) noexcept
+{
+	switch (Outcome)
+	{
+		case EBenchmarkCandidateOutcome::ValidLayoutChange:
+			return TEXT("valid layout change");
+		case EBenchmarkCandidateOutcome::SafeNoOp:
+			return TEXT("SAFE NO-OP");
+		case EBenchmarkCandidateOutcome::Invalid:
+			return TEXT("INVALID");
+	}
+	return TEXT("unknown outcome");
+}
+
 bool FGraphFormatterBenchmark::ValidateGeometryForComparison(
 	const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry, FString& OutError
 )
@@ -1173,7 +1225,7 @@ bool FGraphFormatterBenchmarkRun::SaveManifest(FString& OutError) const
 {
 	IFileManager::Get().MakeDirectory(*ReportDirectory, true);
 	const TSharedRef<FJsonObject> Json = MakeShared<FJsonObject>();
-	Json->SetStringField(TEXT("schema"), TEXT("graph-formatter-bakeoff-v4"));
+	Json->SetStringField(TEXT("schema"), TEXT("graph-formatter-bakeoff-v5"));
 	Json->SetStringField(TEXT("metric_model"), TEXT("blueprint-readability-v3"));
 	Json->SetStringField(TEXT("run_id"), RunId);
 	Json->SetStringField(TEXT("source_asset"), SourceAssetPath);
@@ -1207,6 +1259,8 @@ bool FGraphFormatterBenchmarkRun::SaveManifest(FString& OutError) const
 		CandidateJson->SetBoolField(TEXT("topology_preserved"), Candidate.bTopologyPreserved);
 		CandidateJson->SetBoolField(TEXT("readability_safety_passed"), Candidate.bReadabilitySafetyPassed);
 		CandidateJson->SetBoolField(TEXT("valid"), Candidate.IsValid());
+		CandidateJson->SetBoolField(TEXT("layout_changed"), Candidate.HasLayoutChange());
+		CandidateJson->SetStringField(TEXT("outcome"), CandidateOutcomeStableId(Candidate.GetOutcome()));
 		CandidateJson->SetNumberField(TEXT("duration_ms"), Candidate.DurationMilliseconds);
 		CandidateJson->SetObjectField(TEXT("metrics"), MetricsToJson(Candidate.Metrics));
 		CandidateJson->SetObjectField(TEXT("geometry"), GeometryToJson(Candidate.Geometry));

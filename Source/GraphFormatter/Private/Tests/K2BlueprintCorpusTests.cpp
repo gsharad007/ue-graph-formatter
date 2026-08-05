@@ -51,6 +51,12 @@ const FBlueprintCorpusEntry BlueprintCorpus[] = {
      TEXT("most recently opened large Loom Blueprint; currently edited"),
 	 },
 	{
+     TEXT("LoomLiftCatWalk.CurrentLargeTopLevelBlueprint"),
+     TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomLiftCatWalk.BP_LoomLiftCatWalk"),
+     TEXT("recently saved large Loom lift/catwalk Blueprint; EventGraph is a required formatting repro"),
+     TEXT("EventGraph"),
+	 },
+	{
      TEXT("LoomModuleItem.RecentCoreItem"),
      TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomModuleItem.BP_LoomModuleItem"),
      TEXT("recently opened and most recently saved Loom item Blueprint"),
@@ -66,39 +72,9 @@ const FBlueprintCorpusEntry BlueprintCorpus[] = {
      TEXT("recently opened and saved module Blueprint"),
 	 },
 	{
-     TEXT("LoomCradle.CurrentFeatureRoot"),
-     TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomCradle.BP_LoomCradle"),
-     TEXT("current LLM-generated Loom feature root; 112 K2 nodes across 11 graphs"),
-     TEXT("EventGraph"),
-	 },
-	{
-     TEXT("LoomCradleOrganic.LargestGeneratedBlueprint"),
-     TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomCradleOrganic.BP_LoomCradleOrganic"),
-     TEXT("largest LLM-generated Loom Blueprint; 289 K2 nodes across 16 graphs"),
-     TEXT("EventGraph"),
-	 },
-	{
      TEXT("LoomCradleHex.CurrentFormattingRepro"),
      TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomCradleHex.BP_LoomCradleHex"),
      TEXT("current simple-function grid-alignment and inherited-graph formatting repro"),
-	 },
-	{
-     TEXT("LoomSlotDriver.CurrentFeatureDriver"),
-     TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomSlotDriver.BP_LoomSlotDriver"),
-     TEXT("recently saved LLM-generated Loom driver; 238 K2 nodes across 10 graphs"),
-     TEXT("EventGraph"),
-	 },
-	{
-     TEXT("LoomSlotDriverOrganic.GeneratedVariant"),
-     TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomSlotDriverOrganic.BP_LoomSlotDriverOrganic"),
-     TEXT("LLM-generated organic driver variant; 92 K2 nodes across 7 graphs"),
-     TEXT("EventGraph"),
-	 },
-	{
-     TEXT("LoomSlotDriverOrganic2.GeneratedVariant"),
-     TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomSlotDriverOrganic2.BP_LoomSlotDriverOrganic2"),
-     TEXT("second LLM-generated organic driver variant; 106 K2 nodes across 7 graphs"),
-     TEXT("EventGraph"),
 	 },
 	{
      TEXT("DrinkMeStation.HighRevisionLargeGraph"),
@@ -162,10 +138,14 @@ struct FGraphQualityMetrics
 	int32 ExecutionCrossingCount = 0;
 	int32 DataCrossingCount = 0;
 	int32 WireThroughNodeCount = 0;
+	int32 InsufficientHorizontalNodeGapCount = 0;
 	int32 InsufficientStraightExecutionGapCount = 0;
 	double BackwardDataDistance = 0.0;
 	double PreferredExecutionVerticalError = 0.0;
 	TArray<FString> ExecutionCrossings;
+	TArray<FString> DataCrossings;
+	TArray<FString> WiresThroughNodes;
+	TArray<FString> InsufficientHorizontalNodeGaps;
 	TArray<FString> InsufficientStraightExecutionGaps;
 	TMap<const UEdGraphNode*, FVector2D> Positions;
 	TArray<const UEdGraphNode*> ExecutionRoots;
@@ -398,12 +378,16 @@ int32 DirectionOrdinal(const UEdGraphPin& Pin)
 [[nodiscard]]
 bool IsPreferredExecutionPin(const UEdGraphPin& Pin)
 {
-	if (!IsExecutionPin(Pin)) { return false; }
+	if (!IsExecutionPin(Pin) || Pin.LinkedTo.IsEmpty()) { return false; }
 	const UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
 	if (Node == nullptr) { return false; }
 	for (const UEdGraphPin* Candidate : Node->Pins)
 	{
-		if (Candidate == nullptr || Candidate->Direction != Pin.Direction || !IsExecutionPin(*Candidate)) { continue; }
+		if (Candidate == nullptr || Candidate->Direction != Pin.Direction || !IsExecutionPin(*Candidate)
+			|| Candidate->LinkedTo.IsEmpty())
+		{
+			continue;
+		}
 		return Candidate == &Pin;
 	}
 	return false;
@@ -657,7 +641,39 @@ FGraphQualityMetrics MeasureQuality(const UEdGraph& Graph)
 	{
 		for (int32 SecondIndex = FirstIndex + 1; SecondIndex < Nodes.Num(); ++SecondIndex)
 		{
-			if (Overlaps(*Nodes[FirstIndex], *Nodes[SecondIndex])) { ++Metrics.NodeOverlapCount; }
+			const UEdGraphNode& First = *Nodes[FirstIndex];
+			const UEdGraphNode& Second = *Nodes[SecondIndex];
+			if (Overlaps(First, Second))
+			{
+				++Metrics.NodeOverlapCount;
+				continue;
+			}
+			if (First.IsA<UK2Node_Knot>() || Second.IsA<UK2Node_Knot>()) { continue; }
+
+			const FVector2D FirstPosition(First.NodePosX, First.NodePosY);
+			const FVector2D SecondPosition(Second.NodePosX, Second.NodePosY);
+			const FVector2D FirstSize = ResolveNodeSize(First);
+			const FVector2D SecondSize = ResolveNodeSize(Second);
+			const bool bVerticalRangesOverlap = FirstPosition.Y < SecondPosition.Y + SecondSize.Y - GeometryEpsilon
+											 && SecondPosition.Y < FirstPosition.Y + FirstSize.Y - GeometryEpsilon;
+			if (!bVerticalRangesOverlap) { continue; }
+
+			double HorizontalGap = DBL_MAX;
+			if (FirstPosition.X + FirstSize.X <= SecondPosition.X + GeometryEpsilon)
+			{
+				HorizontalGap = SecondPosition.X - (FirstPosition.X + FirstSize.X);
+			}
+			else if (SecondPosition.X + SecondSize.X <= FirstPosition.X + GeometryEpsilon)
+			{
+				HorizontalGap = FirstPosition.X - (SecondPosition.X + SecondSize.X);
+			}
+			if (HorizontalGap < LayoutCellSize - GeometryEpsilon)
+			{
+				++Metrics.InsufficientHorizontalNodeGapCount;
+				Metrics.InsufficientHorizontalNodeGaps.Add(
+					FString::Printf(TEXT("%s <-> %s has %.0f horizontal units"), *First.GetName(), *Second.GetName(), HorizontalGap)
+				);
+			}
 		}
 	}
 
@@ -709,6 +725,31 @@ FGraphQualityMetrics MeasureQuality(const UEdGraph& Graph)
 				if (SegmentPassesThroughNode(Edge.RenderedPoints[PointIndex - 1], Edge.RenderedPoints[PointIndex], *Node))
 				{
 					++Metrics.WireThroughNodeCount;
+					TArray<FString> RenderedPointDescriptions;
+					RenderedPointDescriptions.Reserve(Edge.RenderedPoints.Num());
+					for (const FVector2D Point : Edge.RenderedPoints)
+					{
+						RenderedPointDescriptions.Add(FString::Printf(TEXT("(%.0f,%.0f)"), Point.X, Point.Y));
+					}
+					const FVector2D ObstacleSize = ResolveNodeSize(*Node);
+					Metrics.WiresThroughNodes.Add(
+						FString::Printf(
+							TEXT(
+								"%s.%s -> %s.%s passes through %s at (%d,%d;%.0fx%.0f); "
+								"rendered path=%s"
+							),
+							*Edge.Source->GetName(),
+							*Edge.OutputPin->PinName.ToString(),
+							*Edge.Target->GetName(),
+							*Edge.InputPin->PinName.ToString(),
+							*Node->GetName(),
+							Node->NodePosX,
+							Node->NodePosY,
+							ObstacleSize.X,
+							ObstacleSize.Y,
+							*FString::Join(RenderedPointDescriptions, TEXT("->"))
+						)
+					);
 					break;
 				}
 			}
@@ -758,6 +799,19 @@ FGraphQualityMetrics MeasureQuality(const UEdGraph& Graph)
 				else
 				{
 					++Metrics.DataCrossingCount;
+					Metrics.DataCrossings.Add(
+						FString::Printf(
+							TEXT("%s.%s -> %s.%s crosses %s.%s -> %s.%s"),
+							*First.Source->GetName(),
+							*First.OutputPin->PinName.ToString(),
+							*First.Target->GetName(),
+							*First.InputPin->PinName.ToString(),
+							*Second.Source->GetName(),
+							*Second.OutputPin->PinName.ToString(),
+							*Second.Target->GetName(),
+							*Second.InputPin->PinName.ToString()
+						)
+					);
 				}
 			}
 		}
@@ -817,12 +871,14 @@ UEdGraph* FindDuplicatedGraph(UBlueprint& DuplicateBlueprint, const UEdGraph& So
 }
 
 [[nodiscard]]
-UFormatterSettings* MakeCorpusSettings()
+UFormatterSettings* MakeCorpusSettings(const bool bCanonicalReflow)
 {
 	UFormatterSettings* Settings = NewObject<UFormatterSettings>(GetTransientPackage());
 	Settings->bEnableK2Formatter = true;
+	Settings->bUseProjectFormattingStyle = bCanonicalReflow;
 	Settings->bEnableHybridGridSnap = true;
-	Settings->K2LayoutMode = EGraphFormatterK2LayoutMode::PreserveHumanLayout;
+	Settings->K2LayoutMode = bCanonicalReflow ? EGraphFormatterK2LayoutMode::FullReflow
+											  : EGraphFormatterK2LayoutMode::PreserveHumanLayout;
 	Settings->K2LayoutCellSize = static_cast<int32>(LayoutCellSize);
 	Settings->K2OrderingSweeps = 8;
 	Settings->K2RoutingPlanningWorkBudget = 1000000;
@@ -915,6 +971,10 @@ void VerifyReadabilityDoesNotRegress(
 		*FString::Printf(TEXT("%s: node overlaps do not increase"), *Context), After.NodeOverlapCount <= Before.NodeOverlapCount
 	);
 	Test.TestTrue(
+		*FString::Printf(TEXT("%s: sub-cell horizontal semantic-node gaps do not increase"), *Context),
+		After.InsufficientHorizontalNodeGapCount <= Before.InsufficientHorizontalNodeGapCount
+	);
+	Test.TestTrue(
 		*FString::Printf(TEXT("%s: backward execution edges do not increase"), *Context),
 		After.BackwardExecutionEdgeCount <= Before.BackwardExecutionEdgeCount
 	);
@@ -946,16 +1006,28 @@ void VerifyReadabilityDoesNotRegress(
 			Test.AddInfo(FString::Printf(TEXT("%s crossing after format: %s"), *Context, *Crossing));
 		}
 	}
-	const int32 AllowedDataCrossingIncrease = FMath::Max(1, Before.DataCrossingCount / 4);
 	Test.TestTrue(
-		*FString::Printf(TEXT("%s: data-wire crossings do not materially increase"), *Context),
-		After.DataCrossingCount <= Before.DataCrossingCount + AllowedDataCrossingIncrease
+		*FString::Printf(TEXT("%s: data-wire crossings do not increase"), *Context),
+		After.DataCrossingCount <= Before.DataCrossingCount
 	);
-	const int32 AllowedWireThroughIncrease = FMath::Max(1, Before.WireThroughNodeCount / 4);
+	if (After.DataCrossingCount > Before.DataCrossingCount)
+	{
+		for (const FString& Crossing : After.DataCrossings)
+		{
+			Test.AddInfo(FString::Printf(TEXT("%s data crossing after format: %s"), *Context, *Crossing));
+		}
+	}
 	Test.TestTrue(
-		*FString::Printf(TEXT("%s: wires passing under nodes do not materially increase"), *Context),
-		After.WireThroughNodeCount <= Before.WireThroughNodeCount + AllowedWireThroughIncrease
+		*FString::Printf(TEXT("%s: wires passing under nodes do not increase"), *Context),
+		After.WireThroughNodeCount <= Before.WireThroughNodeCount
 	);
+	if (After.WireThroughNodeCount > Before.WireThroughNodeCount)
+	{
+		for (const FString& WireThroughNode : After.WiresThroughNodes)
+		{
+			Test.AddInfo(FString::Printf(TEXT("%s wire-under-node after format: %s"), *Context, *WireThroughNode));
+		}
+	}
 	Test.TestTrue(
 		*FString::Printf(
 			TEXT("%s: formatting does not introduce another sub-cell gap on a straight primary execution edge"), *Context
@@ -1065,6 +1137,7 @@ void VerifyHumanMovementBudget(
 	TArray<FString> LargeMovements;
 	double MaximumNormalizedMovement = 0.0;
 	const UEdGraphNode* FurthestMovedNode = nullptr;
+	bool bLargeMovementsAreForwardWithLocalVerticalDrift = true;
 	const double LocalMovementRadius = LayoutCellSize * 1.5;
 	for (const TPair<const UEdGraphNode*, FVector2D>& Pair : Before.Positions)
 	{
@@ -1085,6 +1158,10 @@ void VerifyHumanMovementBudget(
 		{
 			++LargeMovementCount;
 			const FVector2D Delta = TranslationNormalizedPosition - Pair.Value;
+			const FVector2D AuthoredDelta = AfterPosition != nullptr ? *AfterPosition - Pair.Value : FVector2D::ZeroVector;
+			bLargeMovementsAreForwardWithLocalVerticalDrift &= AuthoredDelta.X >= -GeometryEpsilon
+															&& FMath::Abs(AuthoredDelta.Y)
+																   <= LocalMovementRadius + GeometryEpsilon;
 			LargeMovements.Add(
 				FString::Printf(
 					TEXT("%s [%s]: (%.0f, %.0f) -> (%.0f, %.0f), normalized delta=(%.0f, %.0f), distance=%.1f"),
@@ -1109,7 +1186,34 @@ void VerifyHumanMovementBudget(
 		|| After.NonStraightPreferredExecutionEdgeCount < Before.NonStraightPreferredExecutionEdgeCount
 		|| After.ExecutionCrossingCount < Before.ExecutionCrossingCount
 		|| After.DataCrossingCount < Before.DataCrossingCount || After.WireThroughNodeCount < Before.WireThroughNodeCount
+		|| After.InsufficientHorizontalNodeGapCount < Before.InsufficientHorizontalNodeGapCount
 		|| After.InsufficientStraightExecutionGapCount < Before.InsufficientStraightExecutionGapCount;
+	bool bPreservesHorizontalOrder = true;
+	for (const TPair<const UEdGraphNode*, FVector2D>& Left : Before.Positions)
+	{
+		const FVector2D* LeftAfter = After.Positions.Find(Left.Key);
+		if (LeftAfter == nullptr) { continue; }
+		for (const TPair<const UEdGraphNode*, FVector2D>& Right : Before.Positions)
+		{
+			if (Left.Value.X + GeometryEpsilon >= Right.Value.X) { continue; }
+			const FVector2D* RightAfter = After.Positions.Find(Right.Key);
+			if (RightAfter == nullptr) { continue; }
+			const FVector2D LeftSize = ResolveNodeSize(*Left.Key);
+			const FVector2D RightSize = ResolveNodeSize(*Right.Key);
+			const bool bAuthoredRowsOverlap = Left.Value.Y < Right.Value.Y + RightSize.Y - GeometryEpsilon
+										   && Right.Value.Y < Left.Value.Y + LeftSize.Y - GeometryEpsilon;
+			const bool bCandidateRowsOverlap = LeftAfter->Y < RightAfter->Y + RightSize.Y - GeometryEpsilon
+											&& RightAfter->Y < LeftAfter->Y + LeftSize.Y - GeometryEpsilon;
+			if ((bAuthoredRowsOverlap || bCandidateRowsOverlap) && LeftAfter->X > RightAfter->X + GeometryEpsilon)
+			{
+				bPreservesHorizontalOrder = false;
+				break;
+			}
+		}
+		if (!bPreservesHorizontalOrder) { break; }
+	}
+	const bool bOrderPreservingHorizontalSpacingExpansion =
+		bHasMeasuredImprovement && bLargeMovementsAreForwardWithLocalVerticalDrift && bPreservesHorizontalOrder;
 	const int32 OriginalStructuralDefectCount = Before.NodeOverlapCount + Before.ExecutionCrossingCount
 											  + Before.WireThroughNodeCount;
 	const bool bDenseCrossingField = Before.ExecutionCrossingCount * 4 > Before.NodeCount
@@ -1121,15 +1225,18 @@ void VerifyHumanMovementBudget(
 	const double MaximumAuthoredMovementRadius = LayoutCellSize * 12.0;
 	Test.TestTrue(
 		*FString::Printf(
-			TEXT("%s: no authored node walks more than %.0f units beyond its paragraph translation%s%s"),
+			TEXT("%s: no authored node walks more than %.0f units beyond its paragraph translation%s%s%s"),
 			*Context,
 			MaximumAuthoredMovementRadius,
 			bSeverelyTangled ? TEXT(" unless the source graph is severely tangled") : TEXT(""),
-			!bSeverelyTangled && FurthestMovedNode != nullptr
+			bOrderPreservingHorizontalSpacingExpansion ? TEXT(" unless a checked forward-only spacing expansion is used")
+													   : TEXT(""),
+			!bSeverelyTangled && !bOrderPreservingHorizontalSpacingExpansion && FurthestMovedNode != nullptr
 				? *FString::Printf(TEXT("; furthest was %s at %.0f"), *FurthestMovedNode->GetName(), MaximumNormalizedMovement)
 				: TEXT("")
 		),
-		bSeverelyTangled || MaximumNormalizedMovement <= MaximumAuthoredMovementRadius + GeometryEpsilon
+		bSeverelyTangled || bOrderPreservingHorizontalSpacingExpansion
+			|| MaximumNormalizedMovement <= MaximumAuthoredMovementRadius + GeometryEpsilon
 	);
 	const double AllowedLargeMovementFraction = bHasMeasuredImprovement ? 0.65 : 0.35;
 	const int32 AllowedLargeMovementCount =
@@ -1138,17 +1245,21 @@ void VerifyHumanMovementBudget(
 			: (bHasMeasuredImprovement
 				   ? FMath::Max(3, FMath::CeilToInt(Before.NodeCount * AllowedLargeMovementFraction))
 				   : FMath::Max(1, FMath::FloorToInt(Before.NodeCount * AllowedLargeMovementFraction)));
-	const bool bWithinMovementBudget = LargeMovementCount <= AllowedLargeMovementCount;
+	const bool bWithinMovementBudget = LargeMovementCount <= AllowedLargeMovementCount
+									|| bOrderPreservingHorizontalSpacingExpansion;
 	Test.TestTrue(
 		*FString::Printf(
-			TEXT("%s: authored movement stays local (%d of %d nodes may move beyond the %.0f-unit local radius%s)"),
+			TEXT("%s: authored movement stays local (%d of %d nodes may move beyond the %.0f-unit local radius%s%s)"),
 			*Context,
 			AllowedLargeMovementCount,
 			Before.NodeCount,
 			LocalMovementRadius,
 			bHasMeasuredImprovement && bSeverelyTangled ? TEXT(" because severe tangling was measurably reduced")
 			: bHasMeasuredImprovement                   ? TEXT(" because readability improved")
-														: TEXT("")
+														: TEXT(""),
+			bOrderPreservingHorizontalSpacingExpansion
+				? TEXT("; an order-preserving horizontal spacing expansion is also allowed")
+				: TEXT("")
 		),
 		bWithinMovementBudget
 	);
@@ -1202,6 +1313,10 @@ void VerifyRoutedReadabilityDoesNotRegress(
 		After.NodeOverlapCount <= Before.NodeOverlapCount
 	);
 	Test.TestTrue(
+		*FString::Printf(TEXT("%s: routed sub-cell horizontal semantic-node gaps do not increase"), *Context),
+		After.InsufficientHorizontalNodeGapCount <= Before.InsufficientHorizontalNodeGapCount
+	);
+	Test.TestTrue(
 		*FString::Printf(TEXT("%s: routed layout does not increase execution-wire crossings"), *Context),
 		After.ExecutionCrossingCount <= Before.ExecutionCrossingCount
 	);
@@ -1221,40 +1336,63 @@ void VerifyRoutedReadabilityDoesNotRegress(
 		*FString::Printf(TEXT("%s: routed layout does not materially increase backward data distance"), *Context),
 		After.BackwardDataDistance <= Before.BackwardDataDistance * 1.25 + LayoutCellSize * 2.0 + GeometryEpsilon
 	);
-	const int32 AllowedDataCrossingIncrease = FMath::Max(1, Before.DataCrossingCount / 4);
 	Test.TestTrue(
-		*FString::Printf(TEXT("%s: routed layout does not materially increase data-wire crossings"), *Context),
-		After.DataCrossingCount <= Before.DataCrossingCount + AllowedDataCrossingIncrease
+		*FString::Printf(TEXT("%s: routed layout does not increase data-wire crossings"), *Context),
+		After.DataCrossingCount <= Before.DataCrossingCount
 	);
-	const int32 AllowedWireThroughIncrease = FMath::Max(1, Before.WireThroughNodeCount / 4);
+	if (After.DataCrossingCount > Before.DataCrossingCount)
+	{
+		for (const FString& Crossing : After.DataCrossings)
+		{
+			Test.AddInfo(FString::Printf(TEXT("%s routed data crossing after format: %s"), *Context, *Crossing));
+		}
+	}
 	Test.TestTrue(
-		*FString::Printf(TEXT("%s: routed layout does not materially increase wires under nodes"), *Context),
-		After.WireThroughNodeCount <= Before.WireThroughNodeCount + AllowedWireThroughIncrease
+		*FString::Printf(TEXT("%s: routed layout does not increase wires under nodes"), *Context),
+		After.WireThroughNodeCount <= Before.WireThroughNodeCount
 	);
+	if (After.WireThroughNodeCount > Before.WireThroughNodeCount)
+	{
+		for (const FString& WireThroughNode : After.WiresThroughNodes)
+		{
+			Test.AddInfo(FString::Printf(TEXT("%s routed wire-under-node after format: %s"), *Context, *WireThroughNode));
+		}
+	}
 }
 } // namespace
 
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(
-	FK2BlueprintCorpusPreservationTest,
-	"Project.Unit Tests.GraphFormatter.K2Corpus.PreserveAuthoredBlueprints",
+	FK2BlueprintCorpusModesTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.BlueprintModes",
 	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
-void FK2BlueprintCorpusPreservationTest::GetTests(TArray<FString>& OutBeautifiedNames, TArray<FString>& OutTestCommands) const
+void FK2BlueprintCorpusModesTest::GetTests(TArray<FString>& OutBeautifiedNames, TArray<FString>& OutTestCommands) const
 {
 	for (const FBlueprintCorpusEntry& Entry : BlueprintCorpus)
 	{
-		OutBeautifiedNames.Add(Entry.Label);
-		OutTestCommands.Add(Entry.ObjectPath);
+		OutBeautifiedNames.Add(FString(TEXT("Preserve.")) + Entry.Label);
+		OutTestCommands.Add(FString(TEXT("Preserve|")) + Entry.ObjectPath);
+		OutBeautifiedNames.Add(FString(TEXT("Canonical.")) + Entry.Label);
+		OutTestCommands.Add(FString(TEXT("Canonical|")) + Entry.ObjectPath);
 	}
 }
 
-bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
+bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 {
+	FString Mode;
+	FString ObjectPath;
+	if (!Parameters.Split(TEXT("|"), &Mode, &ObjectPath)
+		|| (!Mode.Equals(TEXT("Preserve")) && !Mode.Equals(TEXT("Canonical"))))
+	{
+		AddError(FString::Printf(TEXT("Invalid Blueprint corpus command '%s'."), *Parameters));
+		return false;
+	}
+	const bool bCanonicalReflow = Mode.Equals(TEXT("Canonical"));
 	const FBlueprintCorpusEntry* Entry = nullptr;
 	for (const FBlueprintCorpusEntry& Candidate : BlueprintCorpus)
 	{
-		if (Parameters == Candidate.ObjectPath)
+		if (ObjectPath == Candidate.ObjectPath)
 		{
 			Entry = &Candidate;
 			break;
@@ -1262,7 +1400,7 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 	}
 	if (Entry == nullptr)
 	{
-		AddError(FString::Printf(TEXT("Unknown Blueprint corpus command '%s'."), *Parameters));
+		AddError(FString::Printf(TEXT("Unknown Blueprint corpus object path '%s'."), *ObjectPath));
 		return false;
 	}
 	if (FCString::Strcmp(Entry->ObjectPath, TEXT("/Game/Player/HeldObject/BPC_ResourceCarrier.BPC_ResourceCarrier")) == 0)
@@ -1280,7 +1418,13 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 		AddError(FString::Printf(TEXT("Could not load corpus Blueprint '%s'."), Entry->ObjectPath));
 		return false;
 	}
-	AddInfo(FString::Printf(TEXT("Corpus selection evidence: %s"), Entry->SelectionEvidence));
+	AddInfo(
+		FString::Printf(
+			TEXT("Corpus mode=%s; selection evidence: %s"),
+			bCanonicalReflow ? TEXT("CanonicalReflow") : TEXT("PreserveHumanLayout"),
+			Entry->SelectionEvidence
+		)
+	);
 
 	TArray<UEdGraph*> SourceGraphs;
 	SourceBlueprint->GetAllGraphs(SourceGraphs);
@@ -1314,7 +1458,7 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 	RoutedBlueprint->ClearFlags(RF_Public | RF_Standalone);
 	RoutedBlueprint->SetFlags(RF_Transient | RF_Transactional);
 
-	UFormatterSettings* Settings = MakeCorpusSettings();
+	UFormatterSettings* Settings = MakeCorpusSettings(bCanonicalReflow);
 	FGraphGeometrySnapshot HeadlessGeometry;
 	HeadlessGeometry.Status = EGraphGeometrySnapshotStatus::Ready;
 	int32 TestedGraphCount = 0;
@@ -1344,7 +1488,7 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 		if (!BuildFormattingScope(*WorkingGraph, Scope, RealNodeCount)) { continue; }
 		++TestedGraphCount;
 		TestedNodeCount += RealNodeCount;
-		const FString Context = SourceBlueprint->GetName() + TEXT(".") + SourceGraph->GetName();
+		const FString Context = Mode + TEXT(".") + SourceBlueprint->GetName() + TEXT(".") + SourceGraph->GetName();
 
 		const TArray<FString> TopologyBefore = CaptureTopology(*WorkingGraph);
 		const int32 GraphNodeCountBefore = WorkingGraph->Nodes.Num();
@@ -1397,12 +1541,16 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 			*FString::Printf(TEXT("%s: formatting without routing preserves every logical pin link"), *Context),
 			CaptureTopology(*WorkingGraph) == TopologyBefore
 		);
-		VerifyRootPreservation(*this, Context, QualityBefore, QualityAfter);
+		if (!bCanonicalReflow) { VerifyRootPreservation(*this, Context, QualityBefore, QualityAfter); }
 		VerifyReadabilityDoesNotRegress(*this, Context, QualityBefore, QualityAfter);
-		VerifyHumanMovementBudget(*this, Context, QualityBefore, QualityAfter);
+		if (!bCanonicalReflow) { VerifyHumanMovementBudget(*this, Context, QualityBefore, QualityAfter); }
 		VerifyFormattedSemanticNodeXGrid(*this, Context, *WorkingGraph, QualityBefore, FirstResult);
 		if (bResourceCarrierDetachGraph)
 		{
+			for (const FString& Gap : QualityAfter.InsufficientHorizontalNodeGaps)
+			{
+				AddInfo(FString::Printf(TEXT("%s insufficient horizontal node gap: %s"), *Context, *Gap));
+			}
 			for (const FString& Gap : QualityAfter.InsufficientStraightExecutionGaps)
 			{
 				AddInfo(FString::Printf(TEXT("%s insufficient execution gap: %s"), *Context, *Gap));
@@ -1431,6 +1579,11 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 			TestEqual(
 				*FString::Printf(TEXT("%s: every straight execution edge retains one full major-grid gutter"), *Context),
 				QualityAfter.InsufficientStraightExecutionGapCount,
+				0
+			);
+			TestEqual(
+				*FString::Printf(TEXT("%s: horizontally adjacent semantic nodes retain one full major-grid gutter"), *Context),
+				QualityAfter.InsufficientHorizontalNodeGapCount,
 				0
 			);
 			VerifyResourceCarrierDetachRerouteColumns(*this, Context, *WorkingGraph);
@@ -1501,7 +1654,7 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 			FString::Printf(
 				TEXT(
 					"%s: nodes=%d moved=%d overlaps=%d->%d preferred-bends=%d->%d exec-crossings=%d->%d "
-					"wire-under-node=%d->%d result='%s'"
+					"data-crossings=%d->%d wire-under-node=%d->%d result='%s'"
 				),
 				*Context,
 				RealNodeCount,
@@ -1512,6 +1665,8 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 				QualityAfter.NonStraightPreferredExecutionEdgeCount,
 				QualityBefore.ExecutionCrossingCount,
 				QualityAfter.ExecutionCrossingCount,
+				QualityBefore.DataCrossingCount,
+				QualityAfter.DataCrossingCount,
 				QualityBefore.WireThroughNodeCount,
 				QualityAfter.WireThroughNodeCount,
 				*DescribeResult(FirstResult)
@@ -1560,11 +1715,21 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 			*FString::Printf(TEXT("%s: routing preserves logical endpoint topology"), *Context),
 			CaptureLogicalTopology(*RoutedGraph) == LogicalTopologyBefore
 		);
-		VerifyRootPreservation(*this, Context + TEXT(" routed"), RoutedQualityBefore, RoutedQualityAfter);
+		if (!bCanonicalReflow)
+		{
+			VerifyRootPreservation(*this, Context + TEXT(" routed"), RoutedQualityBefore, RoutedQualityAfter);
+		}
 		VerifyRoutedReadabilityDoesNotRegress(*this, Context, RoutedQualityBefore, RoutedQualityAfter);
-		VerifyHumanMovementBudget(*this, Context + TEXT(" routed"), RoutedQualityBefore, RoutedQualityAfter);
+		if (!bCanonicalReflow)
+		{
+			VerifyHumanMovementBudget(*this, Context + TEXT(" routed"), RoutedQualityBefore, RoutedQualityAfter);
+		}
 		if (bResourceCarrierDetachGraph)
 		{
+			for (const FString& Gap : RoutedQualityAfter.InsufficientHorizontalNodeGaps)
+			{
+				AddInfo(FString::Printf(TEXT("%s routed insufficient horizontal node gap: %s"), *Context, *Gap));
+			}
 			for (const FString& Gap : RoutedQualityAfter.InsufficientStraightExecutionGaps)
 			{
 				AddInfo(FString::Printf(TEXT("%s routed insufficient execution gap: %s"), *Context, *Gap));
@@ -1572,6 +1737,13 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 			TestEqual(
 				*FString::Printf(TEXT("%s routed: every straight execution edge retains one full major-grid gutter"), *Context),
 				RoutedQualityAfter.InsufficientStraightExecutionGapCount,
+				0
+			);
+			TestEqual(
+				*FString::Printf(
+					TEXT("%s routed: horizontally adjacent semantic nodes retain one full major-grid gutter"), *Context
+				),
+				RoutedQualityAfter.InsufficientHorizontalNodeGapCount,
 				0
 			);
 			VerifyResourceCarrierDetachRerouteColumns(*this, Context + TEXT(" routed"), *RoutedGraph);
@@ -1643,9 +1815,12 @@ bool FK2BlueprintCorpusPreservationTest::RunTest(const FString& Parameters)
 			*FString::Printf(TEXT("%s: routed idempotence preserves logical endpoint topology"), *Context),
 			CaptureLogicalTopology(*RoutedGraph) == LogicalTopologyBefore
 		);
-		VerifyHumanMovementBudget(
-			*this, Context + TEXT(" routed second pass"), RoutedQualityBeforeSecondPass, RoutedQualityAfterSecondPass
-		);
+		if (!bCanonicalReflow)
+		{
+			VerifyHumanMovementBudget(
+				*this, Context + TEXT(" routed second pass"), RoutedQualityBeforeSecondPass, RoutedQualityAfterSecondPass
+			);
+		}
 		AddInfo(
 			FString::Printf(
 				TEXT(

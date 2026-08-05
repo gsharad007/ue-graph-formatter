@@ -159,7 +159,7 @@ enum class ELayoutMode : uint8
 {
 	/** Improve an authored layout while retaining event-paragraph anchors and reading order. */
 	PreserveAuthored,
-	/** Reconstruct and shelf-pack the graph without authored-position constraints. */
+	/** Reconstruct execution subsections and stack them vertically without authored-position constraints. */
 	Reflow,
 };
 
@@ -175,6 +175,7 @@ struct FLayoutSettings
 	FVector2D ComponentSpacing{
 		FVector2D{ 320.0, 224.0 }
 	};
+	/** Retained for source compatibility; canonical subsection packing does not wrap horizontally. */
 	double ComponentRowWidth{ 4096.0 };
 	FVector2D GridSize{
 		FVector2D{ 16.0, 16.0 }

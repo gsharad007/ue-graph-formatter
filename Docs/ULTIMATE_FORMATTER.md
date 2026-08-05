@@ -203,10 +203,11 @@ The execution graph is the control-flow skeleton. Strongly connected components 
 deterministic acyclic component graph. That lets normal flow rank left-to-right while keeping a stable
 fallback for loop bodies and feedback edges.
 
-Preservation mode uses execution-only weak components as visual event paragraphs. Pure providers attach
+Both layout modes use execution-only weak components as visual event paragraphs. Pure providers attach
 to their nearest downstream paragraph, while data and delegate links between impure paragraphs remain
-cross-paragraph routing relationships instead of merging both layouts. Full Reflow retains the broader
-all-edge component model as an explicit aggressive option.
+cross-paragraph routing relationships instead of merging both layouts. Canonical Reflow deliberately
+keeps the same semantic paragraph boundaries; its aggression is coordinate reconstruction, not component
+merging.
 
 ### 6. Assign execution ranks
 
@@ -218,9 +219,10 @@ There is no `MaxLayerNodes` wrap. A rank has semantic meaning and grows vertical
 
 ### 7. Reduce crossings under semantic constraints
 
-Preservation ordering begins from authored Y/X positions and branch-pin order, with stable keys used only
-as the final deterministic tie-break. Full Reflow begins from stable keys. Alternating median/barycenter
-sweeps improve both directions, followed by bounded adjacent swaps. Exact crossing counts are measured before and after;
+Ordering begins from authored subsection order and branch-pin order, with stable keys used only as the
+final deterministic tie-break. Preserve mode additionally uses authored in-layer positions; Canonical
+Reflow reconstructs in-layer coordinates. Alternating median/barycenter sweeps improve both directions,
+followed by bounded adjacent swaps. Exact crossing counts are measured before and after;
 the accepted order must not worsen the tracked objective. Dense graphs use a deterministic work budget
 rather than wall-clock timing, so a faster machine does not produce a different graph.
 
@@ -269,7 +271,10 @@ Preservation mode retains each event paragraph's authored root anchor and top-to
 that shifts a root by more than half a coarse cell in either axis is rejected rather than silently moving
 an authored paragraph hundreds of units. Within that bound, a later paragraph may move downward when it
 must clear the previous paragraph plus the configured gutter.
-It never shelf-packs authored paragraphs horizontally. Full Reflow retains deterministic shelf packing.
+Neither mode shelf-packs paragraphs horizontally. Canonical Reflow gives its first execution root local
+coordinate `(0, 0)`, translates that root back to its nearest authored major-grid anchor, aligns later
+roots to the same X column, and stacks each complete subsection below the preceding bounds by at least the
+project's four-cell gutter.
 For a partial selection, unselected nodes and unrelated comments are fixed obstacles. A planned paragraph
 moves as a whole to a coarse-grid-aligned clear position; the formatter does not scatter individual nodes
 around fixed content and destroy local structure.
@@ -507,7 +512,7 @@ exits zero with failed automation is not reported as a pass.
 ### Authored Blueprint and visual regression corpus
 
 The implemented [authored Blueprint regression corpus](BLUEPRINT_CORPUS.md) formats transient copies of
-11 frequently/recently edited production Blueprints. It enforces exact topology, source immutability,
+14 frequently/recently edited production Blueprints in both project layout modes. It enforces exact topology, source immutability,
 bounded root/movement preservation, non-regressing readability metrics, routed logical endpoints, and
 second-pass stability. Algorithm and headless asset tests still cannot completely judge “looks human,”
 so the complementary screenshot/Slate-geometry corpus should cover:
@@ -542,7 +547,7 @@ screenshot or geometry manifest proves the visual result.
 | Straight primary execution links | Track ratio and prevent corpus regressions. |
 | Backward execution/data links | Never introduce backward execution; reject material backward-data regressions. |
 | Authored horizontal spacing | Expand gaps required by configured gutters, propagate that expansion, and never consume a later generous adjacent-rank gap. |
-| Authored event roots | Align all execution starts to the scope-wide median major-grid X column, retain authored top-to-bottom order, and move vertically only for snapping or required inter-island clearance. |
+| Execution subsection roots | Canonical Reflow preserves the first authored root's nearest major-grid anchor, aligns later starts to that X column, retains authored top-to-bottom order, and leaves at least four major cells between complete subsection bounds. Preserve mode uses the authored median X policy. |
 | Unrouted wire/node intersections | Reject newly introduced rendered-spline intersections before mutation; evaluate direct and generated routes with the same flattened Kismet curve model. |
 | Rendered wire crossings | The pre-mutation placement gate never increases total execution or data crossing multiplicity; equal-count pair substitutions may proceed. Every installed reroute is additionally crossing-pair monotonic against the complete reserved wire field. |
 | Wire/node intersections | Zero for accepted generated routes under the stock Kismet policy. |

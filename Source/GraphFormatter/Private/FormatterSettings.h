@@ -14,8 +14,8 @@ enum class EGraphFormatterK2LayoutMode : uint8
 {
 	/** Improve an authored layout in place while preserving event-island position and reading order. */
 	PreserveHumanLayout UMETA(DisplayName = "Preserve Human Layout"),
-	/** Rebuild the selected graph as a fresh deterministic layered drawing. */
-	FullReflow UMETA(DisplayName = "Full Reflow"),
+	/** Rebuild execution subsections as a deterministic top-to-bottom, left-to-right drawing. */
+	FullReflow UMETA(DisplayName = "Canonical Reflow"),
 };
 
 UCLASS(config = EditorPerProjectUserSettings)
@@ -86,11 +86,15 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "K2 Layout")
 	bool bEnableK2Formatter;
 
+	/** Apply the checked-in project .graphformatter policy over per-user aesthetic settings. */
+	UPROPERTY(config, EditAnywhere, Category = "K2 Layout")
+	bool bUseProjectFormattingStyle;
+
 	/** Snap columns and free lane roots to the graph grid while preserving exact primary exec alignment. */
 	UPROPERTY(config, EditAnywhere, Category = "K2 Layout")
 	bool bEnableHybridGridSnap;
 
-	/** Preserve authored event islands and local node groupings, or explicitly rebuild the layout. */
+	/** Preserve authored event islands, or rebuild them using the project Canonical Reflow style. */
 	UPROPERTY(config, EditAnywhere, Category = "K2 Layout")
 	EGraphFormatterK2LayoutMode K2LayoutMode;
 

@@ -12,6 +12,7 @@
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
 #include "FormatterSettings.h"
+#include "GraphFormattingStyle.h"
 #include "GraphEditor.h"
 #include "K2/GraphGeometrySnapshot.h"
 #include "K2/K2LayoutCore.h"
@@ -115,6 +116,7 @@ struct FReadabilityMetrics
 {
 	int32 OverlapPairCount = 0;
 	TSet<FString> OverlapPairs;
+	TSet<FString> InsufficientHorizontalNodeGaps;
 	int32 BackwardExecutionEdgeCount = 0;
 	TSet<FString> BackwardExecutionEdges;
 	TMap<FString, double> BackwardExecutionDistances;
@@ -124,6 +126,8 @@ struct FReadabilityMetrics
 	double PreferredExecutionVerticalError = 0.0;
 	TSet<FString> InsufficientPreferredExecutionGaps;
 	int32 BackwardDataEdgeCount = 0;
+	TSet<FString> BackwardDataEdges;
+	TMap<FString, double> BackwardDataDistances;
 	double BackwardDataDistance = 0.0;
 	TSet<FString> WiresThroughNodes;
 	TSet<FString> ExecutionWireCrossings;
@@ -134,6 +138,8 @@ struct FReadabilityMetrics
 	double MaximumExecutionRootVerticalDrift = 0.0;
 	double ExecutionRootColumnDeviationIncrease = 0.0;
 	int32 ExecutionRootOrderInversionCount = 0;
+	int32 MeasuredNodeCount = 0;
+	int32 MeasuredWirePathCount = 0;
 	bool bWorkBudgetExhausted = false;
 };
 
@@ -164,6 +170,20 @@ struct FMeasuredWirePath
 	TArray<FVector2D> RenderedPoints;
 	FBox2D RenderedBounds = FBox2D(EForceInit::ForceInit);
 	bool bExecution = false;
+};
+
+struct FPhysicalWireNodeMetrics
+{
+	TSet<FString> WiresThroughNodes;
+	int32 MeasuredWirePathCount = 0;
+	bool bWorkBudgetExhausted = false;
+	bool bMeasurementIncomplete = false;
+};
+
+struct FResolvedPhysicalWirePath
+{
+	const UEdGraphPin* InputPin = nullptr;
+	TArray<FVector2D> Waypoints;
 };
 
 [[nodiscard]]
@@ -240,6 +260,24 @@ FString MakeStablePinKey(const UEdGraphPin& Pin, const int32 PinOrdinal)
 [[nodiscard]]
 bool IsExecutionPin(const UEdGraphPin& Pin)
 { return Pin.PinType.PinCategory == UEdGraphSchema_K2::PC_Exec; }
+
+[[nodiscard]]
+bool IsFirstLinkedExecutionPin(const UEdGraphPin& Pin)
+{
+	if (!IsExecutionPin(Pin) || Pin.LinkedTo.IsEmpty()) { return false; }
+	const UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
+	if (Node == nullptr) { return false; }
+	for (const UEdGraphPin* Candidate : Node->Pins)
+	{
+		if (Candidate == nullptr || Candidate->Direction != Pin.Direction || !IsExecutionPin(*Candidate)
+			|| Candidate->LinkedTo.IsEmpty())
+		{
+			continue;
+		}
+		return Candidate == &Pin;
+	}
+	return false;
+}
 
 [[nodiscard]]
 FVector2D RectTopLeft(const FSlateRect& Rect)
@@ -452,10 +490,12 @@ bool IsPinAlignedRerouteTerminalContact(
 
 	const FVector2D* KnotPosition = Positions.Find(KnotRecord->Node);
 	if (KnotPosition == nullptr) { return false; }
-	const double KnotCenterX = KnotPosition->X + RerouteKnotWidth * 0.5;
 	for (const UEdGraphPin* KnotPin : KnotRecord->Node->Pins)
 	{
 		if (KnotPin == nullptr) { continue; }
+		const FAdapterPinRecord* KnotPinRecord = PinRecords.Find(KnotPin);
+		const double KnotAnchorX = KnotPosition->X
+								 + (KnotPinRecord != nullptr ? KnotPinRecord->Offset.X : RerouteKnotWidth * 0.5);
 		for (const UEdGraphPin* LinkedPin : KnotPin->LinkedTo)
 		{
 			if (LinkedPin == nullptr || LinkedPin->GetOwningNodeUnchecked() != SemanticRecord->Node
@@ -465,11 +505,11 @@ bool IsPinAlignedRerouteTerminalContact(
 			}
 			FVector2D SemanticAnchor;
 			if (TryResolvePinAnchor(*LinkedPin, PinRecords, Positions, SemanticAnchor)
-				&& FMath::IsNearlyEqual(KnotCenterX, SemanticAnchor.X, ReadabilityEpsilon))
+				&& FMath::IsNearlyEqual(KnotAnchorX, SemanticAnchor.X, ReadabilityEpsilon))
 			{
-				// A reroute centered on a directly connected pin necessarily straddles the node
-				// boundary by half of its tiny visual box. This is the intended terminal tangent,
-				// not a knot buried under an unrelated node.
+				// A reroute pin aligned to a directly connected pin can straddle the semantic node
+				// boundary with its tiny visual box. This is the intended terminal tangent, not a
+				// knot buried under an unrelated node.
 				return true;
 			}
 		}
@@ -481,10 +521,12 @@ void MeasureNodeReadability(
 	TConstArrayView<FAdapterNodeRecord> Nodes,
 	const TMap<const UEdGraphPin*, FAdapterPinRecord>& PinRecords,
 	const TMap<UEdGraphNode*, FVector2D>& Positions,
+	const double MinimumHorizontalGap,
 	FReadabilityWorkBudget& WorkBudget,
 	FReadabilityMetrics& OutMetrics
 )
 {
+	OutMetrics.MeasuredNodeCount = Nodes.Num();
 	for (int32 FirstIndex = 0; FirstIndex < Nodes.Num(); ++FirstIndex)
 	{
 		const FVector2D* FirstPosition = Positions.Find(Nodes[FirstIndex].Node);
@@ -505,6 +547,31 @@ void MeasureNodeReadability(
 			{
 				++OutMetrics.OverlapPairCount;
 				OutMetrics.OverlapPairs.Add(Nodes[FirstIndex].Key + TEXT("|") + Nodes[SecondIndex].Key);
+				continue;
+			}
+			// A reroute is a wire control point, not a semantic node column. Requiring a complete
+			// major-grid gutter beside its 16-pixel body blocks the exact input/output-column
+			// alignment the reroute exists to express. Positive-area overlaps remain guarded above.
+			if (Nodes[FirstIndex].Node->IsA<UK2Node_Knot>() || Nodes[SecondIndex].Node->IsA<UK2Node_Knot>())
+			{
+				continue;
+			}
+
+			const bool bVerticalRangesOverlap = FirstBounds.Min.Y < SecondBounds.Max.Y - ReadabilityEpsilon
+											 && SecondBounds.Min.Y < FirstBounds.Max.Y - ReadabilityEpsilon;
+			if (!bVerticalRangesOverlap) { continue; }
+			double HorizontalGap = DBL_MAX;
+			if (FirstBounds.Max.X <= SecondBounds.Min.X + ReadabilityEpsilon)
+			{
+				HorizontalGap = SecondBounds.Min.X - FirstBounds.Max.X;
+			}
+			else if (SecondBounds.Max.X <= FirstBounds.Min.X + ReadabilityEpsilon)
+			{
+				HorizontalGap = FirstBounds.Min.X - SecondBounds.Max.X;
+			}
+			if (HorizontalGap < MinimumHorizontalGap - ReadabilityEpsilon)
+			{
+				OutMetrics.InsufficientHorizontalNodeGaps.Add(Nodes[FirstIndex].Key + TEXT("|") + Nodes[SecondIndex].Key);
 			}
 		}
 	}
@@ -513,34 +580,341 @@ void MeasureNodeReadability(
 [[nodiscard]]
 bool SegmentIntersectsBoxInterior(const FVector2D Start, const FVector2D End, const FBox2D& Box)
 {
-	// Shrink the rectangle so a wire merely touching a node's border or terminating at a pin
-	// does not count as travelling underneath that node.
-	const FVector2D InteriorMin = Box.Min + FVector2D(ReadabilityEpsilon, ReadabilityEpsilon);
-	const FVector2D InteriorMax = Box.Max - FVector2D(ReadabilityEpsilon, ReadabilityEpsilon);
-	if (InteriorMin.X >= InteriorMax.X || InteriorMin.Y >= InteriorMax.Y) { return false; }
-
-	double MinimumTime = 0.0;
-	double MaximumTime = 1.0;
-	const FVector2D Delta = End - Start;
-	const auto ClipAxis =
-		[&MinimumTime, &MaximumTime](
-			const double StartValue, const double DeltaValue, const double MinimumValue, const double MaximumValue
-		)
+	if (FMath::Max(Start.X, End.X) <= Box.Min.X || FMath::Min(Start.X, End.X) >= Box.Max.X
+		|| FMath::Max(Start.Y, End.Y) <= Box.Min.Y || FMath::Min(Start.Y, End.Y) >= Box.Max.Y)
 	{
-		if (FMath::Abs(DeltaValue) <= UE_DOUBLE_SMALL_NUMBER)
-		{
-			return StartValue >= MinimumValue && StartValue <= MaximumValue;
-		}
-		double EntryTime = (MinimumValue - StartValue) / DeltaValue;
-		double ExitTime = (MaximumValue - StartValue) / DeltaValue;
-		if (EntryTime > ExitTime) { Swap(EntryTime, ExitTime); }
-		MinimumTime = FMath::Max(MinimumTime, EntryTime);
-		MaximumTime = FMath::Min(MaximumTime, ExitTime);
-		return MinimumTime <= MaximumTime;
+		return false;
+	}
+
+	const auto PointInside = [&Box](const FVector2D Point)
+	{
+		return Point.X > Box.Min.X + ReadabilityEpsilon && Point.X < Box.Max.X - ReadabilityEpsilon
+			&& Point.Y > Box.Min.Y + ReadabilityEpsilon && Point.Y < Box.Max.Y - ReadabilityEpsilon;
+	};
+	if (PointInside((Start + End) * 0.5)) { return true; }
+
+	const auto Cross = [](const FVector2D A, const FVector2D B, const FVector2D C)
+	{ return (B.X - A.X) * (C.Y - A.Y) - (B.Y - A.Y) * (C.X - A.X); };
+	const auto SegmentsCrossProperly = [&Cross](const FVector2D A, const FVector2D B, const FVector2D C, const FVector2D D)
+	{
+		const double First = Cross(A, B, C);
+		const double Second = Cross(A, B, D);
+		const double Third = Cross(C, D, A);
+		const double Fourth = Cross(C, D, B);
+		return ((First > ReadabilityEpsilon && Second < -ReadabilityEpsilon)
+				|| (First < -ReadabilityEpsilon && Second > ReadabilityEpsilon))
+			&& ((Third > ReadabilityEpsilon && Fourth < -ReadabilityEpsilon)
+				|| (Third < -ReadabilityEpsilon && Fourth > ReadabilityEpsilon));
 	};
 
-	return ClipAxis(Start.X, Delta.X, InteriorMin.X, InteriorMax.X)
-		&& ClipAxis(Start.Y, Delta.Y, InteriorMin.Y, InteriorMax.Y);
+	const FVector2D TopLeft = Box.Min;
+	const FVector2D TopRight(Box.Max.X, Box.Min.Y);
+	const FVector2D BottomLeft(Box.Min.X, Box.Max.Y);
+	const FVector2D BottomRight = Box.Max;
+	return SegmentsCrossProperly(Start, End, TopLeft, TopRight)
+		|| SegmentsCrossProperly(Start, End, TopRight, BottomRight)
+		|| SegmentsCrossProperly(Start, End, BottomRight, BottomLeft)
+		|| SegmentsCrossProperly(Start, End, BottomLeft, TopLeft);
+}
+
+[[nodiscard]]
+int32 FindPinOrdinal(const UEdGraphPin& Pin)
+{
+	const UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
+	return Node != nullptr ? Node->Pins.IndexOfByKey(&Pin) : INDEX_NONE;
+}
+
+[[nodiscard]]
+bool TryResolvePhysicalPinAnchor(
+	const UEdGraphPin& Pin,
+	const FGraphGeometrySnapshot& Geometry,
+	const TMap<UEdGraphNode*, FVector2D>& Positions,
+	FVector2D& OutAnchor
+)
+{
+	UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
+	const FVector2D* Position = Positions.Find(Node);
+	if (Node == nullptr || Position == nullptr) { return false; }
+
+	const FVector2D NodeSize = ResolveNodeSize(*Node, Geometry);
+	if (Node->IsA<UK2Node_Knot>())
+	{
+		OutAnchor = *Position + NodeSize * 0.5;
+		return true;
+	}
+
+	int32 DirectionOrdinal = 0;
+	bool bFoundPin = false;
+	for (const UEdGraphPin* Candidate : Node->Pins)
+	{
+		if (Candidate == &Pin)
+		{
+			bFoundPin = true;
+			break;
+		}
+		if (Candidate != nullptr && Candidate->Direction == Pin.Direction) { ++DirectionOrdinal; }
+	}
+	if (!bFoundPin) { return false; }
+
+	OutAnchor = *Position + ResolvePinOffset(Pin, Geometry, NodeSize, DirectionOrdinal);
+	return true;
+}
+
+[[nodiscard]]
+bool TryAveragePhysicalConnectedPinAnchor(
+	const UEdGraphPin& Pin,
+	const FGraphGeometrySnapshot& Geometry,
+	const TMap<UEdGraphNode*, FVector2D>& Positions,
+	FVector2D& OutAverage
+)
+{
+	FVector2D Sum = FVector2D::ZeroVector;
+	int32 Count = 0;
+	for (const UEdGraphPin* LinkedPin : Pin.LinkedTo)
+	{
+		FVector2D Anchor;
+		if (LinkedPin != nullptr && TryResolvePhysicalPinAnchor(*LinkedPin, Geometry, Positions, Anchor))
+		{
+			Sum += Anchor;
+			++Count;
+		}
+	}
+	if (Count == 0) { return false; }
+	OutAverage = Sum / static_cast<double>(Count);
+	return true;
+}
+
+[[nodiscard]]
+bool ShouldReversePhysicalKnotTangent(
+	const UEdGraphNode* Node, const FGraphGeometrySnapshot& Geometry, const TMap<UEdGraphNode*, FVector2D>& Positions
+)
+{
+	const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Node);
+	if (Knot == nullptr || Knot->GetInputPin() == nullptr || Knot->GetOutputPin() == nullptr) { return false; }
+
+	FVector2D AverageLeft;
+	FVector2D AverageRight;
+	const bool bLeftValid = TryAveragePhysicalConnectedPinAnchor(*Knot->GetInputPin(), Geometry, Positions, AverageLeft);
+	const bool bRightValid = TryAveragePhysicalConnectedPinAnchor(*Knot->GetOutputPin(), Geometry, Positions, AverageRight);
+	if (bLeftValid && bRightValid) { return AverageRight.X < AverageLeft.X; }
+
+	FVector2D Center;
+	if (!TryResolvePhysicalPinAnchor(*Knot->GetOutputPin(), Geometry, Positions, Center)) { return false; }
+	if (bLeftValid) { return Center.X < AverageLeft.X; }
+	return bRightValid && AverageRight.X < Center.X;
+}
+
+void ResolvePhysicalWirePaths(
+	const UEdGraphPin& CandidateInput,
+	const FGraphGeometrySnapshot& Geometry,
+	const TMap<UEdGraphNode*, FVector2D>& Positions,
+	TSet<const UEdGraphPin*>& Traversal,
+	TArray<FVector2D>& Waypoints,
+	TArray<FResolvedPhysicalWirePath>& OutPaths,
+	bool& bOutMeasurementIncomplete
+)
+{
+	if (Traversal.Contains(&CandidateInput))
+	{
+		bOutMeasurementIncomplete = true;
+		return;
+	}
+	Traversal.Add(&CandidateInput);
+
+	const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(CandidateInput.GetOwningNodeUnchecked());
+	if (Knot == nullptr || !FK2RerouteRouter::IsGeneratedRerouteNode(Knot) || &CandidateInput != Knot->GetInputPin())
+	{
+		if (CandidateInput.Direction == EGPD_Input)
+		{
+			FResolvedPhysicalWirePath& Path = OutPaths.AddDefaulted_GetRef();
+			Path.InputPin = &CandidateInput;
+			Path.Waypoints = Waypoints;
+		}
+		else
+		{
+			bOutMeasurementIncomplete = true;
+		}
+		Traversal.Remove(&CandidateInput);
+		return;
+	}
+
+	FVector2D KnotCenter;
+	if (!TryResolvePhysicalPinAnchor(CandidateInput, Geometry, Positions, KnotCenter))
+	{
+		bOutMeasurementIncomplete = true;
+		Traversal.Remove(&CandidateInput);
+		return;
+	}
+	Waypoints.Add(KnotCenter);
+	const UEdGraphPin* KnotOutput = Knot->GetOutputPin();
+	if (KnotOutput == nullptr || KnotOutput->LinkedTo.IsEmpty()) { bOutMeasurementIncomplete = true; }
+	else
+	{
+		for (const UEdGraphPin* LinkedPin : KnotOutput->LinkedTo)
+		{
+			if (LinkedPin == nullptr)
+			{
+				bOutMeasurementIncomplete = true;
+				continue;
+			}
+			ResolvePhysicalWirePaths(
+				*LinkedPin, Geometry, Positions, Traversal, Waypoints, OutPaths, bOutMeasurementIncomplete
+			);
+		}
+	}
+	Waypoints.Pop(EAllowShrinking::No);
+	Traversal.Remove(&CandidateInput);
+}
+
+[[nodiscard]]
+FPhysicalWireNodeMetrics MeasurePhysicalWireNodeIntersections(
+	const UEdGraph& Graph,
+	const FGraphGeometrySnapshot& Geometry,
+	const TMap<UEdGraphNode*, FVector2D>& Positions,
+	const int32 WorkBudget,
+	const TMap<FString, TArray<FVector2D>>* PlannedRouteOverrides = nullptr
+)
+{
+	FPhysicalWireNodeMetrics Metrics;
+	FReadabilityWorkBudget RemainingWork(WorkBudget);
+	TArray<UEdGraphNode*> Nodes;
+	Nodes.Reserve(Graph.Nodes.Num());
+	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
+	{
+		UEdGraphNode* Node = NodePointer.Get();
+		if (Node == nullptr || Node->IsA<UEdGraphNode_Comment>() || FK2RerouteRouter::IsGeneratedRerouteNode(Node))
+		{
+			continue;
+		}
+		if (!Positions.Contains(Node))
+		{
+			Metrics.bMeasurementIncomplete = true;
+			continue;
+		}
+		Nodes.Add(Node);
+	}
+
+	TSet<FString> MeasuredWireKeys;
+	for (UEdGraphNode* OutputNode : Nodes)
+	{
+		if (OutputNode == nullptr) { continue; }
+		for (const UEdGraphPin* OutputPin : OutputNode->Pins)
+		{
+			if (OutputPin == nullptr || OutputPin->Direction != EGPD_Output) { continue; }
+			for (const UEdGraphPin* LinkedPin : OutputPin->LinkedTo)
+			{
+				if (LinkedPin == nullptr)
+				{
+					Metrics.bMeasurementIncomplete = true;
+					continue;
+				}
+
+				TSet<const UEdGraphPin*> Traversal;
+				TArray<FVector2D> ExistingWaypoints;
+				TArray<FResolvedPhysicalWirePath> LogicalPaths;
+				ResolvePhysicalWirePaths(
+					*LinkedPin, Geometry, Positions, Traversal, ExistingWaypoints, LogicalPaths, Metrics.bMeasurementIncomplete
+				);
+				for (const FResolvedPhysicalWirePath& LogicalPath : LogicalPaths)
+				{
+					const UEdGraphPin* InputPin = LogicalPath.InputPin;
+					UEdGraphNode* InputNode = InputPin != nullptr ? InputPin->GetOwningNodeUnchecked() : nullptr;
+					const int32 OutputPinOrdinal = FindPinOrdinal(*OutputPin);
+					const int32 InputPinOrdinal = InputPin != nullptr ? FindPinOrdinal(*InputPin) : INDEX_NONE;
+					if (InputPin == nullptr || InputPin->Direction != EGPD_Input || InputNode == nullptr
+						|| InputNode->GetGraph() != &Graph || OutputPinOrdinal == INDEX_NONE
+						|| InputPinOrdinal == INDEX_NONE)
+					{
+						Metrics.bMeasurementIncomplete = true;
+						continue;
+					}
+
+					FVector2D OutputAnchor;
+					FVector2D InputAnchor;
+					if (!TryResolvePhysicalPinAnchor(*OutputPin, Geometry, Positions, OutputAnchor)
+						|| !TryResolvePhysicalPinAnchor(*InputPin, Geometry, Positions, InputAnchor))
+					{
+						Metrics.bMeasurementIncomplete = true;
+						continue;
+					}
+
+					const bool bExecution = IsExecutionPin(*OutputPin) && IsExecutionPin(*InputPin);
+					const FString EdgeKey = FString::Printf(
+						TEXT("%s:%s/%s->%s/%s"),
+						bExecution ? TEXT("E") : TEXT("D"),
+						*MakeStableNodeKey(Graph, *OutputNode),
+						*MakeStablePinKey(*OutputPin, OutputPinOrdinal),
+						*MakeStableNodeKey(Graph, *InputNode),
+						*MakeStablePinKey(*InputPin, InputPinOrdinal)
+					);
+					if (MeasuredWireKeys.Contains(EdgeKey)) { continue; }
+					MeasuredWireKeys.Add(EdgeKey);
+
+					TArray<FVector2D> LogicalPoints;
+					LogicalPoints.Add(OutputAnchor);
+					if (PlannedRouteOverrides != nullptr)
+					{
+						if (const TArray<FVector2D>* Override = PlannedRouteOverrides->Find(EdgeKey))
+						{
+							LogicalPoints.Append(*Override);
+						}
+						else
+						{
+							LogicalPoints.Append(LogicalPath.Waypoints);
+						}
+					}
+					else
+					{
+						LogicalPoints.Append(LogicalPath.Waypoints);
+					}
+					LogicalPoints.Add(InputAnchor);
+					const TArray<FVector2D> RenderedPoints = FK2RerouteRouter::BuildRenderedPolyline(
+						LogicalPoints,
+						ShouldReversePhysicalKnotTangent(OutputNode, Geometry, Positions),
+						ShouldReversePhysicalKnotTangent(InputNode, Geometry, Positions)
+					);
+					if (!RemainingWork.TryConsume(RenderedPoints.Num()))
+					{
+						Metrics.bWorkBudgetExhausted = true;
+						return Metrics;
+					}
+					++Metrics.MeasuredWirePathCount;
+
+					for (UEdGraphNode* ObstacleNode : Nodes)
+					{
+						if (ObstacleNode == nullptr || ObstacleNode == OutputNode || ObstacleNode == InputNode)
+						{
+							continue;
+						}
+						const FVector2D* ObstaclePosition = Positions.Find(ObstacleNode);
+						if (ObstaclePosition == nullptr)
+						{
+							Metrics.bMeasurementIncomplete = true;
+							continue;
+						}
+						const FBox2D ObstacleBounds =
+							MakeNodeBox(*ObstaclePosition, ResolveNodeSize(*ObstacleNode, Geometry));
+						for (int32 PointIndex = 1; PointIndex < RenderedPoints.Num(); ++PointIndex)
+						{
+							if (!RemainingWork.TryConsume(1))
+							{
+								Metrics.bWorkBudgetExhausted = true;
+								return Metrics;
+							}
+							if (SegmentIntersectsBoxInterior(
+									RenderedPoints[PointIndex - 1], RenderedPoints[PointIndex], ObstacleBounds
+								))
+							{
+								Metrics.WiresThroughNodes.Add(EdgeKey + TEXT("|") + MakeStableNodeKey(Graph, *ObstacleNode));
+								break;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return Metrics;
 }
 
 [[nodiscard]]
@@ -644,9 +1018,15 @@ void MeasureWireReadability(
 		else
 		{
 			OutMetrics.BackwardDataDistance += BackwardDistance;
-			OutMetrics.BackwardDataEdgeCount += BackwardDistance > ReadabilityEpsilon ? 1 : 0;
+			if (BackwardDistance > ReadabilityEpsilon)
+			{
+				++OutMetrics.BackwardDataEdgeCount;
+				OutMetrics.BackwardDataEdges.Add(Edge.Key);
+				OutMetrics.BackwardDataDistances.Add(Edge.Key, BackwardDistance);
+			}
 		}
 	}
+	OutMetrics.MeasuredWirePathCount = WirePaths.Num();
 
 	for (const FMeasuredWirePath& Path : WirePaths)
 	{
@@ -843,7 +1223,7 @@ FReadabilityMetrics MeasureReadability(
 {
 	FReadabilityMetrics Metrics;
 	FReadabilityWorkBudget RemainingWork(WorkBudget);
-	MeasureNodeReadability(Nodes, PinRecords, Positions, RemainingWork, Metrics);
+	MeasureNodeReadability(Nodes, PinRecords, Positions, MinimumPreferredExecutionGap, RemainingWork, Metrics);
 	if (!Metrics.bWorkBudgetExhausted)
 	{
 		MeasureWireReadability(
@@ -923,6 +1303,13 @@ FString FindHardReadabilityRegression(
 			*FindFirstNewKey(Candidate.OverlapPairs, Original.OverlapPairs)
 		);
 	}
+	if (ContainsNewKey(Candidate.InsufficientHorizontalNodeGaps, Original.InsufficientHorizontalNodeGaps))
+	{
+		return FString::Printf(
+			TEXT("the candidate creates a sub-cell horizontal node gap (%s)"),
+			*FindFirstNewKey(Candidate.InsufficientHorizontalNodeGaps, Original.InsufficientHorizontalNodeGaps)
+		);
+	}
 	if (ContainsNewKey(Candidate.BackwardExecutionEdges, Original.BackwardExecutionEdges))
 	{
 		return TEXT("the candidate makes execution flow run farther backward");
@@ -957,16 +1344,34 @@ FString FindWireThroughNodeRegression(
 	const FReadabilityMetrics& Original, const FReadabilityMetrics& Candidate, const bool bAllowRerouteTradeoffs
 )
 {
+	(void)bAllowRerouteTradeoffs;
 	if (ContainsNewKey(Candidate.WiresThroughNodes, Original.WiresThroughNodes))
 	{
-		const int32 AllowedIncrease = bAllowRerouteTradeoffs ? 1 : 0;
-		if (Candidate.WiresThroughNodes.Num() > Original.WiresThroughNodes.Num() + AllowedIncrease)
-		{
-			return FString::Printf(
-				TEXT("the candidate makes a wire pass through a new node (%s)"),
-				*FindFirstNewKey(Candidate.WiresThroughNodes, Original.WiresThroughNodes)
-			);
-		}
+		return FString::Printf(
+			TEXT("the candidate makes a wire pass through a new node (%s)"),
+			*FindFirstNewKey(Candidate.WiresThroughNodes, Original.WiresThroughNodes)
+		);
+	}
+	return FString();
+}
+
+[[nodiscard]]
+FString FindPhysicalWireNodeRegression(const FPhysicalWireNodeMetrics& Original, const FPhysicalWireNodeMetrics& Candidate)
+{
+	if (Original.bWorkBudgetExhausted || Candidate.bWorkBudgetExhausted)
+	{
+		return TEXT("the physical wire/node safety oracle exhausted its deterministic work budget");
+	}
+	if (Original.bMeasurementIncomplete || Candidate.bMeasurementIncomplete)
+	{
+		return TEXT("the physical wire/node safety oracle could not measure every real graph link");
+	}
+	if (ContainsNewKey(Candidate.WiresThroughNodes, Original.WiresThroughNodes))
+	{
+		return FString::Printf(
+			TEXT("the physical graph gains a new wire-under-node pair (%s)"),
+			*FindFirstNewKey(Candidate.WiresThroughNodes, Original.WiresThroughNodes)
+		);
 	}
 	return FString();
 }
@@ -980,6 +1385,14 @@ FString FindBackwardDataRegression(const FReadabilityMetrics& Original, const FR
 			Candidate.BackwardDataDistance, Original.BackwardDataDistance, LayoutCellSize * 2.0, MaterialReadabilityRatio
 		))
 	{
+		const bool bImprovesRequiredSpacing =
+			Candidate.InsufficientHorizontalNodeGaps.Num() < Original.InsufficientHorizontalNodeGaps.Num()
+			|| Candidate.InsufficientPreferredExecutionGaps.Num() < Original.InsufficientPreferredExecutionGaps.Num();
+		if (bImprovesRequiredSpacing
+			&& Candidate.BackwardDataEdgeCount <= Original.BackwardDataEdgeCount + AllowedBackwardDataIncrease)
+		{
+			return FString();
+		}
 		const int32 OriginalStructuralDefects = Original.OverlapPairCount + Original.ExecutionWireCrossingCount
 											  + Original.WiresThroughNodes.Num();
 		const int32 CandidateStructuralDefects = Candidate.OverlapPairCount + Candidate.ExecutionWireCrossingCount
@@ -991,8 +1404,70 @@ FString FindBackwardDataRegression(const FReadabilityMetrics& Original, const FR
 		// conservative backward-data gate.
 		if (OriginalStructuralDefects < 8 || CandidateStructuralDefects * 2 > OriginalStructuralDefects)
 		{
-			return TEXT("the candidate introduces materially worse backward data wiring");
+			const FString FirstNewEdge = FindFirstNewKey(Candidate.BackwardDataEdges, Original.BackwardDataEdges);
+			return FString::Printf(
+				TEXT(
+					"the candidate introduces materially worse backward data wiring "
+					"(edges %d->%d, distance %.0f->%.0f%s%s)"
+				),
+				Original.BackwardDataEdgeCount,
+				Candidate.BackwardDataEdgeCount,
+				Original.BackwardDataDistance,
+				Candidate.BackwardDataDistance,
+				FirstNewEdge.IsEmpty() ? TEXT("") : TEXT(", first new edge "),
+				*FirstNewEdge
+			);
 		}
+	}
+	return FString();
+}
+
+[[nodiscard]]
+FString FindMonotonicStepRegression(const FReadabilityMetrics& Accepted, const FReadabilityMetrics& Candidate)
+{
+	if (Candidate.BackwardExecutionEdgeCount > Accepted.BackwardExecutionEdgeCount
+		|| Candidate.BackwardExecutionDistance > Accepted.BackwardExecutionDistance + ReadabilityEpsilon)
+	{
+		return FString::Printf(
+			TEXT("the step would increase backward execution wiring (edges %d->%d, distance %.0f->%.0f)"),
+			Accepted.BackwardExecutionEdgeCount,
+			Candidate.BackwardExecutionEdgeCount,
+			Accepted.BackwardExecutionDistance,
+			Candidate.BackwardExecutionDistance
+		);
+	}
+	if (Candidate.NonStraightPreferredExecutionEdgeCount > Accepted.NonStraightPreferredExecutionEdgeCount
+		|| Candidate.PreferredExecutionVerticalError > Accepted.PreferredExecutionVerticalError + ReadabilityEpsilon)
+	{
+		return FString::Printf(
+			TEXT("the step would bend execution wiring (bends %d->%d, error %.0f->%.0f)"),
+			Accepted.NonStraightPreferredExecutionEdgeCount,
+			Candidate.NonStraightPreferredExecutionEdgeCount,
+			Accepted.PreferredExecutionVerticalError,
+			Candidate.PreferredExecutionVerticalError
+		);
+	}
+	if (ContainsNewKey(Candidate.ExecutionWireCrossings, Accepted.ExecutionWireCrossings))
+	{
+		return TEXT("the step would replace an execution-wire crossing with a new crossing pair");
+	}
+	if (Candidate.BackwardDataEdgeCount > Accepted.BackwardDataEdgeCount
+		|| Candidate.BackwardDataDistance > Accepted.BackwardDataDistance + ReadabilityEpsilon)
+	{
+		const bool bImprovesRequiredSpacing =
+			Candidate.InsufficientHorizontalNodeGaps.Num() < Accepted.InsufficientHorizontalNodeGaps.Num()
+			|| Candidate.InsufficientPreferredExecutionGaps.Num() < Accepted.InsufficientPreferredExecutionGaps.Num();
+		if (bImprovesRequiredSpacing && Candidate.BackwardDataEdgeCount <= Accepted.BackwardDataEdgeCount)
+		{
+			return FString();
+		}
+		return FString::Printf(
+			TEXT("the step would increase backward data wiring (edges %d->%d, distance %.0f->%.0f)"),
+			Accepted.BackwardDataEdgeCount,
+			Candidate.BackwardDataEdgeCount,
+			Accepted.BackwardDataDistance,
+			Candidate.BackwardDataDistance
+		);
 	}
 	return FString();
 }
@@ -1000,9 +1475,10 @@ FString FindBackwardDataRegression(const FReadabilityMetrics& Original, const FR
 [[nodiscard]]
 FString FindDataCrossingRegression(const FReadabilityMetrics& Original, const FReadabilityMetrics& Candidate)
 {
-	if (Candidate.DataWireCrossingCount > Original.DataWireCrossingCount)
+	if (ContainsNewKey(Candidate.DataWireCrossings, Original.DataWireCrossings)
+		|| Candidate.DataWireCrossingCount > Original.DataWireCrossingCount)
 	{
-		return TEXT("the candidate increases total data-wire crossing multiplicity");
+		return TEXT("the candidate increases data-wire crossing pairs or multiplicity");
 	}
 	return FString();
 }
@@ -1027,6 +1503,7 @@ bool HasMaterialReadabilityImprovement(
 )
 {
 	return Candidate.OverlapPairCount < Original.OverlapPairCount
+		|| Candidate.InsufficientHorizontalNodeGaps.Num() < Original.InsufficientHorizontalNodeGaps.Num()
 		|| Candidate.BackwardExecutionEdgeCount < Original.BackwardExecutionEdgeCount
 		|| Candidate.BackwardExecutionDistance + LayoutCellSize < Original.BackwardExecutionDistance
 		|| Candidate.NonStraightPreferredExecutionEdgeCount < Original.NonStraightPreferredExecutionEdgeCount
@@ -1045,7 +1522,8 @@ FString FindAuthoredMovementRegression(
 	const TMap<UEdGraphNode*, FVector2D>& CandidatePositions,
 	const FReadabilityMetrics& OriginalReadability,
 	const FReadabilityMetrics& CandidateReadability,
-	const double LayoutCellSize
+	const double LayoutCellSize,
+	const bool bAllowBroadHorizontalSpacingExpansion = false
 )
 {
 	TSet<UEdGraphNode*> AuthoredNodeSet;
@@ -1159,6 +1637,7 @@ FString FindAuthoredMovementRegression(
 	int32 LargeMovementCount = 0;
 	double MaximumNormalizedMovement = 0.0;
 	const UEdGraphNode* FurthestMovedNode = nullptr;
+	bool bLargeMovementsAreForwardWithLocalVerticalDrift = true;
 	// A locally authored node can need one full execution-spacing column plus up to half a
 	// coarse-grid cell of snap correction. Treat that combined adjustment as local; otherwise a
 	// valid 620 -> 768 correction is postponed until a second formatter invocation.
@@ -1179,12 +1658,50 @@ FString FindAuthoredMovementRegression(
 			MaximumNormalizedMovement = NormalizedMovement;
 			FurthestMovedNode = Node.Node;
 		}
-		if (NormalizedMovement > LocalMovementRadius + ReadabilityEpsilon) { ++LargeMovementCount; }
+		if (NormalizedMovement > LocalMovementRadius + ReadabilityEpsilon)
+		{
+			++LargeMovementCount;
+			const FVector2D AuthoredDelta = CandidatePosition != nullptr ? *CandidatePosition - Node.OriginalPosition
+																		 : FVector2D::ZeroVector;
+			bLargeMovementsAreForwardWithLocalVerticalDrift &= AuthoredDelta.X >= -ReadabilityEpsilon
+															&& FMath::Abs(AuthoredDelta.Y)
+																   <= LocalMovementRadius + ReadabilityEpsilon;
+		}
 	}
 	if (LargeMovementCount == 0) { return FString(); }
 
 	const bool bReadabilityImproved =
 		HasMaterialReadabilityImprovement(OriginalReadability, CandidateReadability, LayoutCellSize);
+	bool bPreservesHorizontalOrder = bAllowBroadHorizontalSpacingExpansion;
+	for (int32 LeftIndex = 0; bAllowBroadHorizontalSpacingExpansion && LeftIndex < Nodes.Num() && bPreservesHorizontalOrder;
+		 ++LeftIndex)
+	{
+		const FAdapterNodeRecord& Left = Nodes[LeftIndex];
+		const FVector2D* LeftCandidatePosition = CandidatePositions.Find(Left.Node);
+		const FVector2D LeftCandidate = LeftCandidatePosition != nullptr ? *LeftCandidatePosition : Left.OriginalPosition;
+		for (int32 RightIndex = 0; RightIndex < Nodes.Num(); ++RightIndex)
+		{
+			const FAdapterNodeRecord& Right = Nodes[RightIndex];
+			if (Left.OriginalPosition.X + ReadabilityEpsilon >= Right.OriginalPosition.X) { continue; }
+			const FVector2D* RightCandidatePosition = CandidatePositions.Find(Right.Node);
+			const FVector2D RightCandidate = RightCandidatePosition != nullptr ? *RightCandidatePosition
+																			   : Right.OriginalPosition;
+			const bool bAuthoredRowsOverlap =
+				Left.OriginalPosition.Y < Right.OriginalPosition.Y + Right.Size.Y - ReadabilityEpsilon
+				&& Right.OriginalPosition.Y < Left.OriginalPosition.Y + Left.Size.Y - ReadabilityEpsilon;
+			const bool bCandidateRowsOverlap = LeftCandidate.Y < RightCandidate.Y + Right.Size.Y - ReadabilityEpsilon
+											&& RightCandidate.Y < LeftCandidate.Y + Left.Size.Y - ReadabilityEpsilon;
+			if (!bAuthoredRowsOverlap && !bCandidateRowsOverlap) { continue; }
+			if (LeftCandidate.X > RightCandidate.X + ReadabilityEpsilon)
+			{
+				bPreservesHorizontalOrder = false;
+				break;
+			}
+		}
+	}
+	const bool bOrderPreservingHorizontalSpacingExpansion = bAllowBroadHorizontalSpacingExpansion
+														 && bReadabilityImproved && bPreservesHorizontalOrder
+														 && bLargeMovementsAreForwardWithLocalVerticalDrift;
 	const int32 OriginalStructuralDefectCount = OriginalReadability.OverlapPairCount
 											  + OriginalReadability.ExecutionWireCrossingCount
 											  + OriginalReadability.WiresThroughNodes.Num();
@@ -1196,16 +1713,23 @@ FString FindAuthoredMovementRegression(
 							   || OriginalReadability.WiresThroughNodes.Num() > Nodes.Num() * 2 || bDenseCrossingField;
 	// Preserve mode must not let a small tail of an otherwise hand-authored graph "walk" several
 	// columns on every invocation merely because earlier safe moves made the next rank admissible.
-	// Whole-paragraph root normalization is removed above, and severely tangled generated graphs
-	// remain eligible for a complete reflow.
+	// A checked forward-only suffix expansion is exempt because its total displacement grows with
+	// chain length; every admitted cell still has to remove a measured defect without changing order.
 	const double MaximumAuthoredMovementRadius = LayoutCellSize * 12.0;
-	if (!bSeverelyTangled && MaximumNormalizedMovement > MaximumAuthoredMovementRadius + ReadabilityEpsilon)
+	if (!bSeverelyTangled && !bOrderPreservingHorizontalSpacingExpansion
+		&& MaximumNormalizedMovement > MaximumAuthoredMovementRadius + ReadabilityEpsilon)
 	{
 		return FString::Printf(
-			TEXT("the candidate moves authored node '%s' %.0f units beyond its paragraph translation (maximum %.0f)"),
+			TEXT(
+				"the candidate moves authored node '%s' %.0f units beyond its paragraph translation (maximum %.0f; "
+				"broad=%s, horizontal-order=%s, local-vertical-drift=%s)"
+			),
 			FurthestMovedNode != nullptr ? *FurthestMovedNode->GetName() : TEXT("<unknown>"),
 			MaximumNormalizedMovement,
-			MaximumAuthoredMovementRadius
+			MaximumAuthoredMovementRadius,
+			bAllowBroadHorizontalSpacingExpansion ? TEXT("yes") : TEXT("no"),
+			bPreservesHorizontalOrder ? TEXT("yes") : TEXT("no"),
+			bLargeMovementsAreForwardWithLocalVerticalDrift ? TEXT("yes") : TEXT("no")
 		);
 	}
 	// Preserve mode is deliberately conservative. A small graph may move up to three helper nodes
@@ -1218,14 +1742,20 @@ FString FindAuthoredMovementRegression(
 			? Nodes.Num()
 			: (bReadabilityImproved ? FMath::Max(3, FMath::CeilToInt(static_cast<double>(Nodes.Num()) * 0.65))
 									: FMath::Max(1, FMath::FloorToInt(static_cast<double>(Nodes.Num()) * 0.35)));
-	if (LargeMovementCount > AllowedLargeMovementCount)
+	if (LargeMovementCount > AllowedLargeMovementCount && !bOrderPreservingHorizontalSpacingExpansion)
 	{
 		return FString::Printf(
-			TEXT("the candidate moves %d of %d authored nodes beyond the local %.0f-unit movement radius%s"),
+			TEXT(
+				"the candidate moves %d of %d authored nodes beyond the local %.0f-unit movement radius%s "
+				"(broad=%s, horizontal-order=%s, local-vertical-drift=%s)"
+			),
 			LargeMovementCount,
 			Nodes.Num(),
 			LocalMovementRadius,
-			bReadabilityImproved ? TEXT(" despite its readability gain") : TEXT(" without a material readability gain")
+			bReadabilityImproved ? TEXT(" despite its readability gain") : TEXT(" without a material readability gain"),
+			bAllowBroadHorizontalSpacingExpansion ? TEXT("yes") : TEXT("no"),
+			bPreservesHorizontalOrder ? TEXT("yes") : TEXT("no"),
+			bLargeMovementsAreForwardWithLocalVerticalDrift ? TEXT("yes") : TEXT("no")
 		);
 	}
 	return FString();
@@ -1290,7 +1820,8 @@ FCandidateReadabilityEvaluation EvaluateReadabilityCandidate(
 	const FReadabilityEvaluationContext& Context,
 	const TMap<UEdGraphNode*, FVector2D>& CandidatePositions,
 	const bool bUsePlannedRoutes,
-	const bool bAllowRerouteTradeoffs = false
+	const bool bAllowRerouteTradeoffs = false,
+	const bool bAllowBroadHorizontalSpacingExpansion = false
 )
 {
 	FCandidateReadabilityEvaluation Evaluation;
@@ -1315,7 +1846,12 @@ FCandidateReadabilityEvaluation EvaluateReadabilityCandidate(
 	if (Evaluation.Regression.IsEmpty() && Context.bPreserveHumanLayout)
 	{
 		Evaluation.Regression = FindAuthoredMovementRegression(
-			Context.AuthoredNodes, CandidatePositions, Context.OriginalReadability, Evaluation.Metrics, Context.LayoutCellSize
+			Context.AuthoredNodes,
+			CandidatePositions,
+			Context.OriginalReadability,
+			Evaluation.Metrics,
+			Context.LayoutCellSize,
+			bAllowBroadHorizontalSpacingExpansion
 		);
 	}
 	return Evaluation;
@@ -1327,6 +1863,11 @@ struct FConservativeFallbackResult
 	FReadabilityMetrics Readability;
 	TArray<FString> Diagnostics;
 	int32 MovedNodeCount = 0;
+	int32 EvaluatedStepCount = 0;
+	int32 AcceptedStepCount = 0;
+	int32 RejectedStepCount = 0;
+	bool bReachedFixedPoint = true;
+	bool bUsedBroadHorizontalSpacingExpansion = false;
 };
 
 [[nodiscard]]
@@ -1497,17 +2038,23 @@ TMap<UEdGraphNode*, FVector2D> BuildAuthoredRerouteColumnAlignments(
 			bBranchingBus |= FindSemanticTargetInputX(*Chain[Index], Unused);
 		}
 
-		TMap<UEdGraphNode*, double> DesiredCenters;
+		TMap<UEdGraphNode*, double> DesiredAnchors;
+		TMap<UEdGraphNode*, EEdGraphPinDirection> DesiredPinDirections;
 		if (bBranchingBus)
 		{
 			double FirstInputX = 0.0;
-			if (FindSemanticTargetInputX(*Chain[0], FirstInputX)) { DesiredCenters.Add(Chain[0], FirstInputX); }
+			if (FindSemanticTargetInputX(*Chain[0], FirstInputX))
+			{
+				DesiredAnchors.Add(Chain[0], FirstInputX);
+				DesiredPinDirections.Add(Chain[0], EGPD_Output);
+			}
 			for (int32 Index = 1; Index < Chain.Num(); ++Index)
 			{
 				double PreviousOutputX = 0.0;
 				if (FindSemanticTargetOutputX(*Chain[Index - 1], PreviousOutputX))
 				{
-					DesiredCenters.Add(Chain[Index], PreviousOutputX);
+					DesiredAnchors.Add(Chain[Index], PreviousOutputX);
+					DesiredPinDirections.Add(Chain[Index], EGPD_Output);
 				}
 			}
 			// In a branching bus, every knot after the first is the outgoing continuation of the
@@ -1528,21 +2075,37 @@ TMap<UEdGraphNode*, FVector2D> BuildAuthoredRerouteColumnAlignments(
 					double OutputX = 0.0;
 					if (ResolvePinX(Edge->OutputPin, OutputX))
 					{
-						DesiredCenters.Add(Chain[0], OutputX);
+						DesiredAnchors.Add(Chain[0], OutputX);
+						DesiredPinDirections.Add(Chain[0], EGPD_Input);
 						break;
 					}
 				}
 			}
 			double LastInputX = 0.0;
-			if (FindSemanticTargetInputX(*Chain.Last(), LastInputX)) { DesiredCenters.Add(Chain.Last(), LastInputX); }
+			if (FindSemanticTargetInputX(*Chain.Last(), LastInputX))
+			{
+				DesiredAnchors.Add(Chain.Last(), LastInputX);
+				DesiredPinDirections.Add(Chain.Last(), EGPD_Output);
+			}
 		}
 
-		for (const TPair<UEdGraphNode*, double>& Alignment : DesiredCenters)
+		for (const TPair<UEdGraphNode*, double>& Alignment : DesiredAnchors)
 		{
 			const FVector2D* Position = Positions.Find(Alignment.Key);
 			if (Position == nullptr) { continue; }
+			double KnotPinOffsetX = RerouteKnotWidth * 0.5;
+			const EEdGraphPinDirection DesiredDirection = DesiredPinDirections.FindChecked(Alignment.Key);
+			for (const UEdGraphPin* Pin : Alignment.Key->Pins)
+			{
+				if (Pin == nullptr || Pin->Direction != DesiredDirection) { continue; }
+				if (const FAdapterPinRecord* PinRecord = PinRecords.Find(Pin))
+				{
+					KnotPinOffsetX = PinRecord->Offset.X;
+					break;
+				}
+			}
 			const FVector2D AlignedPosition(
-				static_cast<double>(FMath::RoundToInt(Alignment.Value - RerouteKnotWidth * 0.5)), Position->Y
+				static_cast<double>(FMath::RoundToInt(Alignment.Value - KnotPinOffsetX)), Position->Y
 			);
 			if (!Position->Equals(AlignedPosition, ReadabilityEpsilon)) { Result.Add(Alignment.Key, AlignedPosition); }
 		}
@@ -1554,7 +2117,9 @@ TMap<UEdGraphNode*, FVector2D> BuildAuthoredRerouteColumnAlignments(
 FConservativeFallbackResult BuildConservativeFallback(
 	const FReadabilityEvaluationContext& ReadabilityContext,
 	TConstArrayView<FAdapterEdgeRecord> LayoutEdges,
-	const TMap<UEdGraphNode*, FVector2D>& PreferredPositions
+	const TMap<UEdGraphNode*, FVector2D>& PreferredPositions,
+	const TSet<const UEdGraphNode*>& LockedNodes,
+	TFunctionRef<FString(const TMap<UEdGraphNode*, FVector2D>&, bool, bool)> FindGlobalRegression
 )
 {
 	FConservativeFallbackResult Result;
@@ -1565,27 +2130,77 @@ FConservativeFallbackResult BuildConservativeFallback(
 
 	TMap<const UEdGraphNode*, FString> LastRejectedMoves;
 	TMap<const UEdGraphNode*, FString> LastForwardExecutionShiftRejections;
-	const auto TryPositionWithPolicy = [&ReadabilityContext, &Result, &Current, &LastRejectedMoves](
-										   UEdGraphNode& Node, const FVector2D Position, const bool bAllowRerouteTradeoffs
-									   )
+	FString LastRejectedCoherentMove;
+	int32 ImprovingRightSideRejectionDiagnosticCount = 0;
+	const auto FindMetricGatedRegression = [&ReadabilityContext, &Result, &Current, &FindGlobalRegression](
+											   const FCandidateReadabilityEvaluation& Trial,
+											   const bool bAllowRerouteTradeoffs,
+											   const bool bRequireReadabilityImprovement,
+											   const bool bAllowBroadHorizontalSpacingExpansion
+										   )
 	{
+		if (!Trial.Regression.IsEmpty()) { return Trial.Regression; }
+		if (FString StepRegression = FindMonotonicStepRegression(Current.Metrics, Trial.Metrics); !StepRegression.IsEmpty())
+		{
+			return StepRegression;
+		}
+		if ((bRequireReadabilityImprovement || bAllowBroadHorizontalSpacingExpansion)
+			&& !HasMaterialReadabilityImprovement(Current.Metrics, Trial.Metrics, ReadabilityContext.LayoutCellSize))
+		{
+			return bAllowBroadHorizontalSpacingExpansion
+					 ? FString(TEXT("the broad horizontal spacing expansion would not itself materially improve readability"))
+					 : FString(TEXT("it would not materially improve readability"));
+		}
+		return FindGlobalRegression(
+			Result.Positions, bAllowRerouteTradeoffs, Result.bUsedBroadHorizontalSpacingExpansion || bAllowBroadHorizontalSpacingExpansion
+		);
+	};
+	const auto IsOneCellForwardHorizontalExpansion =
+		[&ReadabilityContext, &Result](const TMap<UEdGraphNode*, FVector2D>& PreviousPositions)
+	{
+		if (PreviousPositions.Num() <= 1) { return false; }
+		TOptional<double> AgreedHorizontalDelta;
+		for (const TPair<UEdGraphNode*, FVector2D>& Previous : PreviousPositions)
+		{
+			const FVector2D Delta = Result.Positions.FindChecked(Previous.Key) - Previous.Value;
+			if (Delta.X <= ReadabilityEpsilon || Delta.X > ReadabilityContext.LayoutCellSize + ReadabilityEpsilon
+				|| FMath::Abs(Delta.Y) > ReadabilityEpsilon
+				|| (AgreedHorizontalDelta.IsSet()
+					&& !FMath::IsNearlyEqual(AgreedHorizontalDelta.GetValue(), Delta.X, ReadabilityEpsilon)))
+			{
+				return false;
+			}
+			AgreedHorizontalDelta = Delta.X;
+		}
+		return true;
+	};
+	const auto TryPositionWithPolicy =
+		[&ReadabilityContext, &Result, &Current, &LastRejectedMoves, &LockedNodes, &FindMetricGatedRegression](
+			UEdGraphNode& Node, const FVector2D Position, const bool bAllowRerouteTradeoffs
+		)
+	{
+		if (LockedNodes.Contains(&Node)) { return false; }
 		FVector2D* Existing = Result.Positions.Find(&Node);
 		if (Existing == nullptr || Existing->Equals(Position, ReadabilityEpsilon)) { return false; }
 		const FVector2D Previous = *Existing;
 		*Existing = Position;
 		FCandidateReadabilityEvaluation Trial =
 			EvaluateReadabilityCandidate(ReadabilityContext, Result.Positions, false, bAllowRerouteTradeoffs);
-		if (!Trial.Regression.IsEmpty())
+		++Result.EvaluatedStepCount;
+		const FString Regression = FindMetricGatedRegression(Trial, bAllowRerouteTradeoffs, false, false);
+		if (!Regression.IsEmpty())
 		{
+			++Result.RejectedStepCount;
 			LastRejectedMoves.Add(
 				&Node,
 				FString::Printf(
-					TEXT("moving '%s' to (%.0f, %.0f) would cause %s"), *Node.GetName(), Position.X, Position.Y, *Trial.Regression
+					TEXT("moving '%s' to (%.0f, %.0f) was skipped because %s"), *Node.GetName(), Position.X, Position.Y, *Regression
 				)
 			);
 			*Existing = Previous;
 			return false;
 		}
+		++Result.AcceptedStepCount;
 		LastRejectedMoves.Remove(&Node);
 		Current = MoveTemp(Trial);
 		Result.Readability = Current.Metrics;
@@ -1595,7 +2210,14 @@ FConservativeFallbackResult BuildConservativeFallback(
 	{ return TryPositionWithPolicy(Node, Position, false); };
 	const auto TryReroutePosition = [&TryPositionWithPolicy](UEdGraphNode& Node, const FVector2D Position)
 	{ return TryPositionWithPolicy(Node, Position, true); };
-	const auto TryPositionsWithPolicy = [&ReadabilityContext, &Result, &Current, &LastRejectedMoves](
+	const auto TryPositionsWithPolicy = [&ReadabilityContext,
+										 &Result,
+										 &Current,
+										 &LastRejectedMoves,
+										 &LastRejectedCoherentMove,
+										 &LockedNodes,
+										 &FindMetricGatedRegression,
+										 &IsOneCellForwardHorizontalExpansion](
 											TConstArrayView<UEdGraphNode*> Nodes,
 											const TMap<UEdGraphNode*, FVector2D>& Positions,
 											const bool bAllowRerouteTradeoffs,
@@ -1605,6 +2227,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 		TMap<UEdGraphNode*, FVector2D> PreviousPositions;
 		for (UEdGraphNode* Node : Nodes)
 		{
+			if (LockedNodes.Contains(Node)) { continue; }
 			const FVector2D* DesiredPosition = Positions.Find(Node);
 			FVector2D* ExistingPosition = Result.Positions.Find(Node);
 			if (Node == nullptr || DesiredPosition == nullptr || ExistingPosition == nullptr
@@ -1617,25 +2240,55 @@ FConservativeFallbackResult BuildConservativeFallback(
 		}
 		if (PreviousPositions.IsEmpty()) { return false; }
 
-		FCandidateReadabilityEvaluation Trial =
-			EvaluateReadabilityCandidate(ReadabilityContext, Result.Positions, false, bAllowRerouteTradeoffs);
-		const bool bImprovesReadability =
-			HasMaterialReadabilityImprovement(Current.Metrics, Trial.Metrics, ReadabilityContext.LayoutCellSize);
-		if (!Trial.Regression.IsEmpty() || (bRequireReadabilityImprovement && !bImprovesReadability))
+		const bool bOneCellForwardHorizontalExpansion = IsOneCellForwardHorizontalExpansion(PreviousPositions);
+		FCandidateReadabilityEvaluation Trial = EvaluateReadabilityCandidate(
+			ReadabilityContext, Result.Positions, false, bAllowRerouteTradeoffs, bOneCellForwardHorizontalExpansion
+		);
+		++Result.EvaluatedStepCount;
+		const FString Regression = FindMetricGatedRegression(
+			Trial, bAllowRerouteTradeoffs, bRequireReadabilityImprovement, bOneCellForwardHorizontalExpansion
+		);
+		if (!Regression.IsEmpty())
 		{
+			++Result.RejectedStepCount;
+			LastRejectedCoherentMove = FString::Printf(
+				TEXT("a coherent %d-node refinement was skipped because %s"), PreviousPositions.Num(), *Regression
+			);
 			for (const TPair<UEdGraphNode*, FVector2D>& Previous : PreviousPositions)
 			{
 				Result.Positions.FindChecked(Previous.Key) = Previous.Value;
 				LastRejectedMoves.Add(
 					Previous.Key,
-					Trial.Regression.IsEmpty()
-						? TEXT("moving its preferred layout group would not materially improve readability")
-						: FString::Printf(TEXT("moving its preferred layout group would cause %s"), *Trial.Regression)
+					FString::Printf(TEXT("moving its preferred layout group was skipped because %s"), *Regression)
 				);
 			}
 			return false;
 		}
 
+		++Result.AcceptedStepCount;
+		Result.bUsedBroadHorizontalSpacingExpansion |= bOneCellForwardHorizontalExpansion;
+		if (bOneCellForwardHorizontalExpansion)
+		{
+			const TPair<UEdGraphNode*, FVector2D>& FirstMovedNode = *PreviousPositions.CreateConstIterator();
+			const double HorizontalDelta = Result.Positions.FindChecked(FirstMovedNode.Key).X - FirstMovedNode.Value.X;
+			Result.Diagnostics.Add(
+				FString::Printf(
+					TEXT(
+						"Accepted a %d-node broad horizontal spacing refinement by %.0f units: horizontal-gaps=%d->%d, "
+						"execution-gaps=%d->%d, wire-under-node=%d->%d."
+					),
+					PreviousPositions.Num(),
+					HorizontalDelta,
+					Current.Metrics.InsufficientHorizontalNodeGaps.Num(),
+					Trial.Metrics.InsufficientHorizontalNodeGaps.Num(),
+					Current.Metrics.InsufficientPreferredExecutionGaps.Num(),
+					Trial.Metrics.InsufficientPreferredExecutionGaps.Num(),
+					Current.Metrics.WiresThroughNodes.Num(),
+					Trial.Metrics.WiresThroughNodes.Num()
+				)
+			);
+		}
+		LastRejectedCoherentMove.Reset();
 		for (const TPair<UEdGraphNode*, FVector2D>& Previous : PreviousPositions)
 		{
 			LastRejectedMoves.Remove(Previous.Key);
@@ -1688,8 +2341,10 @@ FConservativeFallbackResult BuildConservativeFallback(
 		 &NodesByObject,
 		 &LastForwardExecutionShiftRejections,
 		 &LastRejectedMoves,
+		 &LockedNodes,
 		 &TryPositionsWithPolicy](const UEdGraphNode& Source, UEdGraphNode& Target, const double RequiredTargetX)
 	{
+		if (LockedNodes.Contains(&Target)) { return false; }
 		const FVector2D* TargetPosition = Result.Positions.Find(&Target);
 		if (TargetPosition == nullptr || TargetPosition->X + ReadabilityEpsilon >= RequiredTargetX) { return false; }
 
@@ -1719,6 +2374,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 		TMap<UEdGraphNode*, FVector2D> ShiftedPositions;
 		for (const UEdGraphNode* Node : Visited)
 		{
+			if (LockedNodes.Contains(Node)) { continue; }
 			if (const FVector2D* Position = Result.Positions.Find(Node))
 			{
 				ShiftedPositions.Add(const_cast<UEdGraphNode*>(Node), *Position);
@@ -1984,10 +2640,19 @@ FConservativeFallbackResult BuildConservativeFallback(
 		);
 		return false;
 	};
-	const auto TryRightSideColumnShift = [&ReadabilityContext, &Result, &Current, &LastRejectedMoves, &ConnectedNodes](
-											 UEdGraphNode& Target, const double RequiredTargetX
-										 )
+	const auto TryRightSideColumnShift =
+		[&ReadabilityContext,
+		 &Result,
+		 &Current,
+		 &LastRejectedMoves,
+		 &LastRejectedCoherentMove,
+		 &ConnectedNodes,
+		 &LockedNodes,
+		 &FindMetricGatedRegression,
+		 &IsOneCellForwardHorizontalExpansion,
+		 &ImprovingRightSideRejectionDiagnosticCount](UEdGraphNode& Target, const double RequiredTargetX)
 	{
+		if (LockedNodes.Contains(&Target)) { return false; }
 		const FVector2D* TargetPosition = Result.Positions.Find(&Target);
 		if (TargetPosition == nullptr || TargetPosition->X + ReadabilityEpsilon >= RequiredTargetX) { return false; }
 		const double ThresholdColumnX = FMath::GridSnap(TargetPosition->X, ReadabilityContext.LayoutCellSize);
@@ -2008,6 +2673,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 		TMap<UEdGraphNode*, FVector2D> PreviousPositions;
 		for (const UEdGraphNode* ComponentNode : Component)
 		{
+			if (LockedNodes.Contains(ComponentNode)) { continue; }
 			UEdGraphNode* Node = const_cast<UEdGraphNode*>(ComponentNode);
 			FVector2D* Position = Result.Positions.Find(Node);
 			if (Position == nullptr) { continue; }
@@ -2020,19 +2686,72 @@ FConservativeFallbackResult BuildConservativeFallback(
 		}
 		if (PreviousPositions.IsEmpty()) { return false; }
 
-		FCandidateReadabilityEvaluation Trial = EvaluateReadabilityCandidate(ReadabilityContext, Result.Positions, false);
-		if (!Trial.Regression.IsEmpty())
+		const bool bOneCellForwardHorizontalExpansion = IsOneCellForwardHorizontalExpansion(PreviousPositions);
+		FCandidateReadabilityEvaluation Trial = EvaluateReadabilityCandidate(
+			ReadabilityContext, Result.Positions, false, false, bOneCellForwardHorizontalExpansion
+		);
+		++Result.EvaluatedStepCount;
+		const FString Regression = FindMetricGatedRegression(Trial, false, false, bOneCellForwardHorizontalExpansion);
+		if (!Regression.IsEmpty())
 		{
+			++Result.RejectedStepCount;
+			if (ImprovingRightSideRejectionDiagnosticCount < 4
+				&& Trial.Metrics.InsufficientHorizontalNodeGaps.Num()
+					   < Current.Metrics.InsufficientHorizontalNodeGaps.Num())
+			{
+				++ImprovingRightSideRejectionDiagnosticCount;
+				Result.Diagnostics.Add(
+					FString::Printf(
+						TEXT(
+							"Rejected an improving %d-node right-side spacing shift for '%s' "
+							"(horizontal-gaps=%d->%d, broad=%s) because %s."
+						),
+						PreviousPositions.Num(),
+						*Target.GetName(),
+						Current.Metrics.InsufficientHorizontalNodeGaps.Num(),
+						Trial.Metrics.InsufficientHorizontalNodeGaps.Num(),
+						bOneCellForwardHorizontalExpansion ? TEXT("yes") : TEXT("no"),
+						*Regression
+					)
+				);
+			}
+			LastRejectedCoherentMove = FString::Printf(
+				TEXT("a coherent %d-node right-side shift was skipped because %s"), PreviousPositions.Num(), *Regression
+			);
 			for (const TPair<UEdGraphNode*, FVector2D>& Previous : PreviousPositions)
 			{
 				Result.Positions.FindChecked(Previous.Key) = Previous.Value;
 				LastRejectedMoves.Add(
 					Previous.Key,
-					FString::Printf(TEXT("shifting its right-side column group would cause %s"), *Trial.Regression)
+					FString::Printf(TEXT("shifting its right-side column group was skipped because %s"), *Regression)
 				);
 			}
 			return false;
 		}
+		++Result.AcceptedStepCount;
+		Result.bUsedBroadHorizontalSpacingExpansion |= bOneCellForwardHorizontalExpansion;
+		if (bOneCellForwardHorizontalExpansion)
+		{
+			const TPair<UEdGraphNode*, FVector2D>& FirstMovedNode = *PreviousPositions.CreateConstIterator();
+			const double HorizontalDelta = Result.Positions.FindChecked(FirstMovedNode.Key).X - FirstMovedNode.Value.X;
+			Result.Diagnostics.Add(
+				FString::Printf(
+					TEXT(
+						"Accepted a %d-node broad right-side spacing shift by %.0f units: horizontal-gaps=%d->%d, "
+						"execution-gaps=%d->%d, wire-under-node=%d->%d."
+					),
+					PreviousPositions.Num(),
+					HorizontalDelta,
+					Current.Metrics.InsufficientHorizontalNodeGaps.Num(),
+					Trial.Metrics.InsufficientHorizontalNodeGaps.Num(),
+					Current.Metrics.InsufficientPreferredExecutionGaps.Num(),
+					Trial.Metrics.InsufficientPreferredExecutionGaps.Num(),
+					Current.Metrics.WiresThroughNodes.Num(),
+					Trial.Metrics.WiresThroughNodes.Num()
+				)
+			);
+		}
+		LastRejectedCoherentMove.Reset();
 		for (const TPair<UEdGraphNode*, FVector2D>& Previous : PreviousPositions)
 		{
 			LastRejectedMoves.Remove(Previous.Key);
@@ -2208,6 +2927,11 @@ FConservativeFallbackResult BuildConservativeFallback(
 		FVector2D* PreferredPosition = MonotonicPreferredPositions.Find(Node.Node);
 		const FVector2D* CurrentPosition = Result.Positions.Find(Node.Node);
 		if (Node.Node == nullptr || PreferredPosition == nullptr || CurrentPosition == nullptr) { continue; }
+		if (LockedNodes.Contains(Node.Node))
+		{
+			*PreferredPosition = *CurrentPosition;
+			continue;
+		}
 
 		bool bHasExecutionOutput = false;
 		bool bHasLinkedExecutionInput = false;
@@ -2234,6 +2958,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 			}
 			UEdGraphNode* Source = Edge.OutputPin->GetOwningNodeUnchecked();
 			UEdGraphNode* Target = Edge.InputPin->GetOwningNodeUnchecked();
+			if (LockedNodes.Contains(Target)) { continue; }
 			FVector2D* SourcePosition = MonotonicPreferredPositions.Find(Source);
 			FVector2D* TargetPosition = MonotonicPreferredPositions.Find(Target);
 			const FAdapterPinRecord* OutputPin = ReadabilityContext.PinRecords.Find(Edge.OutputPin);
@@ -2397,7 +3122,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 				UEdGraphNode* Source = Edge.OutputPin->GetOwningNodeUnchecked();
 				UEdGraphNode* Target = Edge.InputPin->GetOwningNodeUnchecked();
 				if (!GroupNodes.Contains(Source) || !GroupNodes.Contains(Target) || Source->IsA<UK2Node_Knot>()
-					|| Target->IsA<UK2Node_Knot>())
+					|| Target->IsA<UK2Node_Knot>() || LockedNodes.Contains(Target))
 				{
 					continue;
 				}
@@ -2465,6 +3190,59 @@ FConservativeFallbackResult BuildConservativeFallback(
 				if (Position == nullptr) { continue; }
 				const FVector2D GridPosition(FMath::GridSnap(Position->X, ReadabilityContext.LayoutCellSize), Position->Y);
 				bMovedInPass |= TryPosition(*Node.Node, GridPosition);
+			}
+
+			// Repair an authored sub-cell semantic gutter even when the primary layout was rejected
+			// for an unrelated wire or reroute constraint. Move the complete right-side column
+			// suffix first so provider trees and execution paragraphs remain coherent; fall back to
+			// the individual right node only when that smaller correction is independently safe.
+			for (int32 FirstIndex = 0; FirstIndex < ReadabilityContext.AuthoredNodes.Num(); ++FirstIndex)
+			{
+				const FAdapterNodeRecord& First = ReadabilityContext.AuthoredNodes[FirstIndex];
+				if (First.Node == nullptr || First.Node->IsA<UK2Node_Knot>()) { continue; }
+				for (int32 SecondIndex = FirstIndex + 1; SecondIndex < ReadabilityContext.AuthoredNodes.Num(); ++SecondIndex)
+				{
+					const FAdapterNodeRecord& Second = ReadabilityContext.AuthoredNodes[SecondIndex];
+					if (Second.Node == nullptr || Second.Node->IsA<UK2Node_Knot>()) { continue; }
+					const FVector2D* FirstPosition = Result.Positions.Find(First.Node);
+					const FVector2D* SecondPosition = Result.Positions.Find(Second.Node);
+					if (FirstPosition == nullptr || SecondPosition == nullptr) { continue; }
+					const bool bVerticalRangesOverlap =
+						FirstPosition->Y < SecondPosition->Y + Second.Size.Y - ReadabilityEpsilon
+						&& SecondPosition->Y < FirstPosition->Y + First.Size.Y - ReadabilityEpsilon;
+					if (!bVerticalRangesOverlap) { continue; }
+
+					const FAdapterNodeRecord* Left = nullptr;
+					const FAdapterNodeRecord* Right = nullptr;
+					const FVector2D* LeftPosition = nullptr;
+					const FVector2D* RightPosition = nullptr;
+					if (FirstPosition->X + First.Size.X <= SecondPosition->X + ReadabilityEpsilon)
+					{
+						Left = &First;
+						Right = &Second;
+						LeftPosition = FirstPosition;
+						RightPosition = SecondPosition;
+					}
+					else if (SecondPosition->X + Second.Size.X <= FirstPosition->X + ReadabilityEpsilon)
+					{
+						Left = &Second;
+						Right = &First;
+						LeftPosition = SecondPosition;
+						RightPosition = FirstPosition;
+					}
+					if (Left == nullptr || Right == nullptr) { continue; }
+
+					const double HorizontalGap = RightPosition->X - (LeftPosition->X + Left->Size.X);
+					if (HorizontalGap >= ReadabilityContext.LayoutCellSize - ReadabilityEpsilon) { continue; }
+					const double RequiredRightX = FMath::CeilToDouble(
+													  (LeftPosition->X + Left->Size.X + ReadabilityContext.LayoutCellSize)
+													  / ReadabilityContext.LayoutCellSize
+												  )
+												* ReadabilityContext.LayoutCellSize;
+					if (RightPosition->X + ReadabilityEpsilon >= RequiredRightX) { continue; }
+					bMovedInPass |= TryRightSideColumnShift(*Right->Node, RequiredRightX)
+								 || TryPosition(*Right->Node, FVector2D(RequiredRightX, RightPosition->Y));
+				}
 			}
 
 			for (const FAdapterEdgeRecord& Edge : LayoutEdges)
@@ -2591,7 +3369,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 			}
 
 			int32 RejectedAlignmentCount = 0;
-			FString FirstRejection;
+			TArray<FString> Rejections;
 			for (UEdGraphNode* Knot : OrderedAlignedKnots)
 			{
 				const FVector2D* Position = Result.Positions.Find(Knot);
@@ -2600,14 +3378,21 @@ FConservativeFallbackResult BuildConservativeFallback(
 					continue;
 				}
 				++RejectedAlignmentCount;
-				if (FirstRejection.IsEmpty()) { FirstRejection = LastRejectedMoves.FindRef(Knot); }
+				if (Rejections.Num() < 4)
+				{
+					const FString Rejection = LastRejectedMoves.FindRef(Knot);
+					Rejections.Add(
+						Rejection.IsEmpty() ? FString::Printf(TEXT("'%s' was not readability-safe"), *Knot->GetName()) : Rejection
+					);
+				}
 			}
 			if (RejectedAlignmentCount > 0)
 			{
 				DeferredRerouteRejectionDiagnostic = FString::Printf(
-					TEXT("Kept %d authored reroute column(s) because %s."),
+					TEXT("Kept %d authored reroute column(s): %s%s."),
 					RejectedAlignmentCount,
-					FirstRejection.IsEmpty() ? TEXT("their pin alignment was not readability-safe") : *FirstRejection
+					*FString::Join(Rejections, TEXT("; ")),
+					RejectedAlignmentCount > Rejections.Num() ? TEXT("; additional rejections omitted") : TEXT("")
 				);
 			}
 		}
@@ -2630,6 +3415,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 	{
 		Result.Diagnostics.Add(MoveTemp(DeferredRerouteRejectionDiagnostic));
 	}
+	if (!LastRejectedCoherentMove.IsEmpty()) { Result.Diagnostics.Add(LastRejectedCoherentMove + TEXT(".")); }
 
 	for (const FAdapterNodeRecord& Node : ReadabilityContext.AuthoredNodes)
 	{
@@ -2691,19 +3477,61 @@ FConservativeFallbackResult BuildConservativeFallback(
 FConservativeFallbackResult BuildConvergedConservativeFallback(
 	const FReadabilityEvaluationContext& OriginalContext,
 	TConstArrayView<FAdapterEdgeRecord> LayoutEdges,
-	const TMap<UEdGraphNode*, FVector2D>& PreferredPositions
+	const TMap<UEdGraphNode*, FVector2D>& PreferredPositions,
+	TFunctionRef<bool(const TMap<UEdGraphNode*, FVector2D>&, TMap<UEdGraphNode*, FVector2D>&)> RebuildPreferredPositions,
+	TFunctionRef<FString(const TMap<UEdGraphNode*, FVector2D>&)> FindAdditionalRegression
 )
 {
-	FConservativeFallbackResult Combined = BuildConservativeFallback(OriginalContext, LayoutEdges, PreferredPositions);
-	if (Combined.Readability.bWorkBudgetExhausted) { return Combined; }
+	FConservativeFallbackResult Combined;
+	Combined.Positions = OriginalContext.OriginalPositions;
+	Combined.Readability = OriginalContext.OriginalReadability;
+	Combined.bReachedFixedPoint = false;
 
-	// The safe subset admitted by one fallback pass can make another grid or execution-gutter
-	// correction safe. Model those subsequent formatter clicks in memory, but only retain a
-	// combined result that still passes the original graph-wide safety baseline. This reaches a
-	// fixed point in one transaction without allowing per-pass regressions to accumulate.
-	constexpr int32 MaximumRefinementPasses = 4;
+	// A locally safe pass can expose another correction which is safe against that pass but unsafe
+	// against the authored graph. Lock the rejected refinement moves at their last accepted positions,
+	// then continue solving the remaining constraints. This produces a constrained fixed point instead
+	// of discarding every useful move because one reroute or semantic column cannot safely converge.
+	const int32 MaximumRefinementPasses = FMath::Clamp(OriginalContext.AuthoredNodes.Num() * 4, 8, 128);
+	TSet<const UEdGraphNode*> LockedNodes;
+	bool bReachedFixedPoint = false;
+	int32 RefinementPassCount = 0;
+	const auto FindAuthoredBaselineRegression = [&Combined, &OriginalContext, &FindAdditionalRegression](
+													const TMap<UEdGraphNode*, FVector2D>& Positions,
+													const bool bAllowRerouteTradeoffs,
+													const bool bAllowBroadHorizontalSpacingExpansion
+												)
+	{
+		const bool bCumulativeBroadHorizontalSpacingExpansion = Combined.bUsedBroadHorizontalSpacingExpansion
+															 || bAllowBroadHorizontalSpacingExpansion;
+		const FCandidateReadabilityEvaluation Evaluation = EvaluateReadabilityCandidate(
+			OriginalContext, Positions, false, bAllowRerouteTradeoffs, bCumulativeBroadHorizontalSpacingExpansion
+		);
+		if (!Evaluation.Regression.IsEmpty()) { return Evaluation.Regression; }
+		return FindAdditionalRegression(Positions);
+	};
 	for (int32 Pass = 0; Pass < MaximumRefinementPasses; ++Pass)
 	{
+		++RefinementPassCount;
+		TMap<UEdGraphNode*, FVector2D> RefinedPreferredPositions;
+		if (Pass == 0) { RefinedPreferredPositions = PreferredPositions; }
+		else if (!RebuildPreferredPositions(Combined.Positions, RefinedPreferredPositions))
+		{
+			Combined.Diagnostics.Add(
+				TEXT("Could not rebuild the preferred layout while converging the conservative fallback.")
+			);
+			break;
+		}
+		int32 PreferredMoveCount = 0;
+		for (const FAdapterNodeRecord& Node : OriginalContext.AuthoredNodes)
+		{
+			const FVector2D* AcceptedPosition = Combined.Positions.Find(Node.Node);
+			const FVector2D* PreferredPosition = RefinedPreferredPositions.Find(Node.Node);
+			PreferredMoveCount += AcceptedPosition != nullptr && PreferredPosition != nullptr
+									   && !AcceptedPosition->Equals(*PreferredPosition, ReadabilityEpsilon)
+									? 1
+									: 0;
+		}
+
 		TArray<FAdapterNodeRecord> RefinementReadabilityNodes;
 		RefinementReadabilityNodes.Reserve(OriginalContext.ReadabilityNodes.Num());
 		for (const FAdapterNodeRecord& Node : OriginalContext.ReadabilityNodes)
@@ -2731,16 +3559,127 @@ FConservativeFallbackResult BuildConvergedConservativeFallback(
 			OriginalContext.LayoutCellSize,
 			OriginalContext.bPreserveHumanLayout,
 		};
-		FConservativeFallbackResult Refined = BuildConservativeFallback(RefinementContext, LayoutEdges, PreferredPositions);
-		if (Refined.MovedNodeCount == 0 || Refined.Readability.bWorkBudgetExhausted) { break; }
+		FConservativeFallbackResult Refined = BuildConservativeFallback(
+			RefinementContext, LayoutEdges, RefinedPreferredPositions, LockedNodes, FindAuthoredBaselineRegression
+		);
+		Combined.Diagnostics.Add(
+			FString::Printf(
+				TEXT("Conservative refinement %d proposed %d preferred move(s), evaluated %d step(s), and retained %d node move(s)."),
+				Pass + 1,
+				PreferredMoveCount,
+				Refined.EvaluatedStepCount,
+				Refined.MovedNodeCount
+			)
+		);
+		Combined.EvaluatedStepCount += Refined.EvaluatedStepCount;
+		Combined.AcceptedStepCount += Refined.AcceptedStepCount;
+		Combined.RejectedStepCount += Refined.RejectedStepCount;
+		Combined.bUsedBroadHorizontalSpacingExpansion |= Refined.bUsedBroadHorizontalSpacingExpansion;
+		for (const FString& Diagnostic : Refined.Diagnostics)
+		{
+			Combined.Diagnostics.AddUnique(Diagnostic);
+		}
+		if (Refined.Readability.bWorkBudgetExhausted)
+		{
+			Combined.Diagnostics.Add(TEXT(
+				"Could not prove the conservative layout is a fixed point because its refinement budget was exhausted."
+			));
+			break;
+		}
+		if (Refined.MovedNodeCount == 0)
+		{
+			bReachedFixedPoint = true;
+			break;
+		}
 
-		FCandidateReadabilityEvaluation CombinedEvaluation =
-			EvaluateReadabilityCandidate(OriginalContext, Refined.Positions, false, true);
-		if (!CombinedEvaluation.Regression.IsEmpty() || CombinedEvaluation.Metrics.bWorkBudgetExhausted) { break; }
+		FCandidateReadabilityEvaluation CombinedEvaluation = EvaluateReadabilityCandidate(
+			OriginalContext, Refined.Positions, false, true, Combined.bUsedBroadHorizontalSpacingExpansion
+		);
+		FString CombinedRegression = CombinedEvaluation.Regression;
+		if (CombinedRegression.IsEmpty() && !CombinedEvaluation.Metrics.bWorkBudgetExhausted)
+		{
+			CombinedRegression = FindAdditionalRegression(Refined.Positions);
+		}
+		if (!CombinedRegression.IsEmpty() || CombinedEvaluation.Metrics.bWorkBudgetExhausted)
+		{
+			if (CombinedEvaluation.Metrics.bWorkBudgetExhausted)
+			{
+				Combined.Diagnostics.Add(TEXT(
+					"Could not prove the conservative layout is a fixed point because the combined safety check "
+					"exhausted its deterministic work budget."
+				));
+				break;
+			}
+
+			TArray<const UEdGraphNode*> ChangedReroutes;
+			TArray<const UEdGraphNode*> ChangedSemanticNodes;
+			for (const FAdapterNodeRecord& Node : OriginalContext.AuthoredNodes)
+			{
+				const FVector2D* AcceptedPosition = Combined.Positions.Find(Node.Node);
+				const FVector2D* RefinedPosition = Refined.Positions.Find(Node.Node);
+				if (Node.Node == nullptr || AcceptedPosition == nullptr || RefinedPosition == nullptr
+					|| AcceptedPosition->Equals(*RefinedPosition, ReadabilityEpsilon))
+				{
+					continue;
+				}
+				(Node.Node->IsA<UK2Node_Knot>() ? ChangedReroutes : ChangedSemanticNodes).Add(Node.Node);
+			}
+			const TArray<const UEdGraphNode*>& RejectedMoves = ChangedReroutes.IsEmpty() ? ChangedSemanticNodes
+																						 : ChangedReroutes;
+			const int32 PreviousLockedNodeCount = LockedNodes.Num();
+			for (const UEdGraphNode* Node : RejectedMoves)
+			{
+				LockedNodes.Add(Node);
+			}
+			const int32 NewlyLockedNodeCount = LockedNodes.Num() - PreviousLockedNodeCount;
+			if (NewlyLockedNodeCount <= 0)
+			{
+				Combined.Diagnostics.Add(
+					FString::Printf(
+						TEXT("Could not constrain an unsafe refinement because it contained no new movable nodes: %s."),
+						*CombinedRegression
+					)
+				);
+				break;
+			}
+			Combined.Diagnostics.Add(
+				FString::Printf(
+					TEXT(
+						"Rejected an unsafe refinement because %s; locked %d %s move(s) at their last accepted "
+						"positions and continued toward a fixed point."
+					),
+					*CombinedRegression,
+					NewlyLockedNodeCount,
+					ChangedReroutes.IsEmpty() ? TEXT("semantic") : TEXT("reroute")
+				)
+			);
+			continue;
+		}
 
 		Combined.Positions = MoveTemp(Refined.Positions);
 		Combined.Readability = MoveTemp(CombinedEvaluation.Metrics);
 	}
+	if (!bReachedFixedPoint && RefinementPassCount >= MaximumRefinementPasses)
+	{
+		Combined.Diagnostics.Add(
+			TEXT("Could not prove the conservative layout is a fixed point within its deterministic refinement-pass limit.")
+		);
+	}
+	if (Combined.EvaluatedStepCount > 0)
+	{
+		Combined.Diagnostics.Add(
+			FString::Printf(
+				TEXT(
+					"Metric-gated fallback evaluated %d in-memory step candidate(s): accepted %d and skipped %d "
+					"unsafe or non-improving candidate(s), then continued."
+				),
+				Combined.EvaluatedStepCount,
+				Combined.AcceptedStepCount,
+				Combined.RejectedStepCount
+			)
+		);
+	}
+	Combined.bReachedFixedPoint = bReachedFixedPoint;
 
 	Combined.MovedNodeCount = 0;
 	for (const FAdapterNodeRecord& Node : OriginalContext.AuthoredNodes)
@@ -2929,6 +3868,14 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 )
 {
 	FK2FormatResult Result;
+	const FGraphFormattingStyle Style = FGraphFormattingStyle::Load(Settings);
+	Result.Diagnostics.Append(Style.Diagnostics);
+	if (!Style.bIsValid)
+	{
+		Result.Status = EK2FormatStatus::LayoutFailed;
+		Result.Message = TEXT("The project .graphformatter style is invalid; no graph state was changed.");
+		return Result;
+	}
 	if (!CanFormat(Graph, Scope))
 	{
 		Result.Status = EK2FormatStatus::UnsupportedGraph;
@@ -3140,7 +4087,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			PinRecord.SemanticOrder = DirectionOrdinal;
 			PinRecord.KindOrder = KindOrdinal;
 			PinRecord.bExecution = bExecution;
-			PinRecord.bPreferredExecutionPort = bExecution && KindOrdinal == 0;
+			PinRecord.bPreferredExecutionPort = IsFirstLinkedExecutionPin(*Pin);
 			PinRecords.Add(Pin, PinRecord);
 
 			K2Layout::FPortSnapshot& LayoutPort = LayoutNode.Ports.AddDefaulted_GetRef();
@@ -3313,15 +4260,13 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		}
 	}
 
-	// The layout core intentionally operates only on the requested scope, but links that cross
-	// that boundary still constrain readability. Record their stationary outside endpoints for
-	// the acceptance gate so formatting a middle node cannot silently bend a straight exec wire.
-	TArray<FAdapterEdgeRecord> ReadabilityEdgeRecords = EdgeRecords;
+	// Semantic layout edges and rendered physical wires are deliberately separate collections.
+	// Rebuild the readability field from the graph's direct pin links below instead of copying the
+	// logical layout edges: the latter collapse formatter-owned reroute chains and reject malformed
+	// exec/data links, either of which can hide a wire that Slate still renders. Validated generated
+	// routes are added once as logical polylines after the direct-link pass.
+	TArray<FAdapterEdgeRecord> ReadabilityEdgeRecords;
 	TSet<FString> ReadabilityEdgeKeys;
-	for (const FAdapterEdgeRecord& Edge : ReadabilityEdgeRecords)
-	{
-		ReadabilityEdgeKeys.Add(Edge.Key);
-	}
 	TMap<UEdGraphNode*, FVector2D> StationaryReadabilityPositions;
 	const auto EnsurePinRecord = [&Geometry, &PinRecords](UEdGraphPin& RequiredPin) -> const FAdapterPinRecord*
 	{
@@ -3351,7 +4296,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			Record.SemanticOrder = DirectionOrdinal;
 			Record.KindOrder = KindOrdinal;
 			Record.bExecution = bExecution;
-			Record.bPreferredExecutionPort = bExecution && KindOrdinal == 0;
+			Record.bPreferredExecutionPort = IsFirstLinkedExecutionPin(*Pin);
 			PinRecords.Add(Pin, MoveTemp(Record));
 			return PinRecords.Find(Pin);
 		}
@@ -3442,14 +4387,17 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 				if (EnsurePinRecord(*OutputPin) == nullptr || EnsurePinRecord(*InputPin) == nullptr) { continue; }
 				const FAdapterPinRecord* OutputRecord = PinRecords.Find(OutputPin);
 				const FAdapterPinRecord* InputRecord = PinRecords.Find(InputPin);
-				if (OutputRecord == nullptr || InputRecord == nullptr || OutputRecord->bExecution != InputRecord->bExecution)
-				{
-					continue;
-				}
+				if (OutputRecord == nullptr || InputRecord == nullptr) { continue; }
+				// Even malformed or incompletely propagated wildcard links still render as physical
+				// wires in Slate. Semantic layout excludes an exec/data mismatch above, but the
+				// graph-wide safety field must retain it so a node cannot be moved underneath a wire
+				// merely because its endpoint pin categories disagree. Only two exec endpoints make
+				// an execution edge; every other physical link is conservatively measured as data.
+				const bool bPhysicalExecutionEdge = OutputRecord->bExecution && InputRecord->bExecution;
 
 				const FString EdgeKey = FString::Printf(
 					TEXT("%s:%s/%s->%s/%s"),
-					OutputRecord->bExecution ? TEXT("E") : TEXT("D"),
+					bPhysicalExecutionEdge ? TEXT("E") : TEXT("D"),
 					*MakeStableNodeKey(Graph, *OutputNode),
 					*OutputRecord->Key,
 					*MakeStableNodeKey(Graph, *InputNode),
@@ -3461,7 +4409,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 				ReadabilityEdge.OutputPin = OutputPin;
 				ReadabilityEdge.InputPin = InputPin;
 				ReadabilityEdge.Key = EdgeKey;
-				ReadabilityEdge.bExecution = OutputRecord->bExecution;
+				ReadabilityEdge.bExecution = bPhysicalExecutionEdge;
 				ReadabilityEdge.BranchOrder = ReadabilityEdge.bExecution ? OutputRecord->KindOrder : INDEX_NONE;
 				ReadabilityEdge.bPreferredAlignment = ReadabilityEdge.bExecution && OutputRecord->bPreferredExecutionPort
 												   && InputRecord->bPreferredExecutionPort;
@@ -3539,17 +4487,21 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 
 	const double GridSize = FMath::Max(1.0, static_cast<double>(SNodePanel::GetSnapGridSize()));
 	const double LayoutCellSize = ResolveLayoutCellSize(Settings, GridSize);
-	const bool bPreserveHumanLayout = Settings.K2LayoutMode == EGraphFormatterK2LayoutMode::PreserveHumanLayout;
+	const bool bPreserveHumanLayout = Style.LayoutMode == EGraphFormatterK2LayoutMode::PreserveHumanLayout;
 	K2Layout::FLayoutSettings LayoutSettings;
-	LayoutSettings.HorizontalSpacing = FMath::Max(static_cast<double>(Settings.K2HorizontalSpacing), LayoutCellSize);
+	LayoutSettings.HorizontalSpacing = FMath::Max(
+		static_cast<double>(Settings.K2HorizontalSpacing), LayoutCellSize * static_cast<double>(Style.MinimumColumnGapCells)
+	);
 	LayoutSettings.VerticalSpacing = FMath::Max(static_cast<double>(Settings.K2VerticalSpacing), LayoutCellSize);
 	LayoutSettings.BranchSpacing = FMath::Max(static_cast<double>(Settings.K2BranchSpacing), LayoutCellSize);
+	const double ProviderGap = LayoutCellSize * static_cast<double>(Style.MinimumProviderGapCells);
 	LayoutSettings.PureNodeHorizontalSpacing =
-		FMath::Max(static_cast<double>(Settings.K2PureHorizontalSpacing), LayoutCellSize);
-	LayoutSettings.PureNodeVerticalSpacing =
-		FMath::Max(static_cast<double>(Settings.K2PureVerticalSpacing), LayoutCellSize);
+		FMath::Max(static_cast<double>(Settings.K2PureHorizontalSpacing), ProviderGap);
+	LayoutSettings.PureNodeVerticalSpacing = FMath::Max(static_cast<double>(Settings.K2PureVerticalSpacing), ProviderGap);
 	LayoutSettings.CollisionClearance = FMath::Max(static_cast<double>(Settings.K2ObstacleClearance), LayoutCellSize);
-	const double ComponentSpacing = FMath::Max(static_cast<double>(Settings.K2ComponentSpacing), LayoutCellSize);
+	const double ComponentSpacing = FMath::Max(
+		static_cast<double>(Settings.K2ComponentSpacing), LayoutCellSize * static_cast<double>(Style.SubsectionGapCells)
+	);
 	LayoutSettings.ComponentSpacing = FVector2D(ComponentSpacing, ComponentSpacing);
 	LayoutSettings.GridSize = FVector2D(GridSize, GridSize);
 	LayoutSettings.LayoutCellSize = LayoutCellSize;
@@ -3561,14 +4513,15 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 													 : K2Layout::ELayoutMode::Reflow;
 
 	K2Layout::FLayoutPlan LayoutPlan = K2Layout::BuildLayout(LayoutSnapshot, LayoutSettings);
-	if (bPreserveHumanLayout && !LayoutPlan.HasErrors() && LayoutPlan.Nodes.Num() == LayoutSnapshot.Nodes.Num())
+	if (Style.bRequireFixedPoint && !bPreserveHumanLayout && !LayoutPlan.HasErrors()
+		&& LayoutPlan.Nodes.Num() == LayoutSnapshot.Nodes.Num())
 	{
-		// BuildLayout is pure, so refine the authored snapshot in memory until it reaches the same
-		// fixed point a user would otherwise get by clicking Format Graph repeatedly. This is
-		// especially important for provider placement: moving its consumer can change which
-		// collision-free shelf is preferred on the next invocation.
-		constexpr int32 MaximumAuthoredRefinementPasses = 8;
-		for (int32 Pass = 0; Pass < MaximumAuthoredRefinementPasses; ++Pass)
+		// BuildLayout is pure, so require the complete canonical style to converge before any
+		// UObject state can change. Provider shelves and authored-order tie breaks can otherwise
+		// expose a different candidate on the next button press.
+		constexpr int32 MaximumFixedPointPasses = 8;
+		bool bReachedFixedPoint = false;
+		for (int32 Pass = 0; Pass < MaximumFixedPointPasses; ++Pass)
 		{
 			TMap<FString, FVector2D> CurrentPositionsByKey;
 			for (const K2Layout::FPlannedNodePosition& PlannedNode : LayoutPlan.Nodes)
@@ -3606,7 +4559,20 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			}
 			LayoutSnapshot = MoveTemp(RefinedSnapshot);
 			LayoutPlan = MoveTemp(RefinedPlan);
-			if (!bPositionsChanged) { break; }
+			if (!bPositionsChanged)
+			{
+				bReachedFixedPoint = true;
+				break;
+			}
+		}
+		if (!bReachedFixedPoint)
+		{
+			Result.Status = EK2FormatStatus::LayoutFailed;
+			Result.Message = TEXT("Canonical layout did not reach an in-memory fixed point; no graph state was changed.");
+			Result.Diagnostics.Add(
+				FString::Printf(TEXT("Layout remained unstable after %d deterministic passes."), MaximumFixedPointPasses)
+			);
+			return Result;
 		}
 	}
 	for (const K2Layout::FLayoutDiagnostic& Diagnostic : LayoutPlan.Diagnostics)
@@ -3644,9 +4610,35 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		PlannedTopLeft.Y = FMath::Min(PlannedTopLeft.Y, PlannedNode.Position.Y);
 	}
 	// Preserve mode is already expressed in authored graph coordinates by the core. A second global
-	// translation would destroy its per-island anchors. Full Reflow gets one scope-level anchor so
-	// an explicitly aggressive redraw still does not teleport the selected graph to the origin.
-	const FVector2D AnchorOffset = bPreserveHumanLayout ? FVector2D::ZeroVector : OriginalTopLeft - PlannedTopLeft;
+	// translation would destroy its per-island anchors. Canonical Reflow treats its first execution
+	// root as local (0, 0), then translates that root back to its authored major-grid anchor. This
+	// keeps graph starts stable even when provider nodes extend above or left of the first root.
+	FVector2D CanonicalAuthoredAnchor = OriginalTopLeft;
+	FVector2D CanonicalPlannedAnchor = PlannedTopLeft;
+	const FAdapterNodeRecord* FirstRootRecord = nullptr;
+	for (const K2Layout::FPlannedNodePosition& PlannedNode : LayoutPlan.Nodes)
+	{
+		if (PlannedNode.ExecutionRank != 0) { continue; }
+		UEdGraphNode* const* Node = NodesByKey.Find(PlannedNode.Node.Value);
+		const int32* RecordIndex = Node != nullptr ? NodeRecordIndices.Find(*Node) : nullptr;
+		if (RecordIndex == nullptr) { continue; }
+		const FAdapterNodeRecord& Record = NodeRecords[*RecordIndex];
+		const bool bEarlierRoot = FirstRootRecord == nullptr
+							   || Record.OriginalPosition.Y < FirstRootRecord->OriginalPosition.Y
+							   || (Record.OriginalPosition.Y == FirstRootRecord->OriginalPosition.Y
+								   && (Record.OriginalPosition.X < FirstRootRecord->OriginalPosition.X
+									   || (Record.OriginalPosition.X == FirstRootRecord->OriginalPosition.X
+										   && Record.Key < FirstRootRecord->Key)));
+		if (!bEarlierRoot) { continue; }
+		FirstRootRecord = &Record;
+		CanonicalAuthoredAnchor = FVector2D{
+			FMath::GridSnap(Record.OriginalPosition.X, LayoutCellSize),
+			FMath::GridSnap(Record.OriginalPosition.Y, LayoutCellSize),
+		};
+		CanonicalPlannedAnchor = PlannedNode.Position;
+	}
+	const FVector2D AnchorOffset = bPreserveHumanLayout ? FVector2D::ZeroVector
+														: CanonicalAuthoredAnchor - CanonicalPlannedAnchor;
 
 	TArray<FPlannedAdapterNode> PlannedNodes;
 	PlannedNodes.Reserve(LayoutPlan.Nodes.Num());
@@ -3669,10 +4661,11 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		FPlannedAdapterNode& PlannedNode = PlannedNodes.AddDefaulted_GetRef();
 		PlannedNode.Node = Node;
 		// User-authored reroutes are routing controls, not semantic providers. Preserve their selected
-		// horizontal channel here; after semantic columns settle, a separate deterministic pass aligns
-		// only their X coordinate to the relevant input/output pin column. Reflow remains explicitly
-		// free to redraw both axes.
-		PlannedNode.bPreserveAuthoredRerouteChannel = bPreserveHumanLayout && Node->IsA<UK2Node_Knot>();
+		// horizontal channel in both layout modes; after semantic columns settle, a separate
+		// deterministic pass aligns only their X coordinate to the relevant input/output pin column.
+		// Validated formatter-generated knots were excluded from NodeRecords and remain free to follow
+		// their owned logical route.
+		PlannedNode.bPreserveAuthoredRerouteChannel = Node->IsA<UK2Node_Knot>();
 		PlannedNode.Position = PlannedNode.bPreserveAuthoredRerouteChannel ? AdapterNode.OriginalPosition
 																		   : LayoutNode.Position + AnchorOffset;
 		PlannedNode.Position.X = static_cast<double>(FMath::RoundToInt(PlannedNode.Position.X));
@@ -3817,7 +4810,6 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		PlannedNodeSizes.Add(PlannedNode.Node, PlannedNode.Size);
 		ExecutionRanks.Add(PlannedNode.Node, PlannedNode.ExecutionRank);
 	}
-	if (bPreserveHumanLayout)
 	{
 		const TMap<UEdGraphNode*, FVector2D> RerouteAlignments =
 			BuildAuthoredRerouteColumnAlignments(NodeRecords, EdgeRecords, PinRecords, FinalNodePositions);
@@ -3931,6 +4923,8 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	const FReadabilityMetrics OriginalReadability = MeasureReadability(
 		ReadabilityNodeRecords, ReadabilityEdgeRecords, PinRecords, OriginalNodePositions, Settings.K2RoutingPlanningWorkBudget, LayoutCellSize
 	);
+	const FPhysicalWireNodeMetrics OriginalPhysicalWireNodes =
+		MeasurePhysicalWireNodeIntersections(Graph, Geometry, OriginalNodePositions, Settings.K2RoutingPlanningWorkBudget);
 	const FReadabilityEvaluationContext ReadabilityContext{
 		ReadabilityNodeRecords,
 		NodeRecords,
@@ -3946,14 +4940,95 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		EvaluateReadabilityCandidate(ReadabilityContext, CandidateReadabilityPositions, true);
 	FReadabilityMetrics CandidateReadability = CandidateEvaluation.Metrics;
 	FString ReadabilityRegression = CandidateEvaluation.Regression;
+	FPhysicalWireNodeMetrics CandidatePhysicalWireNodes = MeasurePhysicalWireNodeIntersections(
+		Graph, Geometry, CandidateReadabilityPositions, Settings.K2RoutingPlanningWorkBudget
+	);
+	if (const FString PhysicalRegression =
+			FindPhysicalWireNodeRegression(OriginalPhysicalWireNodes, CandidatePhysicalWireNodes);
+		!PhysicalRegression.IsEmpty())
+	{
+		ReadabilityRegression = PhysicalRegression;
+	}
 	const FString PrimaryReadabilityRegression = ReadabilityRegression;
 	const bool bPrimaryLayoutRejected = !PrimaryReadabilityRegression.IsEmpty();
 	bool bUsedConservativeFallback = false;
-	if (bPrimaryLayoutRejected && bPreserveHumanLayout)
+	if (bPrimaryLayoutRejected)
 	{
-		const FConservativeFallbackResult Fallback =
-			BuildConvergedConservativeFallback(ReadabilityContext, EdgeRecords, CandidateReadabilityPositions);
-		if ((Fallback.MovedNodeCount > 0 || bRouteWires) && !Fallback.Readability.bWorkBudgetExhausted)
+		const auto RebuildFallbackPreferredPositions = [&LayoutSnapshot,
+														&LayoutSettings,
+														&NodesByKey,
+														&NodeRecords,
+														&EdgeRecords,
+														&PinRecords,
+														&CandidateReadabilityPositions,
+														bPreserveHumanLayout](
+														   const TMap<UEdGraphNode*, FVector2D>& AcceptedPositions,
+														   TMap<UEdGraphNode*, FVector2D>& OutPreferredPositions
+													   )
+		{
+			if (!bPreserveHumanLayout)
+			{
+				OutPreferredPositions = CandidateReadabilityPositions;
+				return true;
+			}
+
+			K2Layout::FGraphSnapshot RefinedSnapshot = LayoutSnapshot;
+			for (K2Layout::FNodeSnapshot& Node : RefinedSnapshot.Nodes)
+			{
+				UEdGraphNode* const* GraphNode = NodesByKey.Find(Node.Key.Value);
+				const FVector2D* AcceptedPosition = GraphNode != nullptr ? AcceptedPositions.Find(*GraphNode) : nullptr;
+				if (GraphNode == nullptr || AcceptedPosition == nullptr) { return false; }
+				Node.OriginalPosition = *AcceptedPosition;
+				Node.bHasOriginalPosition = true;
+			}
+
+			const K2Layout::FLayoutPlan RefinedPlan = K2Layout::BuildLayout(RefinedSnapshot, LayoutSettings);
+			if (RefinedPlan.HasErrors() || RefinedPlan.Nodes.Num() != RefinedSnapshot.Nodes.Num()) { return false; }
+
+			OutPreferredPositions = AcceptedPositions;
+			for (const K2Layout::FPlannedNodePosition& PlannedNode : RefinedPlan.Nodes)
+			{
+				UEdGraphNode* const* GraphNode = NodesByKey.Find(PlannedNode.Node.Value);
+				if (GraphNode == nullptr) { return false; }
+				if ((*GraphNode)->IsA<UK2Node_Knot>()) { continue; }
+				OutPreferredPositions.FindOrAdd(*GraphNode) = FVector2D{
+					static_cast<double>(FMath::RoundToInt(PlannedNode.Position.X)),
+					static_cast<double>(FMath::RoundToInt(PlannedNode.Position.Y)),
+				};
+			}
+
+			const TMap<UEdGraphNode*, FVector2D> RerouteAlignments =
+				BuildAuthoredRerouteColumnAlignments(NodeRecords, EdgeRecords, PinRecords, OutPreferredPositions);
+			for (const TPair<UEdGraphNode*, FVector2D>& Alignment : RerouteAlignments)
+			{
+				OutPreferredPositions.FindOrAdd(Alignment.Key) = Alignment.Value;
+			}
+			return true;
+		};
+		const auto FindFallbackPhysicalRegression =
+			[&Graph, &Geometry, &OriginalPhysicalWireNodes, &Settings](const TMap<UEdGraphNode*, FVector2D>& Positions)
+		{
+			return FindPhysicalWireNodeRegression(
+				OriginalPhysicalWireNodes,
+				MeasurePhysicalWireNodeIntersections(Graph, Geometry, Positions, Settings.K2RoutingPlanningWorkBudget)
+			);
+		};
+		const FConservativeFallbackResult Fallback = BuildConvergedConservativeFallback(
+			ReadabilityContext, EdgeRecords, CandidateReadabilityPositions, RebuildFallbackPreferredPositions, FindFallbackPhysicalRegression
+		);
+		const bool bFallbackIsAdmissible = !Style.bRequireFixedPoint || Fallback.bReachedFixedPoint;
+		const bool bFallbackNeedsPhysicalEvaluation = Fallback.MovedNodeCount > 0 || bRouteWires;
+		FPhysicalWireNodeMetrics FallbackPhysicalWireNodes = OriginalPhysicalWireNodes;
+		FString FallbackPhysicalRegression;
+		if (bFallbackNeedsPhysicalEvaluation && !Fallback.Readability.bWorkBudgetExhausted && bFallbackIsAdmissible)
+		{
+			FallbackPhysicalWireNodes = MeasurePhysicalWireNodeIntersections(
+				Graph, Geometry, Fallback.Positions, Settings.K2RoutingPlanningWorkBudget
+			);
+			FallbackPhysicalRegression =
+				FindPhysicalWireNodeRegression(OriginalPhysicalWireNodes, FallbackPhysicalWireNodes);
+		}
+		if (!Fallback.Readability.bWorkBudgetExhausted && bFallbackIsAdmissible && FallbackPhysicalRegression.IsEmpty())
 		{
 			bUsedConservativeFallback = true;
 			for (TPair<UEdGraphNode*, FVector2D>& PlannedPosition : FinalNodePositions)
@@ -3973,15 +5048,55 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			}
 			CandidateReadabilityPositions = Fallback.Positions;
 			CandidateReadability = Fallback.Readability;
+			CandidatePhysicalWireNodes = MoveTemp(FallbackPhysicalWireNodes);
 			ReadabilityRegression.Reset();
 			Result.Diagnostics.Add(
 				FString::Printf(
-					TEXT("Primary layout was unsafe because %s; retained %d safe authored-grid move(s)."),
+					TEXT("Primary layout was unsafe because %s; retained %d independently safe move(s)."),
 					*PrimaryReadabilityRegression,
 					Fallback.MovedNodeCount
 				)
 			);
+			Result.Diagnostics.Add(
+				FString::Printf(
+					TEXT(
+						"Accepted safety metrics: overlaps=%d->%d, wire-under-node=%d->%d, "
+						"execution-crossings=%d->%d, data-crossings=%d->%d, measured-nodes=%d, "
+						"measured-wires=%d, physical-wire-under-node=%d->%d, physical-wires=%d."
+					),
+					OriginalReadability.OverlapPairCount,
+					CandidateReadability.OverlapPairCount,
+					OriginalReadability.WiresThroughNodes.Num(),
+					CandidateReadability.WiresThroughNodes.Num(),
+					OriginalReadability.ExecutionWireCrossingCount,
+					CandidateReadability.ExecutionWireCrossingCount,
+					OriginalReadability.DataWireCrossingCount,
+					CandidateReadability.DataWireCrossingCount,
+					CandidateReadability.MeasuredNodeCount,
+					CandidateReadability.MeasuredWirePathCount,
+					OriginalPhysicalWireNodes.WiresThroughNodes.Num(),
+					CandidatePhysicalWireNodes.WiresThroughNodes.Num(),
+					CandidatePhysicalWireNodes.MeasuredWirePathCount
+				)
+			);
 			Result.Diagnostics.Append(Fallback.Diagnostics);
+		}
+		else if (!FallbackPhysicalRegression.IsEmpty())
+		{
+			Result.Diagnostics.Append(Fallback.Diagnostics);
+			Result.Diagnostics.Add(
+				FString::Printf(
+					TEXT("The physical graph safety oracle rejected the conservative fallback because %s."),
+					*FallbackPhysicalRegression
+				)
+			);
+		}
+		else if (!bFallbackIsAdmissible)
+		{
+			Result.Diagnostics.Append(Fallback.Diagnostics);
+			Result.Diagnostics.Add(
+				TEXT("The project style requires a one-click fixed point, so the unstable partial layout was not applied.")
+			);
 		}
 	}
 	if (!ReadabilityRegression.IsEmpty() && !bRouteWires)
@@ -4227,6 +5342,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	TArray<FRerouteObstacle> RerouteObstacles;
 	FReroutePlan ReroutePlan;
 	int32 SafetySkippedRerouteWireCount = 0;
+	const bool bNodeLayoutAcceptedBeforeRouting = ReadabilityRegression.IsEmpty();
 	if (bRouteWires)
 	{
 		// Seed routing with the complete graph-wide wire field used by the readability gate.
@@ -4371,6 +5487,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	if (bRouteWires)
 	{
 		const FReadabilityMetrics PreRoutingReadability = CandidateReadability;
+		const FPhysicalWireNodeMetrics PreRoutingPhysicalWireNodes = CandidatePhysicalWireNodes;
 		FRerouteSettings RerouteSettings;
 		RerouteSettings.ObstacleClearance = static_cast<double>(Settings.K2ObstacleClearance);
 		RerouteSettings.ChannelSpacing = static_cast<double>(Settings.K2RoutingChannelSpacing);
@@ -4390,6 +5507,23 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		CandidateEvaluation = EvaluateReadabilityCandidate(ReadabilityContext, CandidateReadabilityPositions, true, true);
 		CandidateReadability = CandidateEvaluation.Metrics;
 		ReadabilityRegression = CandidateEvaluation.Regression;
+		TMap<FString, TArray<FVector2D>> PhysicalRouteOverrides;
+		for (const FAdapterEdgeRecord& ReadabilityEdge : ReadabilityEdgeRecords)
+		{
+			if (!ReadabilityEdge.PlannedRouteWaypoints.IsEmpty())
+			{
+				PhysicalRouteOverrides.Add(ReadabilityEdge.Key, ReadabilityEdge.PlannedRouteWaypoints);
+			}
+		}
+		CandidatePhysicalWireNodes = MeasurePhysicalWireNodeIntersections(
+			Graph, Geometry, CandidateReadabilityPositions, Settings.K2RoutingPlanningWorkBudget, &PhysicalRouteOverrides
+		);
+		if (const FString PhysicalRegression =
+				FindPhysicalWireNodeRegression(OriginalPhysicalWireNodes, CandidatePhysicalWireNodes);
+			!PhysicalRegression.IsEmpty())
+		{
+			ReadabilityRegression = PhysicalRegression;
+		}
 		if (!ReadabilityRegression.IsEmpty())
 		{
 			Result.Diagnostics.Append(ReroutePlan.Diagnostics);
@@ -4405,11 +5539,12 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 					)
 				);
 			}
-			if (!NodeChanges.IsEmpty() || !CommentChanges.IsEmpty())
+			if (bNodeLayoutAcceptedBeforeRouting && (!NodeChanges.IsEmpty() || !CommentChanges.IsEmpty()))
 			{
 				SafetySkippedRerouteWireCount = ReroutePlan.Routes.Num() + ReroutePlan.SkippedWires;
 				ReroutePlan = FReroutePlan();
 				CandidateReadability = PreRoutingReadability;
+				CandidatePhysicalWireNodes = PreRoutingPhysicalWireNodes;
 				ReadabilityRegression.Reset();
 				Result.Diagnostics.Add(TEXT("Kept the accepted node layout and discarded only the unsafe reroute plan."));
 			}

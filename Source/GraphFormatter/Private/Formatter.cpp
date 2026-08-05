@@ -7,6 +7,7 @@
 #include "FormatterCommands.h"
 #include "FormatterGraph.h"
 #include "FormatterSettings.h"
+#include "GraphFormattingStyle.h"
 #include "K2/GraphGeometrySnapshot.h"
 #include "K2/K2GraphFormatter.h"
 #include "UEGraphAdapter.h"
@@ -524,10 +525,12 @@ void FFormatter::Format(const bool bRouteWires, const bool bAllowDeferredK2)
 	auto SelectedNodes = GetSelectedNodes(CurrentEditor);
 	SelectedNodes = DoSelectionStrategy(CurrentGraph, SelectedNodes);
 	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
+	const GraphFormatter::FGraphFormattingStyle Style = GraphFormatter::FGraphFormattingStyle::Load(Settings);
+	const bool bEffectiveRouteWires = bRouteWires || Style.bRouteWiresOnFormat;
 	if (bAllowDeferredK2 && Settings.bEnableK2Formatter
 		&& GraphFormatter::K2::FK2GraphFormatter::CanFormat(*CurrentGraph, SelectedNodes))
 	{
-		BeginK2Format(SelectedNodes, bRouteWires);
+		BeginK2Format(SelectedNodes, bEffectiveRouteWires);
 		PostCommand();
 		return;
 	}
@@ -586,7 +589,7 @@ void FFormatter::Format(const bool bRouteWires, const bool bAllowDeferredK2)
 		}
 		CurrentGraph->NotifyGraphChanged();
 	}
-	if (bRouteWires)
+	if (bEffectiveRouteWires)
 	{
 		UE_LOG(LogGraphFormatter, Warning, TEXT("Wire routing is available only through the semantic K2 formatter."));
 	}

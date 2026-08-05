@@ -14,6 +14,7 @@
 #include "EdGraph/EdGraphPin.h"
 #include "Engine/Blueprint.h"
 #include "FormatterSettings.h"
+#include "GraphFormattingStyle.h"
 #include "GraphFormatterAdaptagrams.h"
 #include "HAL/FileManager.h"
 #include "K2/GraphGeometrySnapshot.h"
@@ -174,6 +175,19 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FGraphFormatterBenchmarkBackendsTest::RunTest(const FString& Parameters)
 {
 	using namespace BenchmarkTestsPrivate;
+	UFormatterSettings* BenchmarkSettings = GetMutableDefault<UFormatterSettings>();
+	// Reproduce the stale editor preference that the checked-in project style must override.
+	TGuardValue<bool> ProjectStyleGuard(BenchmarkSettings->bUseProjectFormattingStyle, true);
+	TGuardValue<EGraphFormatterK2LayoutMode> RawLayoutModeGuard(
+		BenchmarkSettings->K2LayoutMode, EGraphFormatterK2LayoutMode::PreserveHumanLayout
+	);
+	const FGraphFormattingStyle EffectiveStyle = FGraphFormattingStyle::Load(*BenchmarkSettings);
+	TestEqual(
+		TEXT("the checked-in project style overrides a stale preserve-layout editor setting"),
+		EffectiveStyle.LayoutMode,
+		EGraphFormatterK2LayoutMode::FullReflow
+	);
+
 	UBlueprint* SourceBlueprint =
 		LoadObject<UBlueprint>(nullptr, TEXT("/Game/Player/HeldObject/BPC_ResourceCarrier.BPC_ResourceCarrier"));
 	if (!TestNotNull(TEXT("loads the representative ResourceCarrier Blueprint"), SourceBlueprint)) { return false; }
@@ -229,6 +243,20 @@ bool FGraphFormatterBenchmarkBackendsTest::RunTest(const FString& Parameters)
 			*FString::Printf(TEXT("%s records its comparison configuration"), DescribeBackend(Candidate.Backend)),
 			Candidate.Configuration.IsEmpty()
 		);
+		if (Candidate.Backend == EFormatterBackend::GraphFormatter
+			|| Candidate.Backend == EFormatterBackend::GraphFormatterLibavoid)
+		{
+			TestEqual(
+				*FString::Printf(TEXT("%s reports its resolved project layout mode"), DescribeBackend(Candidate.Backend)),
+				Candidate.Configuration.FindRef(TEXT("placement_mode")),
+				FString(TEXT("full graph reflow"))
+			);
+			TestEqual(
+				*FString::Printf(TEXT("%s reports where its layout mode came from"), DescribeBackend(Candidate.Backend)),
+				Candidate.Configuration.FindRef(TEXT("placement_mode_source")),
+				FString(TEXT("resolved project .graphformatter"))
+			);
+		}
 		if (Candidate.Backend == EFormatterBackend::GraphFormatterLibavoid)
 		{
 			const double RequiredRoutes = Candidate.Telemetry.FindRef(TEXT("connections_requiring_routing"));
@@ -268,6 +296,95 @@ bool FGraphFormatterBenchmarkBackendsTest::RunTest(const FString& Parameters)
 	if (SourcePackage != nullptr)
 	{
 		TestEqual(TEXT("does not change the source package dirty state"), SourcePackage->IsDirty(), bSourcePackageWasDirty);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FGraphFormatterBenchmarkCandidateOutcomeManifestTest,
+	"Project.Unit Tests.GraphFormatter.Benchmark.CandidateOutcomeManifest",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+)
+
+bool FGraphFormatterBenchmarkCandidateOutcomeManifestTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	using namespace BenchmarkTestsPrivate;
+	FGraphFormatterBenchmarkRun Run;
+	Run.RunId = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	Run.SourceAssetPath = TEXT("/Game/Test/BP_Outcome");
+	Run.SourceGraphName = TEXT("EventGraph");
+	Run.ReportDirectory = FPaths::Combine(FPaths::ProjectIntermediateDir(), TEXT("GraphFormatterTests"), Run.RunId);
+	const FScopedTestDirectory Cleanup(Run.ReportDirectory);
+
+	FBenchmarkCandidate SafeNoOp;
+	SafeNoOp.BlindLabel = TEXT("A");
+	SafeNoOp.bSucceeded = true;
+	SafeNoOp.bTopologyPreserved = true;
+	SafeNoOp.bReadabilitySafetyPassed = true;
+	TestEqual(
+		TEXT("an unchanged valid candidate is classified as a safe no-op"),
+		SafeNoOp.GetOutcome(),
+		EBenchmarkCandidateOutcome::SafeNoOp
+	);
+	Run.Candidates.Add(MoveTemp(SafeNoOp));
+
+	FBenchmarkCandidate Changed;
+	Changed.BlindLabel = TEXT("B");
+	Changed.bSucceeded = true;
+	Changed.bTopologyPreserved = true;
+	Changed.bReadabilitySafetyPassed = true;
+	Changed.Metrics.MovedSemanticNodeCount = 1;
+	TestEqual(
+		TEXT("a changed valid candidate is classified as a valid layout change"),
+		Changed.GetOutcome(),
+		EBenchmarkCandidateOutcome::ValidLayoutChange
+	);
+	Run.Candidates.Add(MoveTemp(Changed));
+
+	FBenchmarkCandidate Invalid;
+	Invalid.BlindLabel = TEXT("C");
+	TestEqual(TEXT("a failed candidate is classified as invalid"), Invalid.GetOutcome(), EBenchmarkCandidateOutcome::Invalid);
+	Run.Candidates.Add(MoveTemp(Invalid));
+
+	FString Error;
+	if (!TestTrue(*FString::Printf(TEXT("saves an outcome-aware manifest: %s"), *Error), Run.SaveManifest(Error)))
+	{
+		return false;
+	}
+	FString Payload;
+	if (!TestTrue(
+			TEXT("reads the outcome-aware manifest"),
+			FFileHelper::LoadFileToString(Payload, *FPaths::Combine(Run.ReportDirectory, TEXT("run.json")))
+		))
+	{
+		return false;
+	}
+	TSharedPtr<FJsonObject> Json;
+	const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Payload);
+	if (!TestTrue(TEXT("parses the outcome-aware manifest"), FJsonSerializer::Deserialize(Reader, Json) && Json.IsValid()))
+	{
+		return false;
+	}
+	TestEqual(
+		TEXT("uses the outcome-aware manifest schema"), Json->GetStringField(TEXT("schema")), TEXT("graph-formatter-bakeoff-v5")
+	);
+	const TArray<TSharedPtr<FJsonValue>>& Candidates = Json->GetArrayField(TEXT("candidates"));
+	TestEqual(TEXT("serializes every outcome fixture"), Candidates.Num(), 3);
+	if (Candidates.Num() == 3)
+	{
+		const TSharedPtr<FJsonObject> SafeNoOpJson = Candidates[0]->AsObject();
+		const TSharedPtr<FJsonObject> ChangedJson = Candidates[1]->AsObject();
+		const TSharedPtr<FJsonObject> InvalidJson = Candidates[2]->AsObject();
+		TestEqual(TEXT("serializes safe-no-op outcome"), SafeNoOpJson->GetStringField(TEXT("outcome")), TEXT("safe_no_op"));
+		TestFalse(TEXT("safe no-op records no layout change"), SafeNoOpJson->GetBoolField(TEXT("layout_changed")));
+		TestEqual(
+			TEXT("serializes valid-layout-change outcome"),
+			ChangedJson->GetStringField(TEXT("outcome")),
+			TEXT("valid_layout_change")
+		);
+		TestTrue(TEXT("valid layout change records movement"), ChangedJson->GetBoolField(TEXT("layout_changed")));
+		TestEqual(TEXT("serializes invalid outcome"), InvalidJson->GetStringField(TEXT("outcome")), TEXT("invalid"));
 	}
 	return true;
 }

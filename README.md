@@ -4,6 +4,7 @@ Graph Formatter arranges Unreal Engine graphs automatically. Blueprint/K2 graphs
 
 The plugin remains based on Howaajin's MIT-licensed [Graph Formatter](https://github.com/howaajin/graphformatter).
 
+For the project-owned formatting rules, read [Canonical Reflow contract](Docs/CANONICAL_REFLOW.md).
 For the regression diagnosis, dependency/license evaluation, native architecture, routing model, validation plan, limitations, and roadmap, read [Ultimate Blueprint Graph Formatter](Docs/ULTIMATE_FORMATTER.md).
 
 ## Usage
@@ -16,13 +17,18 @@ Select exactly the nodes you want to arrange, or deselect everything to format t
 - **Place Block** (`Ctrl+E`) keeps the existing block-placement workflow.
 - **Flat Spline Rendering** only toggles Unreal's global zero-tangent wire rendering. It is not a layout or routing command.
 
-Configure the formatter under **Editor Preferences > Plugins > Graph Formatter**. The settings use Unreal's `EditorPerProjectUserSettings` config domain and are saved per user for this project. The values below are constructor defaults, not shared project overrides.
+The checked-in `Labrador/.graphformatter` file is the shared project policy. It
+selects Canonical Reflow, one-major-cell minimum node/provider gaps, a four-cell
+subsection gutter, fixed-point validation, and topology-preserving ordinary
+formatting. Configure experimental/local values under **Editor Preferences >
+Plugins > Graph Formatter**; disable **Use Project Formatting Style** only when
+you intentionally want those per-user layout-policy values to win.
 
 ## Blueprint/K2 layout
 
 The K2 formatter separates execution flow from data dependencies instead of treating every pin equally:
 
-- **Preserve Human Layout** is the default: authored event islands retain their vertical reading order and local mental map. Their starts share the scope-wide median major-grid X column, while vertical movement is limited to snapping and the extra separation needed to keep successive islands clear. Broad redraws are rejected unless a concrete readability gain justifies a bounded local edit. **Full Reflow** remains available as an explicit aggressive rebuild.
+- **Canonical Reflow** is the checked-in project default. It anchors the first execution root at its nearest authored major-grid position, aligns every later subsection root to that X column, and stacks complete subsection bounds top-to-bottom with a four-cell gutter. **Preserve Human Layout** remains available as an explicit per-user experiment when the project style is disabled; it retains authored event-island anchors and rejects broad movement without a concrete readability gain.
 - Event-rooted execution islands are discovered from execution wiring only. Delegate and data links may cross between islands without flattening them into one layout paragraph.
 - Execution strongly determines left-to-right ranks.
 - The primary execution path is pin-aligned so wires stay visually straight where integer node positions permit it.
@@ -32,7 +38,7 @@ The K2 formatter separates execution flow from data dependencies instead of trea
 - Long execution edges use virtual layout vertices, avoiding rank compression and arbitrary layer wrapping.
 - Cycles are condensed deterministically and laid out with a stable fallback.
 - Pure data providers are placed in consumer-local, pin-ordered columns. Their authored above/below side is stable, collision stacks grow outward from the consumer, and the widest provider defines the shared column. Impure upstream sources constrain pure chains to remain forward-running.
-- Event islands are stacked in authored top-to-bottom order with generous configurable gutters; preserve mode never shelf-packs them horizontally. Every execution root in the formatted scope shares one coarse-grid X anchor chosen from the authored median. Data-only islands are not coerced into that column.
+- Event islands are stacked in authored top-to-bottom order and are never shelf-packed horizontally. Canonical Reflow preserves the first authored root's snapped anchor; later execution roots share its X column. Preserve mode uses the authored median X. Loose data-only islands are packed after execution subsections so they cannot displace the document's first execution root.
 - Hybrid grid snapping snaps columns and alignment blocks while preserving execution-pin alignment.
 - Fixed, unselected nodes are obstacles. Formatted components move clear of them rather than overlapping them.
 - Selected comments include their contents recursively. Nested comments and unselected ancestors affected by moved nodes are resized inside-out without dropping stationary contents.
@@ -50,8 +56,9 @@ Generated knots are tagged as Graph Formatter routes. Later layout passes valida
 | Setting | Purpose |
 |---|---|
 | `bEnableK2Formatter` | Enables the semantic K2 path. Unsupported graphs automatically use the generic formatter. |
+| `bUseProjectFormattingStyle` | Applies `Labrador/.graphformatter` over the per-user layout-policy setting. Enabled by default. |
 | `bEnableHybridGridSnap` | Uses alignment-preserving grid snapping; when disabled, nodes use conventional grid snapping. |
-| `K2LayoutMode` | Selects default **Preserve Human Layout** or explicit **Full Reflow**. The legacy whole-scope `bPreserveComponentAnchor` value is retained only for config compatibility. |
+| `K2LayoutMode` | Selects **Canonical Reflow** or **Preserve Human Layout** when the project style is disabled. The legacy whole-scope `bPreserveComponentAnchor` value is retained only for config compatibility. |
 | `K2LayoutCellSize` | Minimum coarse visual cell for event anchors, statement columns, provider rows, and gutters. It is rounded up to a whole visible major Blueprint canvas square and defaults to 128 units. |
 | `K2OrderingSweeps` | Controls deterministic crossing-reduction effort. |
 | `K2RoutingPlanningWorkBudget` | Caps primitive geometry work independently for each graph-wide readability pass and for routing; the constructor default is 1,000,000. Exhaustion conservatively leaves the layout or remaining wires unchanged. |
@@ -66,7 +73,7 @@ Generated knots are tagged as Graph Formatter routes. Later layout passes valida
 | `bRouteDataWires` | Allows crossing, backward, long, or obstructed data wires to be routed. |
 | `bShowLayoutNotifications` | Shows success and safe-abort notifications. |
 
-The constructor defaults favor readability over compactness: preservation mode, a 128-unit major-grid cell, 160 units between execution columns, 96 units of node and branch clearance, 256 units between event paragraphs, and 64 units of comment padding. Spacing values smaller than one layout cell are promoted to one complete cell.
+The constructor defaults favor readability over compactness: Canonical Reflow, a 128-unit major-grid cell, 160 units between execution columns, 96 units of node and branch clearance, 256 units between event paragraphs, and 64 units of comment padding. The project style promotes subsection separation to four complete cells, and spacing values smaller than one layout cell are promoted to one complete cell.
 
 ## Safety and determinism
 
@@ -77,7 +84,7 @@ The constructor defaults favor readability over compactness: preservation mode, 
 - Node moves, comment bounds, and generated knots share one transaction.
 - Selection and graph view are preserved.
 - Stable node, pin, and edge identifiers—not pointer or container order—break layout ties.
-- Before mutation, the adapter compares authored and proposed readability across all graph nodes and wires. It uses the same flattened Kismet spline geometry as routing, including reverse-facing user reroute tangents, and rejects candidates that introduce overlaps (including moved generated knots), backward execution, a bend in a preferred straight execution link (including links crossing a partial-selection boundary), materially worse backward data wiring, new wire-under-node paths, or a higher total execution/data crossing multiplicity. Equal-count crossing substitutions are permitted during placement so one changed pair cannot veto an otherwise better graph; installed reroutes retain the stricter per-wire crossing-identity monotonic gate. Preserve mode moves event starts toward one shared major-grid column, preserves authored event order, and rejects broad node movement that is disproportionate to the measured gain. Existing generated routes are compared using their exact planned waypoint curves; intentional downstream X expansion is not misclassified as damage. The check is deterministically budgeted and fails closed.
+- Before mutation, the adapter compares authored and proposed readability across all graph nodes and wires. It uses the same flattened Kismet spline geometry as routing, including reverse-facing user reroute tangents, and rejects candidates that introduce overlaps (including moved generated knots), sub-cell horizontal node gaps, backward execution, a bend or sub-cell gap in a preferred straight execution link (including links crossing a partial-selection boundary), materially worse backward data wiring, new wire-under-node paths, or a higher total execution/data crossing multiplicity. A second, deliberately independent physical-graph oracle traverses the actual pin-link graph through formatter-owned reroute chains and rejects any new stable wire/node intersection pair; it checks the primary layout, a conservative fallback before acceptance, and planned route waypoints before materialization. Either oracle failing to measure the complete graph or exhausting its deterministic budget fails closed. Equal-count crossing substitutions are permitted during placement so one changed pair cannot veto an otherwise better graph; installed reroutes retain the stricter per-wire crossing-identity monotonic gate. Preserve mode moves event starts toward one shared major-grid column, preserves authored event order, and rejects broad movement without a concrete readability gain. Existing generated routes are compared using their exact planned waypoint curves; intentional downstream X expansion is not misclassified as damage.
 - The Blueprint is marked modified and the graph is notified once after a successful format.
 
 ## Other graph editors
