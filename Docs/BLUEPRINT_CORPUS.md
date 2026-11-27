@@ -49,7 +49,8 @@ major cells.
 For **Format Graph**, the corpus requires:
 
 - identical node count and exact physical pin-link topology;
-- no increase in node overlaps, sub-cell horizontal semantic-node gaps, backward execution edges, preferred execution bends, execution crossings, or data crossings, and no material regression in backward data flow;
+- no increase in node overlaps, sub-cell horizontal semantic-node gaps, backward execution edges, or preferred execution bends, and no material regression in backward data flow;
+- any added or swapped crossing paid for by other readability gains ([soft crossings](READABILITY_SCORE.md));
 - no increase in wires passing beneath unrelated nodes;
 - no newly introduced sub-cell gap on a directly connected, straight primary execution edge (an unchanged authored short gap is preserved rather than misreported as formatter damage);
 - in Preserve mode, execution-root horizontal and vertical drift limited to half a coarse cell, with root reading order unchanged;
@@ -60,7 +61,7 @@ The `EventGraph` in `BP_LoomCradle` and `BP_LoomSlotDriver` must produce a genui
 
 `BPC_ResourceCarrier.DropHeldActor` and `BPC_ResourceCarrier.DetachActor` have the same useful-movement requirement. `DetachActor` must leave at least one complete visible major-grid cell between consecutive straight execution nodes. Its authored data-bus reroutes must also retain their horizontal channel while aligning the receiver-side reroute to the receiving input-pin column and each source/intermediate reroute to the corresponding output-pin column.
 
-For **Format + Route Wires**, generated Graph Formatter knots are collapsed while topology is compared. The real endpoint topology and every authored node must remain identical; overlaps, sub-cell horizontal semantic-node gaps, execution/data crossings, and wire-under-node counts cannot increase; backward data flow cannot materially regress; and a second pass may not move nodes, create more knots, or grow the graph.
+For **Format + Route Wires**, generated Graph Formatter knots are collapsed while topology is compared. The real endpoint topology and every authored node must remain identical; overlaps, sub-cell horizontal semantic-node gaps, and wire-under-node counts cannot increase; crossings must be paid for; backward data flow cannot materially regress; and a second pass may not move nodes, create more knots, or grow the graph.
 
 The harness fingerprints every source graph's authored node positions, dimensions, and pin links before testing and verifies that state plus the source package dirty flag afterward.
 

@@ -15,6 +15,7 @@
 #include "Engine/Blueprint.h"
 #include "FormatterSettings.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/K2ReadabilityScore.h"
 #include "K2/K2RerouteRouter.h"
 #include "K2Node.h"
 #include "K2Node_Knot.h"
@@ -135,7 +136,9 @@ struct FGraphQualityMetrics
 	int32 BackwardExecutionEdgeCount = 0;
 	int32 BackwardDataEdgeCount = 0;
 	int32 NonStraightPreferredExecutionEdgeCount = 0;
+	/** Includes data-over-exec pairs; ExecutionOnlyCrossingCount is the exec-over-exec part. */
 	int32 ExecutionCrossingCount = 0;
+	int32 ExecutionOnlyCrossingCount = 0;
 	int32 DataCrossingCount = 0;
 	int32 WireThroughNodeCount = 0;
 	int32 InsufficientHorizontalNodeGapCount = 0;
@@ -782,6 +785,7 @@ FGraphQualityMetrics MeasureQuality(const UEdGraph& Graph)
 				if (First.bExecution || Second.bExecution)
 				{
 					++Metrics.ExecutionCrossingCount;
+					Metrics.ExecutionOnlyCrossingCount += First.bExecution && Second.bExecution ? 1 : 0;
 					Metrics.ExecutionCrossings.Add(
 						FString::Printf(
 							TEXT("%s.%s -> %s.%s crosses %s.%s -> %s.%s"),
@@ -963,6 +967,70 @@ void VerifyRootPreservation(
 	);
 }
 
+[[nodiscard]]
+FReadabilityScoreTerms MakeScoreTerms(const FGraphQualityMetrics& Metrics)
+{
+	FReadabilityScoreTerms Terms;
+	Terms.ExecutionExecutionCrossings = Metrics.ExecutionOnlyCrossingCount;
+	Terms.DataExecutionCrossings = Metrics.ExecutionCrossingCount - Metrics.ExecutionOnlyCrossingCount;
+	Terms.DataDataCrossings = Metrics.DataCrossingCount;
+	Terms.OverlapPairs = Metrics.NodeOverlapCount;
+	Terms.WiresThroughNodes = Metrics.WireThroughNodeCount;
+	Terms.BackwardExecutionEdges = Metrics.BackwardExecutionEdgeCount;
+	Terms.NonStraightPreferredExecutionEdges = Metrics.NonStraightPreferredExecutionEdgeCount;
+	Terms.InsufficientGaps = Metrics.InsufficientHorizontalNodeGapCount + Metrics.InsufficientStraightExecutionGapCount;
+	Terms.BackwardDataEdges = Metrics.BackwardDataEdgeCount;
+	Terms.BackwardDataDistance = Metrics.BackwardDataDistance;
+	return Terms;
+}
+
+/** Crossings are a soft cost: any crossing a format adds must be paid for by other readability gains. */
+void VerifyCrossingsArePaidFor(
+	FAutomationTestBase& Test,
+	const FString& Context,
+	const TCHAR* Stage,
+	const FGraphQualityMetrics& Before,
+	const FGraphQualityMetrics& After
+)
+{
+	int32 NewCrossingPairs = 0;
+	for (const FString& Crossing : After.ExecutionCrossings)
+	{
+		NewCrossingPairs += Before.ExecutionCrossings.Contains(Crossing) ? 0 : 1;
+	}
+	for (const FString& Crossing : After.DataCrossings)
+	{
+		NewCrossingPairs += Before.DataCrossings.Contains(Crossing) ? 0 : 1;
+	}
+	const FCrossingTradeoff Tradeoff =
+		EvaluateCrossingTradeoff(MakeScoreTerms(Before), MakeScoreTerms(After), NewCrossingPairs, LayoutCellSize);
+	Test.TestTrue(
+		*FString::Printf(TEXT("%s: %s crossings are paid for by other readability gains"), *Context, Stage),
+		Tradeoff.IsAccepted()
+	);
+	if (Tradeoff.bApplies)
+	{
+		Test.AddInfo(FString::Printf(TEXT("%s %s crossing tradeoff: %s"), *Context, Stage, *Tradeoff.Describe()));
+	}
+	if (!Tradeoff.IsAccepted())
+	{
+		for (const FString& Crossing : After.ExecutionCrossings)
+		{
+			if (!Before.ExecutionCrossings.Contains(Crossing))
+			{
+				Test.AddInfo(FString::Printf(TEXT("%s %s new crossing: %s"), *Context, Stage, *Crossing));
+			}
+		}
+		for (const FString& Crossing : After.DataCrossings)
+		{
+			if (!Before.DataCrossings.Contains(Crossing))
+			{
+				Test.AddInfo(FString::Printf(TEXT("%s %s new data crossing: %s"), *Context, Stage, *Crossing));
+			}
+		}
+	}
+}
+
 void VerifyReadabilityDoesNotRegress(
 	FAutomationTestBase& Test, const FString& Context, const FGraphQualityMetrics& Before, const FGraphQualityMetrics& After
 )
@@ -995,28 +1063,7 @@ void VerifyReadabilityDoesNotRegress(
 		*FString::Printf(TEXT("%s: preferred execution vertical error does not materially increase"), *Context),
 		After.PreferredExecutionVerticalError <= Before.PreferredExecutionVerticalError + LayoutCellSize + GeometryEpsilon
 	);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: execution-wire crossings do not increase"), *Context),
-		After.ExecutionCrossingCount <= Before.ExecutionCrossingCount
-	);
-	if (After.ExecutionCrossingCount > Before.ExecutionCrossingCount)
-	{
-		for (const FString& Crossing : After.ExecutionCrossings)
-		{
-			Test.AddInfo(FString::Printf(TEXT("%s crossing after format: %s"), *Context, *Crossing));
-		}
-	}
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: data-wire crossings do not increase"), *Context),
-		After.DataCrossingCount <= Before.DataCrossingCount
-	);
-	if (After.DataCrossingCount > Before.DataCrossingCount)
-	{
-		for (const FString& Crossing : After.DataCrossings)
-		{
-			Test.AddInfo(FString::Printf(TEXT("%s data crossing after format: %s"), *Context, *Crossing));
-		}
-	}
+	VerifyCrossingsArePaidFor(Test, Context, TEXT("formatted"), Before, After);
 	Test.TestTrue(
 		*FString::Printf(TEXT("%s: wires passing under nodes do not increase"), *Context),
 		After.WireThroughNodeCount <= Before.WireThroughNodeCount
@@ -1316,17 +1363,7 @@ void VerifyRoutedReadabilityDoesNotRegress(
 		*FString::Printf(TEXT("%s: routed sub-cell horizontal semantic-node gaps do not increase"), *Context),
 		After.InsufficientHorizontalNodeGapCount <= Before.InsufficientHorizontalNodeGapCount
 	);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: routed layout does not increase execution-wire crossings"), *Context),
-		After.ExecutionCrossingCount <= Before.ExecutionCrossingCount
-	);
-	if (After.ExecutionCrossingCount > Before.ExecutionCrossingCount)
-	{
-		for (const FString& Crossing : After.ExecutionCrossings)
-		{
-			Test.AddInfo(FString::Printf(TEXT("%s routed crossing after format: %s"), *Context, *Crossing));
-		}
-	}
+	VerifyCrossingsArePaidFor(Test, Context, TEXT("routed"), Before, After);
 	const int32 AllowedBackwardDataIncrease = FMath::Max(1, Before.BackwardDataEdgeCount / 4);
 	Test.TestTrue(
 		*FString::Printf(TEXT("%s: routed layout does not materially increase backward data edges"), *Context),
@@ -1336,17 +1373,7 @@ void VerifyRoutedReadabilityDoesNotRegress(
 		*FString::Printf(TEXT("%s: routed layout does not materially increase backward data distance"), *Context),
 		After.BackwardDataDistance <= Before.BackwardDataDistance * 1.25 + LayoutCellSize * 2.0 + GeometryEpsilon
 	);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: routed layout does not increase data-wire crossings"), *Context),
-		After.DataCrossingCount <= Before.DataCrossingCount
-	);
-	if (After.DataCrossingCount > Before.DataCrossingCount)
-	{
-		for (const FString& Crossing : After.DataCrossings)
-		{
-			Test.AddInfo(FString::Printf(TEXT("%s routed data crossing after format: %s"), *Context, *Crossing));
-		}
-	}
+
 	Test.TestTrue(
 		*FString::Printf(TEXT("%s: routed layout does not increase wires under nodes"), *Context),
 		After.WireThroughNodeCount <= Before.WireThroughNodeCount

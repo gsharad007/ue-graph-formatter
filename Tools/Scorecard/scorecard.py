@@ -24,7 +24,10 @@ import sys
 
 import scorecard_metrics as metrics
 
-SUMMED = sorted(metrics.LOWER_IS_BETTER - {"displacement_mean", "displacement_max", "moved_ratio", "first_root_x_offset"})
+SUMMED = sorted(
+    (metrics.LOWER_IS_BETTER - {"displacement_mean", "displacement_max", "moved_ratio", "first_root_x_offset"})
+    | {"bbox_area"}
+)
 
 
 def load_run(run: pathlib.Path) -> dict[str, dict]:

@@ -34,7 +34,8 @@ result (idempotence), and the existing C++ benchmark metrics.
 | Flow | `backward_exec`/`_distance`, `backward_data`/`_distance` (lower), `forward_wire_ratio`, `primary_exec_straight_ratio` (higher) |
 | Length and bends | `wire_length_total`/`_p95`/`_max`, `long_wires`, `knots_total` (lower) |
 | Spacing and grid | `tight_gaps`, `tight_gaps_vertical` (lower), `on_major_grid_ratio` (higher) |
-| Compactness | `bbox_area`, `area_per_node` (lower), `aspect_ratio`, `ink_density` (information) |
+| Composite | `crossing_penalty`, `readability_penalty` (lower; weights in [READABILITY_SCORE.md](READABILITY_SCORE.md)), `primary_exec_bent` (lower) |
+| Compactness | `bbox_area`, `area_per_node`, `aspect_ratio`, `ink_density` (information only: a wider or taller layout is not worse) |
 | Document rules | `first_root_x_offset` (lower), `roots_left_aligned_ratio` (higher) |
 | Mental map | `moved_ratio`, `displacement_mean`/`_max` (lower), `orthogonal_order_preserved` (higher) |
 | Stability | `second_pass_moved` (lower; zero is a fixed point) |
@@ -45,10 +46,11 @@ regenerates node GUIDs.
 
 ## What it proves and what it does not
 
-- Geometry is headless: node sizes are the saved size or the 160 x 80 fallback, pins are evenly
-  spaced, and wires use the formatter's Kismet spline model. Results match what the formatter
-  measured; they are not Slate screenshots. The in-editor benchmark window remains the tool for
-  real-geometry, blinded human judgement.
+- Geometry defaults to `--geometry detached`: each node is measured from a panel-free widget at
+  1:1, so sizes and pin offsets match what the editor draws (0 of 97 nodes wrong in the live
+  probe). `--geometry persisted` reproduces older runs: saved size or the 160 x 80 fallback, which
+  is wrong for 89% of nodes and overstated original overlaps 1,135 vs 298 true. Positions are the
+  saved ones and wires use the formatter's Kismet spline model; results are not screenshots.
 - PNGs from `render` are schematic drawings of that geometry.
 - Metrics measure the formatter's own aesthetic targets; they are not a user study.
 

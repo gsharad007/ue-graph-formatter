@@ -1631,6 +1631,111 @@ bool FK2RerouteEqualCountCrossingIdentityTest::RunTest(const FString& Parameters
 	return true;
 }
 
+struct FHiddenWireFixture
+{
+	TArray<FRerouteEdge> Edges;
+	TArray<FRerouteObstacle> Obstacles;
+	TSet<UEdGraphNode*> Scope;
+	FRerouteEdge Target;
+	TArray<FRerouteEdge> Barriers;
+};
+
+/**
+ * A direct wire from (0,0) to (600,0) runs under a node at X 250..350. Vertical reserved wires at
+ * X 300 stop 100 units above and below it, so the direct wire is clear of them but every detour
+ * around the node crosses the barrier on its side.
+ */
+FHiddenWireFixture MakeHiddenWireFixture(const bool bBarrierAbove, const bool bBarrierBelow)
+{
+	FHiddenWireFixture Fixture;
+	UEdGraph* Graph = MakeGraph();
+	UK2Node_Knot* Source = AddKnot(*Graph, FVector2D(0.0, 0.0));
+	UK2Node_Knot* Destination = AddKnot(*Graph, FVector2D(600.0, 0.0));
+	Connect(*Graph, *Source, *Destination);
+	Fixture.Target.OutputPin = Source->GetOutputPin();
+	Fixture.Target.InputPin = Destination->GetInputPin();
+	Fixture.Target.OutputAnchor = FVector2D(0.0, 0.0);
+	Fixture.Target.InputAnchor = FVector2D(600.0, 0.0);
+	Fixture.Target.StableKey = TEXT("A.HiddenTarget");
+	Fixture.Edges.Add(Fixture.Target);
+	Fixture.Scope = { Source, Destination };
+	Fixture.Obstacles.Add({ nullptr, FBox2D(FVector2D(250.0, -40.0), FVector2D(350.0, 40.0)) });
+
+	const auto AddBarrier = [&Fixture, Graph](const FVector2D Start, const FVector2D End, const TCHAR* Key)
+	{
+		UK2Node_Knot* BarrierSource = AddKnot(*Graph, Start);
+		UK2Node_Knot* BarrierDestination = AddKnot(*Graph, End);
+		Connect(*Graph, *BarrierSource, *BarrierDestination);
+		FRerouteEdge Barrier;
+		Barrier.OutputPin = BarrierSource->GetOutputPin();
+		Barrier.InputPin = BarrierDestination->GetInputPin();
+		Barrier.OutputAnchor = Start;
+		Barrier.InputAnchor = End;
+		Barrier.StableKey = Key;
+		Barrier.bExecution = true;
+		Barrier.bReservationOnly = true;
+		Fixture.Edges.Add(Barrier);
+		Fixture.Barriers.Add(Barrier);
+	};
+	if (bBarrierAbove) { AddBarrier(FVector2D(300.0, -1000.0), FVector2D(300.0, -100.0), TEXT("Z.BarrierAbove")); }
+	if (bBarrierBelow) { AddBarrier(FVector2D(300.0, 100.0), FVector2D(300.0, 1000.0), TEXT("Z.BarrierBelow")); }
+	return Fixture;
+}
+
+int32 CountPlannedBarrierCrossings(const FHiddenWireFixture& Fixture, const FPlannedReroute& Route)
+{
+	TArray<FVector2D> Polyline{ Fixture.Target.OutputAnchor };
+	Polyline.Append(Route.Waypoints);
+	Polyline.Add(Fixture.Target.InputAnchor);
+	int32 Crossings = 0;
+	for (const FRerouteEdge& Barrier : Fixture.Barriers)
+	{
+		Crossings += CountProperPolylineCrossings(Polyline, Barrier.OutputAnchor, Barrier.InputAnchor);
+	}
+	return Crossings;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2RerouteHiddenWireAcceptsCrossingTest,
+	"Project.Unit Tests.GraphFormatter.K2Routing.SoftCrossings.HiddenWireTakesRouteWithOneCrossing",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2RerouteHiddenWireAcceptsCrossingTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FHiddenWireFixture Fixture = MakeHiddenWireFixture(true, true);
+	const FReroutePlan Plan =
+		FK2RerouteRouter::Plan(Fixture.Edges, Fixture.Obstacles, Fixture.Scope, FRerouteSettings(), 16.0);
+
+	TestFalse(TEXT("planning stays within its work budget"), Plan.bPlanningBudgetExhausted);
+	TestEqual(
+		TEXT("given a wire under a node when every detour crosses a wire then it is still routed"), Plan.Routes.Num(), 1
+	);
+	if (Plan.Routes.Num() != 1) { return false; }
+	TestEqual(TEXT("then the route adds exactly one crossing"), CountPlannedBarrierCrossings(Fixture, Plan.Routes[0]), 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2RerouteHiddenWirePrefersNoCrossingTest,
+	"Project.Unit Tests.GraphFormatter.K2Routing.SoftCrossings.HiddenWirePrefersDetourWithoutCrossing",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2RerouteHiddenWirePrefersNoCrossingTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FHiddenWireFixture Fixture = MakeHiddenWireFixture(true, false);
+	const FReroutePlan Plan =
+		FK2RerouteRouter::Plan(Fixture.Edges, Fixture.Obstacles, Fixture.Scope, FRerouteSettings(), 16.0);
+
+	TestEqual(TEXT("given a wire under a node with a clear detour below then it is routed"), Plan.Routes.Num(), 1);
+	if (Plan.Routes.Num() != 1) { return false; }
+	TestEqual(TEXT("then the detour without a crossing wins"), CountPlannedBarrierCrossings(Fixture, Plan.Routes[0]), 0);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2RerouteManualKnotJunctionTest,
 	"Project.Unit Tests.GraphFormatter.K2Routing.ManualKnotInputAndOutputShareOnePhysicalTerminal",

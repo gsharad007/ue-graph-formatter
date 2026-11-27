@@ -142,3 +142,66 @@ class TestComparison:
 
     def test_equal_metrics_are_unchanged(self):
         assert m.compare_metrics({"overlaps": 1}, {"overlaps": 1})["overlaps"] == "same"
+
+    def test_given_a_larger_layout_then_area_is_informational_not_worse(self):
+        verdict = m.compare_metrics({"bbox_area": 100.0, "area_per_node": 10.0}, {"bbox_area": 900.0, "area_per_node": 90.0})
+        assert "bbox_area" not in verdict
+        assert "area_per_node" not in verdict
+
+
+def terms(**values):
+    base = {
+        "crossings_exec_exec": 0,
+        "crossings_exec_data": 3,
+        "crossings_data_data": 2,
+        "overlaps": 0,
+        "wire_through_node": 0,
+        "backward_exec": 0,
+        "primary_exec_bent": 0,
+        "tight_gaps": 0,
+        "backward_data": 2,
+        "backward_data_distance": 6 * 128.0,
+    }
+    base.update(values)
+    return base
+
+
+class TestReadabilityPenalty:
+    """Mirrors Private/Tests/K2ReadabilityScore.Spec.cpp so both sides agree on the same cases."""
+
+    def test_given_one_crossing_more_then_penalty_is_higher(self):
+        assert m.readability_penalty(terms(crossings_exec_data=4)) > m.readability_penalty(terms())
+
+    def test_given_one_added_crossing_that_removes_a_backward_data_wire_then_accepted(self):
+        after = terms(crossings_exec_data=4, backward_data=1, backward_data_distance=3 * 128.0)
+        assert m.crossing_tradeoff(terms(), after)["accepted"]
+
+    def test_given_a_crossing_that_buys_nothing_then_rejected(self):
+        assert not m.crossing_tradeoff(terms(), terms(crossings_exec_data=4))["accepted"]
+
+    def test_given_many_crossings_for_one_fix_then_rejected(self):
+        after = terms(crossings_exec_data=9, backward_data=1, backward_data_distance=3 * 128.0)
+        assert not m.crossing_tradeoff(terms(), after)["accepted"]
+
+    def test_given_more_added_crossings_then_cost_grows_faster_than_linear(self):
+        one = m.crossing_tradeoff(terms(), terms(crossings_exec_data=4))["crossing_cost"]
+        six = m.crossing_tradeoff(terms(), terms(crossings_exec_data=9))["crossing_cost"]
+        assert six > 6 * one
+
+    def test_given_a_crossing_that_clears_a_wire_under_a_node_then_accepted(self):
+        after = terms(crossings_exec_exec=1, wire_through_node=0)
+        assert m.crossing_tradeoff(terms(wire_through_node=1), after)["accepted"]
+
+    def test_given_a_wider_layout_then_penalty_ignores_area(self):
+        assert m.readability_penalty(terms(bbox_area=1e9)) == m.readability_penalty(terms())
+
+    def test_given_measured_state_then_penalties_are_reported(self):
+        wires = [
+            wire("A", "B", [(0, 0), (100, 100)], exec_=True),
+            wire("C", "D", [(0, 100), (100, 0)], exec_=False),
+            wire("E", "F", [(0, 300), (100, 400)], primary=True),
+        ]
+        r = m.measure(state([], wires))
+        assert r["primary_exec_bent"] == 1
+        assert r["crossing_penalty"] == pytest.approx(0.5)
+        assert r["readability_penalty"] == pytest.approx(0.5 + 2.0)

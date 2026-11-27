@@ -50,8 +50,9 @@ but the project style wins while **Use Project Formatting Style** is enabled.
    terminal aligns to the destination input pin Y; the producer-side terminal
    aligns to the source output pin Y. Intermediate knots occupy deterministic
    clear channels. Backward wires use an explicit outside channel rather than
-   disappearing behind nodes. If no route satisfies node, knot, topology, and
-   crossing gates, the original wire remains.
+   disappearing behind nodes. If no route satisfies node, knot and topology
+   gates, the original wire remains. A route may add a crossing only when the
+   direct wire runs under a node ([soft crossings](READABILITY_SCORE.md)).
 9. **Do not insert `Sequence` during formatting.** Adding a `Sequence` can change
    control-flow semantics and debugging order. It belongs in a separate,
    explicitly requested semantic-refactor command with its own proof and undo
@@ -78,9 +79,10 @@ but the project style wins while **Use Project Formatting Style** is enabled.
 
 ## Acceptance model
 
-The safety gate is intentionally lexicographic rather than a single weighted
-score. A lower weighted total cannot buy permission to introduce a protected
-defect.
+The safety gate is lexicographic for protected defects: a lower weighted total
+cannot buy permission to introduce one. Crossings are the exception since
+2026-11-27; they are a soft cost that other readability gains must pay for
+([READABILITY_SCORE.md](READABILITY_SCORE.md)).
 
 ### Protected non-regression gates
 
@@ -89,10 +91,10 @@ defect.
 - no new backward execution edge or materially longer existing backward
   execution;
 - no new bend or sub-cell gap on a preferred straight execution connection;
-- no increase in execution-wire crossing pairs or crossing multiplicity;
 - no new wire travelling through a semantic node;
 - no material backward-data regression;
-- no increase in data-wire crossing multiplicity;
+- crossings (execution or data) added or swapped only when the weighted
+  readability gain pays for them;
 - no malformed links, topology changes, comment capture, fixed-obstacle
   collision, or incomplete geometry;
 - one transaction, exact rollback on failure, and no dirty no-op.

@@ -8,6 +8,9 @@
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
 #include "EdGraph/EdGraphPin.h"
+#include "EdGraphNode_Comment.h"
+#include "Framework/Application/SlateApplication.h"
+#include "NodeFactory.h"
 #include "SGraphNode.h"
 #include "SGraphPanel.h"
 #include "SGraphPin.h"
@@ -106,6 +109,108 @@ TOptional<FVector2D> ResolveNodeSize(
 
 	OutSource = EGraphNodeSizeSource::Unavailable;
 	return {};
+}
+
+struct FDetachedNodeMeasure
+{
+	FVector2D Size = FVector2D::ZeroVector;
+	TMap<const UEdGraphPin*, FVector2D> PinOffsets;
+	int32 VisiblePinCount = 0;
+};
+
+/**
+ * WORKAROUND: panel tick geometry depends on zoom. Below full detail, pin names and add-pin buttons
+ * collapse (SGraphPin::UseLowDetailPinNames, SGraphNode::IsAddPinButtonVisible), so a zoomed-out
+ * node measures up to ~200 units narrower than it draws at 1:1, and culled nodes keep stale
+ * geometry. A widget with no owner panel reports DefaultDetail, so it measures the 1:1 layout.
+ */
+[[nodiscard]]
+TOptional<FDetachedNodeMeasure> MeasureDetachedNode(UEdGraphNode& Node)
+{
+	if (Node.IsA<UEdGraphNode_Comment>() || !FSlateApplication::IsInitialized()) { return {}; }
+	const TSharedPtr<SGraphNode> Widget = FNodeFactory::CreateNodeWidget(&Node);
+	if (!Widget.IsValid()) { return {}; }
+	Widget->SlatePrepass(1.0f);
+	FDetachedNodeMeasure Measure;
+	Measure.Size = ToVector2D(Widget->GetDesiredSize());
+	if (!IsUsableSize(Measure.Size)) { return {}; }
+
+	TSet<TSharedRef<SWidget>> PinWidgets;
+	TMap<TSharedRef<SWidget>, const UEdGraphPin*> PinsByWidget;
+	for (const UEdGraphPin* Pin : Node.Pins)
+	{
+		const TSharedPtr<SGraphPin> PinWidget = Pin != nullptr ? Widget->FindWidgetForPin(const_cast<UEdGraphPin*>(Pin))
+															   : nullptr;
+		if (!PinWidget.IsValid() || !PinWidget->GetVisibility().IsVisible()) { continue; }
+		PinWidgets.Add(PinWidget.ToSharedRef());
+		PinsByWidget.Add(PinWidget.ToSharedRef(), Pin);
+	}
+	Measure.VisiblePinCount = PinWidgets.Num();
+	const FGeometry Root = FGeometry::MakeRoot(FVector2f(Measure.Size), FSlateLayoutTransform());
+	TMap<TSharedRef<SWidget>, FArrangedWidget> Arranged;
+	TArray<FArrangedWidget> Pending{ FArrangedWidget(Widget.ToSharedRef(), Root) };
+	for (int32 Index = 0; Index < Pending.Num() && Arranged.Num() < PinWidgets.Num(); ++Index)
+	{
+		FArrangedChildren Children(EVisibility::Visible);
+		Pending[Index].Widget->ArrangeChildren(Pending[Index].Geometry, Children);
+		for (int32 Child = 0; Child < Children.Num(); ++Child)
+		{
+			const FArrangedWidget& ChildWidget = Children[Child];
+			if (PinWidgets.Contains(ChildWidget.Widget)) { Arranged.Add(ChildWidget.Widget, ChildWidget); }
+			else
+			{
+				Pending.Add(ChildWidget);
+			}
+		}
+	}
+	for (const TPair<TSharedRef<SWidget>, FArrangedWidget>& Pair : Arranged)
+	{
+		const UEdGraphPin* Pin = PinsByWidget.FindRef(Pair.Key);
+		if (Pin == nullptr) { continue; }
+		const float HorizontalCoordinate = Pin->Direction == EGPD_Input ? 0.0f : 1.0f;
+		const FVector2f Anchor =
+			Pair.Value.Geometry.GetAbsolutePositionAtCoordinates(FVector2f{ HorizontalCoordinate, 0.5f });
+		const FVector2D Offset = ToVector2D(Root.AbsoluteToLocal(Anchor));
+		if (IsFinite(Offset) && IsInsideNodeAllowance(Offset, Measure.Size)) { Measure.PinOffsets.Add(Pin, Offset); }
+	}
+	return Measure;
+}
+
+void AddDetachedNode(
+	FGraphGeometrySnapshot& Snapshot, UEdGraphNode& Node, FGraphNodeGeometrySnapshot NodeSnapshot, const FDetachedNodeMeasure& Measure
+)
+{
+	NodeSnapshot.SizeSource = EGraphNodeSizeSource::DetachedWidget;
+	NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, Measure.Size);
+	++Snapshot.CapturedNodeBoundsCount;
+	Snapshot.RequestedVisiblePinCount += Measure.VisiblePinCount;
+	for (const TPair<const UEdGraphPin*, FVector2D>& Pin : Measure.PinOffsets)
+	{
+		FGraphPinGeometrySnapshot PinSnapshot;
+		PinSnapshot.PinId = Pin.Key->PinId;
+		PinSnapshot.NodeGuid = Node.NodeGuid;
+		PinSnapshot.NodeOffset = Pin.Value;
+		PinSnapshot.Anchor = NodeSnapshot.Position + Pin.Value;
+		Snapshot.Pins.Add(Pin.Key, MoveTemp(PinSnapshot));
+		++Snapshot.CapturedPinCount;
+	}
+	if (Measure.PinOffsets.Num() < Measure.VisiblePinCount)
+	{
+		AddDiagnostic(
+			Snapshot,
+			EGraphGeometryDiagnosticCode::PinGeometryUnavailable,
+			EGraphGeometryDiagnosticSeverity::Info,
+			&Node,
+			nullptr,
+			FString::Printf(
+				TEXT("Node '%s': %d of %d visible pins could not be arranged in its detached widget."),
+				*Node.GetName(),
+				Measure.VisiblePinCount - Measure.PinOffsets.Num(),
+				Measure.VisiblePinCount
+			)
+		);
+	}
+	Snapshot.Nodes.Add(&Node, MoveTemp(NodeSnapshot));
 }
 
 [[nodiscard]]
@@ -296,6 +401,12 @@ void CaptureNode(
 		);
 	}
 
+	if (const TOptional<FDetachedNodeMeasure> Detached = MeasureDetachedNode(Node); Detached.IsSet())
+	{
+		AddDetachedNode(Snapshot, Node, MoveTemp(NodeSnapshot), Detached.GetValue());
+		return;
+	}
+
 	const TOptional<FVector2D> NodeSize = ResolveNodeSize(Node, *NodeWidget, SlateSize, NodeSnapshot.SizeSource);
 	if (!NodeSize.IsSet())
 	{
@@ -473,6 +584,35 @@ FGraphGeometrySnapshot FGraphGeometrySnapshot::Capture(const SGraphPanel& Panel,
 		}
 
 		CaptureNode(Snapshot, Panel, PanelGeometry, bPanelGeometryUsable, *Node);
+	}
+	return Snapshot;
+}
+
+FGraphGeometrySnapshot FGraphGeometrySnapshot::CaptureDetached(const UEdGraph& Graph)
+{
+	FGraphGeometrySnapshot Snapshot;
+	for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+	{
+		UEdGraphNode* Node = Pointer.Get();
+		if (Node == nullptr) { continue; }
+		++Snapshot.RequestedNodeCount;
+		FGraphNodeGeometrySnapshot NodeSnapshot;
+		NodeSnapshot.NodeGuid = Node->NodeGuid;
+		NodeSnapshot.PersistedPosition =
+			FVector2D{ static_cast<double>(Node->NodePosX), static_cast<double>(Node->NodePosY) };
+		NodeSnapshot.Position = NodeSnapshot.PersistedPosition;
+		if (const TOptional<FDetachedNodeMeasure> Detached = MeasureDetachedNode(*Node); Detached.IsSet())
+		{
+			AddDetachedNode(Snapshot, *Node, MoveTemp(NodeSnapshot), Detached.GetValue());
+			continue;
+		}
+		if (const TOptional<FVector2D> PersistedSize = ResolvePersistedNodeSize(*Node); PersistedSize.IsSet())
+		{
+			NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, PersistedSize.GetValue());
+			NodeSnapshot.SizeSource = EGraphNodeSizeSource::PersistedNode;
+			++Snapshot.CapturedNodeBoundsCount;
+		}
+		Snapshot.Nodes.Add(Node, MoveTemp(NodeSnapshot));
 	}
 	return Snapshot;
 }

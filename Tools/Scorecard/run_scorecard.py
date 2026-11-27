@@ -26,6 +26,12 @@ def main() -> int:
     parser.add_argument("--rule", action="append", default=[], help="Rule=Value without spaces")
     parser.add_argument("--route", type=int, choices=(0, 1))
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument(
+        "--geometry",
+        choices=("detached", "persisted"),
+        default="detached",
+        help="detached: 1:1 node widget sizes (default); persisted: saved sizes or 160x80",
+    )
     parser.add_argument("--timeout", type=int, default=7200, help="seconds")
     args = parser.parse_args()
 
@@ -48,6 +54,7 @@ def main() -> int:
         command.append(f"Route={args.route}")
     if args.limit:
         command.append(f"Limit={args.limit}")
+    command.append(f"Geometry={args.geometry}")
     log = out / "editor.log"
     argv = [
         str(EDITOR),

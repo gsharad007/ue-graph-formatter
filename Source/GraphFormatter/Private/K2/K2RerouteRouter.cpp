@@ -23,6 +23,10 @@ constexpr int32 MaxChannelCandidateCount = 24;
 constexpr double PreferredRouteBonus = 1.0e7;
 constexpr double ParallelCrowdingPenalty = 1.0e8;
 constexpr double CrossingPenalty = 1.0e10;
+/** Grows faster than linearly so a route adding many crossings almost never wins. */
+[[nodiscard]]
+constexpr double AddedCrossingCost(const int32 AddedCrossings)
+{ return CrossingPenalty * AddedCrossings * (1.0 + 0.25 * AddedCrossings); }
 constexpr double SegmentOverlapPenalty = 1.0e12;
 constexpr double KnotSegmentPenalty = 1.0e13;
 constexpr double KnotCollisionPenalty = 1.0e14;
@@ -835,9 +839,9 @@ TArray<FVector2D> BuildRoute(
 			TEXT("A multi-link manual reroute endpoint was preserved because its post-route tangent is ambiguous.");
 		return {};
 	}
-	// Every direct baseline is reserved before planning begins. Requiring each replacement's
-	// crossing count with every reserved logical wire to be no greater than its current count
-	// keeps both crossing identity and multiplicity monotonically non-increasing across the pass.
+	// Every direct baseline is reserved before planning begins. Crossings are a soft cost: a route
+	// that adds crossings to a clear direct wire loses to that wire, but a wire hidden under a node
+	// takes the route with the fewest added crossings, because a visible crossing reads better.
 	const TMap<FString, int32> BaselineIntersectionCounts =
 		CollectRouteIntersectionCounts(BaselineGeometry, Edge, ReservedRoutes, Budget);
 	if (Budget.bExhausted) { return {}; }
@@ -903,17 +907,21 @@ TArray<FVector2D> BuildRoute(
 		const TMap<FString, int32> CandidateIntersectionCounts =
 			CollectRouteIntersectionCounts(CandidateGeometry, Edge, ReservedRoutes, Budget);
 		if (Budget.bExhausted) { return; }
+		int32 AddedCrossings = 0;
 		for (const TPair<FString, int32>& CandidateIntersection : CandidateIntersectionCounts)
 		{
-			if (CandidateIntersection.Value > BaselineIntersectionCounts.FindRef(CandidateIntersection.Key))
-			{
-				bRejectedCrossingRegression = true;
-				return;
-			}
+			AddedCrossings +=
+				FMath::Max(0, CandidateIntersection.Value - BaselineIntersectionCounts.FindRef(CandidateIntersection.Key));
+		}
+		if (AddedCrossings > 0 && !bObstructed)
+		{
+			bRejectedCrossingRegression = true;
+			return;
 		}
 
 		double Score = CandidateGeometry.RenderedLength
-					 + RouteInteractionCost(CandidateGeometry, ReservedRoutes, Channel, Budget);
+					 + RouteInteractionCost(CandidateGeometry, ReservedRoutes, Channel, Budget)
+					 + AddedCrossingCost(AddedCrossings);
 		if (Budget.bExhausted) { return; }
 		Score -= Bonus;
 		if (Score < BestScore - UE_DOUBLE_SMALL_NUMBER || (FMath::IsNearlyEqual(Score, BestScore) && Order < BestOrder))
@@ -1077,8 +1085,9 @@ TArray<FVector2D> BuildRoute(
 
 	if (bRejectedCrossingRegression)
 	{
-		OutFailure =
-			TEXT("Every route within the configured knot limit would introduce a new wire crossing or repeat an existing one.");
+		OutFailure = TEXT(
+			"Every route within the configured knot limit would add a crossing, and the direct wire is clear of nodes."
+		);
 	}
 	else if (bFoundObstacleClearRoute && MinimumRequiredKnots != MAX_int32)
 	{

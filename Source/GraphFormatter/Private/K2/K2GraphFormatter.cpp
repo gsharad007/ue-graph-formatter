@@ -16,6 +16,7 @@
 #include "GraphEditor.h"
 #include "K2/GraphGeometrySnapshot.h"
 #include "K2/K2LayoutCore.h"
+#include "K2/K2ReadabilityScore.h"
 #include "K2/K2RerouteRouter.h"
 #include "K2Node.h"
 #include "K2Node_CustomEvent.h"
@@ -157,7 +158,9 @@ struct FReadabilityMetrics
 	TSet<FString> WiresThroughNodes;
 	TSet<FString> ExecutionWireCrossings;
 	TSet<FString> DataWireCrossings;
+	/** Includes data-over-exec crossings; ExecutionOnlyWireCrossingCount is the exec-over-exec part. */
 	int32 ExecutionWireCrossingCount = 0;
+	int32 ExecutionOnlyWireCrossingCount = 0;
 	int32 DataWireCrossingCount = 0;
 	double MaximumExecutionRootHorizontalDrift = 0.0;
 	double MaximumExecutionRootVerticalDrift = 0.0;
@@ -1174,6 +1177,10 @@ void MeasureWireReadability(
 			{
 				OutMetrics.ExecutionWireCrossings.Add(PairKey);
 				OutMetrics.ExecutionWireCrossingCount += IntersectionCount;
+				if (First.bExecution && Second.bExecution)
+				{
+					OutMetrics.ExecutionOnlyWireCrossingCount += IntersectionCount;
+				}
 			}
 			else
 			{
@@ -1382,11 +1389,6 @@ FString FindHardReadabilityRegression(
 	{
 		return TEXT("the candidate creates a sub-cell gap on a straight execution connection");
 	}
-	if (Candidate.ExecutionWireCrossings.Num() > Original.ExecutionWireCrossings.Num()
-		|| Candidate.ExecutionWireCrossingCount > Original.ExecutionWireCrossingCount)
-	{
-		return TEXT("the candidate increases execution-wire crossing pairs or multiplicity");
-	}
 	return FString();
 }
 
@@ -1564,7 +1566,62 @@ FString FindBackwardDataRegression(const FReadabilityMetrics& Original, const FR
 }
 
 [[nodiscard]]
-FString FindMonotonicStepRegression(const FReadabilityMetrics& Accepted, const FReadabilityMetrics& Candidate)
+FReadabilityScoreTerms MakeReadabilityScoreTerms(const FReadabilityMetrics& Metrics)
+{
+	FReadabilityScoreTerms Terms;
+	Terms.ExecutionExecutionCrossings = Metrics.ExecutionOnlyWireCrossingCount;
+	Terms.DataExecutionCrossings = Metrics.ExecutionWireCrossingCount - Metrics.ExecutionOnlyWireCrossingCount;
+	Terms.DataDataCrossings = Metrics.DataWireCrossingCount;
+	Terms.OverlapPairs = Metrics.OverlapPairs.Num();
+	Terms.WiresThroughNodes = Metrics.WiresThroughNodes.Num();
+	Terms.BackwardExecutionEdges = Metrics.BackwardExecutionEdgeCount;
+	Terms.NonStraightPreferredExecutionEdges = Metrics.NonStraightPreferredExecutionEdgeCount;
+	Terms.InsufficientGaps = Metrics.InsufficientHorizontalNodeGaps.Num()
+						   + Metrics.InsufficientPreferredExecutionGaps.Num();
+	Terms.BackwardDataEdges = Metrics.BackwardDataEdgeCount;
+	Terms.BackwardDataDistance = Metrics.BackwardDataDistance;
+	return Terms;
+}
+
+[[nodiscard]]
+int32 CountNewKeys(const TSet<FString>& Candidate, const TSet<FString>& Original)
+{
+	int32 Count = 0;
+	for (const FString& Key : Candidate)
+	{
+		Count += Original.Contains(Key) ? 0 : 1;
+	}
+	return Count;
+}
+
+[[nodiscard]]
+FCrossingTradeoff EvaluateCrossingTradeoff(
+	const FReadabilityMetrics& Original, const FReadabilityMetrics& Candidate, const double LayoutCellSize
+)
+{
+	const int32 NewCrossingPairs = CountNewKeys(Candidate.ExecutionWireCrossings, Original.ExecutionWireCrossings)
+								 + CountNewKeys(Candidate.DataWireCrossings, Original.DataWireCrossings);
+	return EvaluateCrossingTradeoff(
+		MakeReadabilityScoreTerms(Original), MakeReadabilityScoreTerms(Candidate), NewCrossingPairs, LayoutCellSize
+	);
+}
+
+/** Crossings are a soft cost: a candidate may add them only when the rest of the layout pays. */
+[[nodiscard]]
+FString FindCrossingTradeoffRegression(
+	const FReadabilityMetrics& Original, const FReadabilityMetrics& Candidate, const double LayoutCellSize
+)
+{
+	const FCrossingTradeoff Tradeoff = EvaluateCrossingTradeoff(Original, Candidate, LayoutCellSize);
+	return Tradeoff.IsAccepted()
+			 ? FString()
+			 : FString::Printf(TEXT("the candidate's crossings are not paid for: %s"), *Tradeoff.Describe());
+}
+
+[[nodiscard]]
+FString FindMonotonicStepRegression(
+	const FReadabilityMetrics& Accepted, const FReadabilityMetrics& Candidate, const double LayoutCellSize
+)
 {
 	if (Candidate.BackwardExecutionEdgeCount > Accepted.BackwardExecutionEdgeCount
 		|| Candidate.BackwardExecutionDistance > Accepted.BackwardExecutionDistance + ReadabilityEpsilon)
@@ -1588,9 +1645,10 @@ FString FindMonotonicStepRegression(const FReadabilityMetrics& Accepted, const F
 			Candidate.PreferredExecutionVerticalError
 		);
 	}
-	if (ContainsNewKey(Candidate.ExecutionWireCrossings, Accepted.ExecutionWireCrossings))
+	if (const FCrossingTradeoff Tradeoff = EvaluateCrossingTradeoff(Accepted, Candidate, LayoutCellSize);
+		!Tradeoff.IsAccepted())
 	{
-		return TEXT("the step would replace an execution-wire crossing with a new crossing pair");
+		return FString::Printf(TEXT("the step's crossings are not paid for: %s"), *Tradeoff.Describe());
 	}
 	if (Candidate.BackwardDataEdgeCount > Accepted.BackwardDataEdgeCount
 		|| Candidate.BackwardDataDistance > Accepted.BackwardDataDistance + ReadabilityEpsilon)
@@ -1609,17 +1667,6 @@ FString FindMonotonicStepRegression(const FReadabilityMetrics& Accepted, const F
 			Accepted.BackwardDataDistance,
 			Candidate.BackwardDataDistance
 		);
-	}
-	return FString();
-}
-
-[[nodiscard]]
-FString FindDataCrossingRegression(const FReadabilityMetrics& Original, const FReadabilityMetrics& Candidate)
-{
-	if (ContainsNewKey(Candidate.DataWireCrossings, Original.DataWireCrossings)
-		|| Candidate.DataWireCrossingCount > Original.DataWireCrossingCount)
-	{
-		return TEXT("the candidate increases data-wire crossing pairs or multiplicity");
 	}
 	return FString();
 }
@@ -1929,7 +1976,10 @@ FString FindReadabilityRegression(
 	{
 		return Reason;
 	}
-	if (FString Reason = FindDataCrossingRegression(Original, Candidate); !Reason.IsEmpty()) { return Reason; }
+	if (FString Reason = FindCrossingTradeoffRegression(Original, Candidate, LayoutCellSize); !Reason.IsEmpty())
+	{
+		return Reason;
+	}
 	if (bPreserveHumanLayout)
 	{
 		if (FString Reason = FindRootPreservationRegression(Candidate); !Reason.IsEmpty()) { return Reason; }
@@ -2281,7 +2331,9 @@ FConservativeFallbackResult BuildConservativeFallback(
 										   )
 	{
 		if (!Trial.Regression.IsEmpty()) { return Trial.Regression; }
-		if (FString StepRegression = FindMonotonicStepRegression(Current.Metrics, Trial.Metrics); !StepRegression.IsEmpty())
+		if (FString StepRegression =
+				FindMonotonicStepRegression(Current.Metrics, Trial.Metrics, ReadabilityContext.LayoutCellSize);
+			!StepRegression.IsEmpty())
 		{
 			return StepRegression;
 		}
@@ -4870,6 +4922,10 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		PlannedNode.ComponentIndex = LayoutNode.ComponentIndex >= 0 ? LayoutNode.ComponentIndex : 1000000 + PlannedIndex;
 		PlannedNode.ExecutionRank = LayoutNode.ExecutionRank;
 		PlannedNodeIndices.Add(Node, PlannedIndex);
+		// A preserved reroute keeps its absolute authored channel, so it neither enlarges its
+		// component's placement box nor follows the component's shift. Otherwise a knot above the
+		// component pushes it down once, and the next format, finding the knot lower, moves it back.
+		if (PlannedNode.bPreserveAuthoredRerouteChannel) { continue; }
 		const FBox2D NodeBounds = MakeNodeBox(PlannedNode.Position, PlannedNode.Size);
 		ComponentNodeBaseBounds.FindOrAdd(PlannedNode.ComponentIndex).Add(NodeBounds);
 		if (FBox2D* ComponentBounds = ComponentBaseBounds.Find(PlannedNode.ComponentIndex))
@@ -4936,6 +4992,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		const FBox2D BaseBounds = ComponentBaseBounds.FindChecked(ComponentIndex);
 		double VerticalShift = 0.0;
 		bool bResolved = false;
+		FString FirstBlocker;
 		for (int32 Pass = 0; Pass < MaximumObstacleResolutionPasses; ++Pass)
 		{
 			const FBox2D Candidate = BaseBounds.ShiftBy(FVector2D(0.0, VerticalShift));
@@ -4950,6 +5007,20 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 					{
 						bIntersects = true;
 						RequiredShift = FMath::Max(RequiredShift, Obstacle.Max.Y + LayoutCellSize - NodeBaseBounds.Min.Y);
+						if (FirstBlocker.IsEmpty())
+						{
+							FirstBlocker = FString::Printf(
+								TEXT("fixed obstacle (%.0f,%.0f)-(%.0f,%.0f) hit by node box (%.0f,%.0f)-(%.0f,%.0f)"),
+								Obstacle.Min.X,
+								Obstacle.Min.Y,
+								Obstacle.Max.X,
+								Obstacle.Max.Y,
+								CandidateNode.Min.X,
+								CandidateNode.Min.Y,
+								CandidateNode.Max.X,
+								CandidateNode.Max.Y
+							);
+						}
 					}
 				}
 			}
@@ -4964,6 +5035,21 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 				{
 					bIntersects = true;
 					RequiredShift = FMath::Max(RequiredShift, Obstacle.Max.Y + LayoutCellSize - BaseBounds.Min.Y);
+					if (FirstBlocker.IsEmpty())
+					{
+						FirstBlocker = FString::Printf(
+							TEXT("component %d inflated (%.0f,%.0f)-(%.0f,%.0f) hit by component box (%.0f,%.0f)-(%.0f,%.0f)"),
+							ResolvedComponent.Key,
+							Obstacle.Min.X,
+							Obstacle.Min.Y,
+							Obstacle.Max.X,
+							Obstacle.Max.Y,
+							Candidate.Min.X,
+							Candidate.Min.Y,
+							Candidate.Max.X,
+							Candidate.Max.Y
+						);
+					}
 				}
 			}
 
@@ -4987,7 +5073,10 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		{
 			Result.Diagnostics.Add(
 				FString::Printf(
-					TEXT("Shifted layout component %d downward by %.0f units to avoid fixed nodes."), ComponentIndex, VerticalShift
+					TEXT("Shifted layout component %d downward by %.0f units to avoid fixed nodes (first: %s)."),
+					ComponentIndex,
+					VerticalShift,
+					*FirstBlocker
 				)
 			);
 		}
@@ -4999,7 +5088,10 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	TArray<FNodePositionChange> NodeChanges;
 	for (FPlannedAdapterNode& PlannedNode : PlannedNodes)
 	{
-		PlannedNode.Position.Y += ComponentVerticalShifts.FindChecked(PlannedNode.ComponentIndex);
+		if (!PlannedNode.bPreserveAuthoredRerouteChannel)
+		{
+			PlannedNode.Position.Y += ComponentVerticalShifts.FindChecked(PlannedNode.ComponentIndex);
+		}
 		PlannedNode.Position.X = static_cast<double>(FMath::RoundToInt(PlannedNode.Position.X));
 		PlannedNode.Position.Y = static_cast<double>(FMath::RoundToInt(PlannedNode.Position.Y));
 		FinalNodePositions.Add(PlannedNode.Node, PlannedNode.Position);

@@ -33,8 +33,9 @@ LOWER_IS_BETTER = {
     "knots_total",
     "tight_gaps",
     "tight_gaps_vertical",
-    "bbox_area",
-    "area_per_node",
+    "primary_exec_bent",
+    "crossing_penalty",
+    "readability_penalty",
     "first_root_x_offset",
     "displacement_mean",
     "displacement_max",
@@ -49,6 +50,51 @@ HIGHER_IS_BETTER = {
     "orthogonal_order_preserved",
     "crossing_angle_mean_deg",
 }
+
+# Mirrors Private/K2/K2ReadabilityScore.h. Untuned; one backward data wire = 1.5.
+WEIGHTS = {
+    "crossings_exec_exec": 1.0,
+    "crossings_exec_data": 0.5,
+    "crossings_data_data": 0.25,
+    "overlaps": 8.0,
+    "wire_through_node": 4.0,
+    "backward_exec": 4.0,
+    "primary_exec_bent": 2.0,
+    "tight_gaps": 2.0,
+    "backward_data": 1.5,
+}
+CROSSING_KEYS = ("crossings_exec_exec", "crossings_exec_data", "crossings_data_data")
+BACKWARD_DATA_PER_CELL = 0.25
+ADDED_CROSSING_GROWTH = 0.25
+
+
+def _weighted(values: dict, keys) -> float:
+    return sum(WEIGHTS[k] * (values.get(k) or 0) for k in keys)
+
+
+def readability_penalty(values: dict, cell: float = 128.0) -> float:
+    """Lower is better; layout area is deliberately not a term."""
+    return _weighted(values, WEIGHTS) + BACKWARD_DATA_PER_CELL * (values.get("backward_data_distance") or 0) / cell
+
+
+def crossing_tradeoff(before: dict, after: dict, cell: float = 128.0) -> dict:
+    """Same rule as the formatter gate: added crossings must be paid for by other gains."""
+    deltas = {k: (after.get(k) or 0) - (before.get(k) or 0) for k in CROSSING_KEYS}
+    added_count = sum(max(0, d) for d in deltas.values())
+    added = sum(WEIGHTS[k] * max(0, d) for k, d in deltas.items())
+    removed = sum(WEIGHTS[k] * max(0, -d) for k, d in deltas.items())
+    crossing_cost = added * (1.0 + ADDED_CROSSING_GROWTH * added_count) - removed
+    other_keys = [k for k in WEIGHTS if k not in CROSSING_KEYS]
+    other = sum(WEIGHTS[k] * ((after.get(k) or 0) - (before.get(k) or 0)) for k in other_keys)
+    other += BACKWARD_DATA_PER_CELL * ((after.get("backward_data_distance") or 0) - (before.get("backward_data_distance") or 0)) / cell
+    net = crossing_cost + other
+    return {
+        "added_crossings": added_count,
+        "crossing_cost": crossing_cost,
+        "other_cost": other,
+        "net": net,
+        "accepted": added_count == 0 or net < 0.0,
+    }
 
 
 def _semantic(nodes: Iterable[dict]) -> list[dict]:
@@ -214,6 +260,7 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = 12.0) -> 
     primary = [w for w in wires if w["exec"] and w.get("primary")]
     straight = [w for w in primary if abs(w["points"][-1][1] - w["points"][0][1]) <= EPS and not w.get("knots")]
     result["primary_exec_straight_ratio"] = len(straight) / len(primary) if primary else None
+    result["primary_exec_bent"] = len(primary) - len(straight)
 
     lengths = [_polyline_length(w["points"]) for w in wires]
     result["wire_length_total"] = sum(lengths)
@@ -251,6 +298,8 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = 12.0) -> 
                 tight_v += 1 if -EPS <= gap < cell - EPS else 0
     result["tight_gaps"] = tight_h
     result["tight_gaps_vertical"] = tight_v
+    result["crossing_penalty"] = _weighted(result, CROSSING_KEYS)
+    result["readability_penalty"] = readability_penalty(result, cell)
 
     roots = [n for n in nodes if n.get("kind") == "entry"]
     if roots:

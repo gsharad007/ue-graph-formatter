@@ -755,6 +755,7 @@ TSharedPtr<FJsonObject> GeometryToJson(const K2::FGraphGeometrySnapshot& Geometr
 	{
 		switch (Pair.Value.SizeSource)
 		{
+			case K2::EGraphNodeSizeSource::DetachedWidget:
 			case K2::EGraphNodeSizeSource::SlateGeometry:
 				++SlateSizedNodes;
 				break;
@@ -1130,7 +1131,10 @@ bool FGraphFormatterBenchmark::ValidateGeometryForComparison(
 		if (const K2::FGraphNodeGeometrySnapshot* NodeGeometry = Geometry.FindNode(Node))
 		{
 			MeasuredNodeCount += NodeGeometry->HasBounds() ? 1 : 0;
-			SlateSizedNodeCount += NodeGeometry->SizeSource == K2::EGraphNodeSizeSource::SlateGeometry ? 1 : 0;
+			SlateSizedNodeCount += NodeGeometry->SizeSource == K2::EGraphNodeSizeSource::SlateGeometry
+										|| NodeGeometry->SizeSource == K2::EGraphNodeSizeSource::DetachedWidget
+									 ? 1
+									 : 0;
 		}
 		for (const UEdGraphPin* Pin : Node->Pins)
 		{

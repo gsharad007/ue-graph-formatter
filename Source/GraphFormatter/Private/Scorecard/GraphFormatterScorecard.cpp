@@ -62,6 +62,18 @@ constexpr double FallbackPinTop = 32.0;
 constexpr double FallbackPinPitch = 24.0;
 constexpr int32 SchemaVersion = 1;
 
+/** Sizes and pin offsets for the graph being captured; null measures with saved sizes or 160x80. */
+const K2::FGraphGeometrySnapshot* GMeasuredGeometry = nullptr;
+
+struct FScopedMeasuredGeometry
+{
+	explicit FScopedMeasuredGeometry(const K2::FGraphGeometrySnapshot* Geometry)
+		: Previous(GMeasuredGeometry)
+	{ GMeasuredGeometry = Geometry; }
+	~FScopedMeasuredGeometry() { GMeasuredGeometry = Previous; }
+	const K2::FGraphGeometrySnapshot* Previous;
+};
+
 [[nodiscard]]
 bool IsExecutionPin(const UEdGraphPin& Pin)
 { return Pin.PinType.PinCategory == UEdGraphSchema_K2::PC_Exec; }
@@ -74,6 +86,13 @@ FString NodeIdentity(const UEdGraphNode& Node)
 FVector2D ResolveNodeSize(const UEdGraphNode& Node)
 {
 	if (Node.IsA<UK2Node_Knot>()) { return FVector2D(K2::RerouteKnotWidth, K2::RerouteKnotHeight); }
+	if (const K2::FGraphNodeGeometrySnapshot* Measured = GMeasuredGeometry != nullptr ? GMeasuredGeometry->FindNode(&Node)
+																					  : nullptr;
+		Measured != nullptr && Measured->Bounds.IsSet())
+	{
+		const FSlateRect& Bounds = Measured->Bounds.GetValue();
+		return FVector2D(Bounds.Right - Bounds.Left, Bounds.Bottom - Bounds.Top);
+	}
 	return FVector2D(
 		Node.NodeWidth >= 1 ? static_cast<double>(Node.NodeWidth) : FallbackNodeWidth,
 		Node.NodeHeight >= 1 ? static_cast<double>(Node.NodeHeight) : FallbackNodeHeight
@@ -102,6 +121,11 @@ FVector2D ResolvePinAnchor(const UEdGraphPin& Pin)
 	const FVector2D Position(Node->NodePosX, Node->NodePosY);
 	const FVector2D Size = ResolveNodeSize(*Node);
 	if (Node->IsA<UK2Node_Knot>()) { return Position + Size * 0.5; }
+	if (const K2::FGraphPinGeometrySnapshot* Measured = GMeasuredGeometry != nullptr ? GMeasuredGeometry->FindPin(&Pin)
+																					 : nullptr)
+	{
+		return Position + Measured->NodeOffset;
+	}
 	const double MaximumY = FMath::Max(FallbackPinTop, Size.Y - FallbackPinPitch * 0.5);
 	const double Y = FMath::Clamp(
 		FallbackPinTop + static_cast<double>(DirectionOrdinal(Pin)) * FallbackPinPitch, FallbackPinTop, MaximumY
@@ -240,8 +264,9 @@ FString ClassifyNode(const UEdGraphNode& Node)
 }
 
 [[nodiscard]]
-TSharedRef<FJsonObject> CaptureState(const UEdGraph& Graph)
+TSharedRef<FJsonObject> CaptureState(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot* Geometry)
 {
+	const FScopedMeasuredGeometry Scoped(Geometry);
 	TArray<TSharedPtr<FJsonValue>> Nodes;
 	TArray<TSharedPtr<FJsonValue>> Wires;
 	for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
@@ -463,6 +488,7 @@ void RunScorecard(const TArray<FString>& Arguments)
 	FString PathsValue;
 	FString AssetsValue;
 	FString RulesValue;
+	FString GeometryValue = TEXT("detached");
 	int32 Limit = 0;
 	int32 RouteOverride = -1;
 	FParse::Value(*Line, TEXT("Out="), OutDirectory, false);
@@ -471,6 +497,8 @@ void RunScorecard(const TArray<FString>& Arguments)
 	FParse::Value(*Line, TEXT("Rules="), RulesValue, false);
 	FParse::Value(*Line, TEXT("Limit="), Limit);
 	FParse::Value(*Line, TEXT("Route="), RouteOverride);
+	FParse::Value(*Line, TEXT("Geometry="), GeometryValue);
+	const bool bDetachedGeometry = GeometryValue != TEXT("persisted");
 	if (OutDirectory.IsEmpty())
 	{
 		UE_LOG(LogGraphFormatter, Error, TEXT("GraphFormatter.Scorecard: Out=<directory> is required."));
@@ -540,8 +568,13 @@ void RunScorecard(const TArray<FString>& Arguments)
 		return;
 	}
 	const bool bRouteWires = RouteOverride >= 0 ? RouteOverride != 0 : ProjectStyle.bRouteWiresOnFormat;
-	K2::FGraphGeometrySnapshot Geometry;
-	Geometry.Status = K2::EGraphGeometrySnapshotStatus::Ready;
+	const auto MeasureGraph = [bDetachedGeometry](const UEdGraph& Target)
+	{
+		K2::FGraphGeometrySnapshot Snapshot = bDetachedGeometry ? K2::FGraphGeometrySnapshot::CaptureDetached(Target)
+																: K2::FGraphGeometrySnapshot();
+		Snapshot.Status = K2::EGraphGeometrySnapshotStatus::Ready;
+		return Snapshot;
+	};
 
 	TArray<TSharedPtr<FJsonValue>> Written;
 	int32 GraphCount = 0;
@@ -587,7 +620,8 @@ void RunScorecard(const TArray<FString>& Arguments)
 			Record->SetStringField(TEXT("rules"), Rules);
 			Record->SetBoolField(TEXT("route_wires"), bRouteWires);
 			Record->SetNumberField(TEXT("cell"), Settings->K2LayoutCellSize);
-			Record->SetObjectField(TEXT("before"), CaptureState(*Graph));
+			const K2::FGraphGeometrySnapshot Geometry = MeasureGraph(*Graph);
+			Record->SetObjectField(TEXT("before"), CaptureState(*Graph, &Geometry));
 			const Benchmark::FGraphBenchmarkBaseline Baseline = Benchmark::CaptureBaseline(*Graph);
 			Record->SetObjectField(
 				TEXT("benchmark_before"), MetricsToJson(Benchmark::MeasureGraphQuality(*Graph, Geometry, Baseline, 16.0))
@@ -596,7 +630,7 @@ void RunScorecard(const TArray<FString>& Arguments)
 			const K2::FK2FormatResult First =
 				K2::FK2GraphFormatter::Format(*Graph, Geometry, Scope, bRouteWires, *Settings);
 			Record->SetObjectField(TEXT("result"), ResultToJson(First));
-			Record->SetObjectField(TEXT("after"), CaptureState(*Graph));
+			Record->SetObjectField(TEXT("after"), CaptureState(*Graph, &Geometry));
 
 			// When the gate rejected or trimmed the full layout, show what it proposed: a fresh copy of
 			// the source graph with the candidate positions applied, without routing.
@@ -634,7 +668,8 @@ void RunScorecard(const TArray<FString>& Arguments)
 							Node->NodePosY = FMath::RoundToInt(Candidate->Y);
 						}
 					}
-					Record->SetObjectField(TEXT("candidate"), CaptureState(*CandidateGraph));
+					const K2::FGraphGeometrySnapshot CandidateGeometry = MeasureGraph(*CandidateGraph);
+					Record->SetObjectField(TEXT("candidate"), CaptureState(*CandidateGraph, &CandidateGeometry));
 				}
 			}
 			Record->SetObjectField(
@@ -644,8 +679,9 @@ void RunScorecard(const TArray<FString>& Arguments)
 			TSet<UEdGraphNode*> SecondScope;
 			if (BuildScope(*Graph, SecondScope))
 			{
+				const K2::FGraphGeometrySnapshot SecondGeometry = MeasureGraph(*Graph);
 				const K2::FK2FormatResult Second =
-					K2::FK2GraphFormatter::Format(*Graph, Geometry, SecondScope, bRouteWires, *Settings);
+					K2::FK2GraphFormatter::Format(*Graph, SecondGeometry, SecondScope, bRouteWires, *Settings);
 				Record->SetObjectField(TEXT("second_pass"), ResultToJson(Second));
 			}
 
@@ -667,7 +703,11 @@ void RunScorecard(const TArray<FString>& Arguments)
 	Manifest->SetStringField(TEXT("rules"), Rules);
 	Manifest->SetBoolField(TEXT("route_wires"), bRouteWires);
 	Manifest->SetBoolField(TEXT("shift_subsections_for_data_flow"), ProjectStyle.bShiftSubsectionsForDataFlow);
-	Manifest->SetStringField(TEXT("geometry"), TEXT("headless: saved NodeWidth/NodeHeight or 160x80 fallback"));
+	Manifest->SetStringField(
+		TEXT("geometry"),
+		bDetachedGeometry ? TEXT("detached: panel-free node widgets prepassed at 1:1, persisted positions")
+						  : TEXT("persisted: saved NodeWidth/NodeHeight or 160x80 fallback")
+	);
 	Manifest->SetNumberField(TEXT("cell"), Settings->K2LayoutCellSize);
 	Manifest->SetNumberField(TEXT("grid_rule_period"), FAppStyle::GetFloat(TEXT("Graph.Panel.GridRulePeriod")));
 	Manifest->SetNumberField(TEXT("snap_grid"), SNodePanel::GetSnapGridSize());

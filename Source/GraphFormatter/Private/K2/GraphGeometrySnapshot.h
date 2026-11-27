@@ -72,6 +72,11 @@ enum class EGraphNodePositionSource : uint8
 
 enum class EGraphNodeSizeSource : uint8
 {
+	/**
+	 * A panel-free widget for the node, prepassed at scale 1. It reports full detail, so the size is the
+	 * 1:1 rendered size at any editor zoom and for off-screen nodes; panel tick geometry is not.
+	 */
+	DetachedWidget,
 	SlateGeometry,
 	DesiredSize,
 	PersistedNode,
@@ -124,6 +129,13 @@ struct FGraphGeometrySnapshot
 
 	[[nodiscard]]
 	static FGraphGeometrySnapshot Capture(const SGraphPanel& Panel, TConstArrayView<UEdGraphNode*> NodesToCapture);
+
+	/**
+	 * Measures every node without a graph panel: detached-widget sizes and pin offsets, persisted
+	 * positions. Requires Slate. Gives headless runs the same sizes the editor draws at 1:1.
+	 */
+	[[nodiscard]]
+	static FGraphGeometrySnapshot CaptureDetached(const UEdGraph& Graph);
 
 	/**
 	 * Rebinds measured node sizes and pin offsets to a structurally duplicated graph. Positions and

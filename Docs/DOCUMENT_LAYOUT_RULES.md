@@ -26,6 +26,20 @@ formatting off for that folder and its subfolders (all graph types). `EntryOrder
 are case-insensitive regexes over `Kind:Name` (`Function`, `Event`, `CustomEvent`,
 `Other`); `*` is the unmatched band; a file with its own lines replaces inherited ones.
 
+## Status (2026-11-27, sixth pass)
+
+- Crossings are a soft, weighted cost, not a rejection ([READABILITY_SCORE.md](READABILITY_SCORE.md)).
+  On the 56 shifted assets: 297 of 324 graphs better than their original, 0 worse; 66 graphs
+  trade crossings for larger gains. `WidgetHandling` now takes the shifted layout.
+- Node sizes are measured from detached 1:1 widgets. The old capture was wrong for 80 of 97
+  nodes on zoomed-out graphs, which left sub-cell gaps (rule 5) the formatter could not see.
+- Fixed: preserved reroute knots no longer push their component down, which made a second format
+  move it back up (LoomLift corpus, LiveSlate fixed point).
+- Full suite: 172/175 pass. The remaining failures predate this work: ResourceCarrier
+  Canonical and Preserve grid-X, and PlannedPinReconstruction. Preserve
+  `AttachHeldItemToSocket` now converges in two presses instead of stopping early (new
+  sub-assertion inside an already-failing test).
+
 ## Status (2026-11-27, fifth pass)
 
 - `SubsectionDataFlow = ShiftRight` is on in the project style (owner decision, against the
