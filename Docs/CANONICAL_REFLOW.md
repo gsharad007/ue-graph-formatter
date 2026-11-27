@@ -171,9 +171,11 @@ Version 1 accepts these rules:
 | `MinimumColumnGapCells` | Minimum whole major-grid cells between execution columns. |
 | `MinimumProviderGapCells` | Minimum whole major-grid cells around pure providers. |
 | `SubsectionGapCells` | Minimum whole major-grid cells between complete subsection bounds. |
-| `RouteWiresOnFormat` | Whether ordinary formatting may invoke topology-changing rerouting. Labrador keeps this `false`. |
+| `RouteWiresOnFormat` | Whether ordinary formatting may invoke topology-changing rerouting. Labrador sets this `true` (owner decision 2026-11-27). |
 | `RequireFixedPoint` | Require the selected layout mode to converge in memory before mutation. |
 | `AllowSequenceInsertion` | Reserved semantic-refactor policy; version 1 rejects `true`. |
+| `InheritParentConfig`, `DisableFormat` | Per-folder lookup and opt-out; see [document rules](DOCUMENT_LAYOUT_RULES.md#style-files). |
+| `SubsectionOrder`, `EntryOrder`, `AlignSubsectionBounds`, `SubsectionDataFlow`, `DocumentOrigin`, `InputLayout`, `BranchSliceGapCells`, `ColumnReroutes`, `MaxRerouteKnotsPerWire` | Document rules R2-R8; see [document rules](DOCUMENT_LAYOUT_RULES.md). |
 
 Unknown rules, unsupported versions, invalid values, and semantic Sequence
 insertion fail closed before graph mutation. Safety invariants are not

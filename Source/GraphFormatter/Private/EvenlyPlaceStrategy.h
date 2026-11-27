@@ -10,8 +10,9 @@
 
 class FEvenlyPlaceStrategy : public IPositioningStrategy
 {
-    FBox2D PlaceNodeInLayer(TArray<FFormatterNode*>& Layer, const FBox2D& PreBound);
-    FFormatterNode* FindFirstNodeInLayeredList(TArray<TArray<FFormatterNode*>>& InLayeredNodes);
+	FBox2D PlaceNodeInLayer(TArray<FFormatterNode*>& Layer, const FBox2D& PreBound);
+	FFormatterNode* FindFirstNodeInLayeredList(TArray<TArray<FFormatterNode*>>& InLayeredNodes);
+
 public:
-    explicit FEvenlyPlaceStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes);
+	explicit FEvenlyPlaceStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes);
 };

@@ -8,4 +8,3 @@
 #include "CoreMinimal.h"
 
 DECLARE_LOG_CATEGORY_EXTERN(LogGraphFormatter, VeryVerbose, All);
-

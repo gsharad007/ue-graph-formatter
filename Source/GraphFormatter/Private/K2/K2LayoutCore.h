@@ -6,6 +6,7 @@
 #pragma once
 
 #include "Containers/Array.h"
+#include "Containers/StringView.h"
 #include "Containers/UnrealString.h"
 #include "CoreTypes.h"
 #include "Math/Vector2D.h"
@@ -103,6 +104,29 @@ struct FPortSnapshot
 	bool bPreferredExecutionPort{ false };
 };
 
+/** Kind of execution entry point a node represents, as classified by the graph adapter. */
+enum class EEntryPointKind : uint8
+{
+	None,
+	FunctionEntry,
+	/** An override of a native or parent event, identified by its member name. */
+	OverrideEvent,
+	CustomEvent,
+	/** Input, delegate-bound, component-bound, or other event-like roots. */
+	Other,
+};
+
+/** Lifecycle bands for subsection ordering. Lower values are laid out first (higher on the canvas). */
+namespace EntryPointPriority
+{
+inline constexpr int32 FunctionEntry = 0;
+inline constexpr int32 Initialize = 100;
+inline constexpr int32 BeginPlay = 200;
+inline constexpr int32 Tick = 300;
+inline constexpr int32 Event = 400;
+inline constexpr int32 End = 900;
+} // namespace EntryPointPriority
+
 struct FNodeSnapshot
 {
 	FNodeKey Key;
@@ -114,6 +138,8 @@ struct FNodeSnapshot
 	/** Authored graph-space position. Ignored unless bHasOriginalPosition is true. */
 	FVector2D OriginalPosition{ FVector2D::ZeroVector };
 	bool bHasOriginalPosition{ false };
+	/** Lifecycle band used when this node roots a subsection; see ResolveEntryPointPriority. */
+	int32 SubsectionPriority{ EntryPointPriority::Event };
 };
 
 struct FPortReference
@@ -188,6 +214,26 @@ struct FLayoutSettings
 	int32 AdjacentSwapEvaluationBudget{ 2048 };
 	EGridPolicy GridPolicy{ EGridPolicy::HybridExecution };
 	ELayoutMode LayoutMode{ ELayoutMode::PreserveAuthored };
+
+	// Document rules. Each applies to ELayoutMode::Reflow only and is off by default; see
+	// Docs/DOCUMENT_LAYOUT_RULES.md.
+
+	/** Order execution subsections by their roots' SubsectionPriority before authored order. */
+	bool bOrderSubsectionsByLifecycle{ false };
+	/** Snap every subsection's complete bounds top-left to the layout cell; the first starts at (0, 0). */
+	bool bAlignSubsectionBoundsToCell{ false };
+	/** Stack pure inputs in one left-aligned column whose first row is level with the consumer top. */
+	bool bStackInputsFromConsumerTop{ false };
+	/** When positive, each non-primary branch subtree gets its own slice at least this many cells below earlier siblings. */
+	int32 BranchSliceGapCells{ 0 };
+	/** Emit planned waypoints at the input and output edge of every column a long execution edge spans. */
+	bool bColumnEdgeRouteWaypoints{ false };
+	/**
+	 * Move a subsection right until every data wire it receives from another subsection starts at
+	 * least one cell before its consumer. Subsections that feed each other in a loop keep backward
+	 * wires only on the loop-closing edges, the ones pointing up the page.
+	 */
+	bool bShiftSubsectionsForDataFlow{ false };
 };
 
 enum class EDiagnosticSeverity : uint8
@@ -211,6 +257,7 @@ enum class EDiagnosticCode : uint8
 	OrderingBudgetExhausted,
 	AlignmentRejectedCrossings,
 	PureDataCycleFallback,
+	SubsectionShiftedForDataFlow,
 };
 
 struct FLayoutDiagnostic
@@ -237,6 +284,15 @@ struct FPlannedEdgeRoute
 	TArray<FVector2D> Waypoints;
 };
 
+/** Horizontal extent of one execution column, emitted when bColumnEdgeRouteWaypoints is set. */
+struct FPlannedColumn
+{
+	int32 ComponentIndex{ INDEX_NONE };
+	int32 Rank{ INDEX_NONE };
+	double Left{ 0.0 };
+	double Right{ 0.0 };
+};
+
 struct FLayoutStatistics
 {
 	int32 AcceptedNodeCount{ 0 };
@@ -255,12 +311,17 @@ struct FLayoutPlan
 {
 	TArray<FPlannedNodePosition> Nodes;
 	TArray<FPlannedEdgeRoute> ExecutionRoutes;
+	TArray<FPlannedColumn> Columns;
 	TArray<FLayoutDiagnostic> Diagnostics;
 	FLayoutStatistics Statistics;
 
 	[[nodiscard]]
 	bool HasErrors() const noexcept;
 };
+
+/** Maps an entry point to its lifecycle band: function entry, initialize, BeginPlay, Tick, other events, end. */
+[[nodiscard]]
+int32 ResolveEntryPointPriority(EEntryPointKind Kind, FStringView MemberName);
 
 /** Rounds a requested coarse cell up to a whole visible major graph-grid square. */
 [[nodiscard]]

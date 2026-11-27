@@ -551,6 +551,16 @@ TArray<FVector2D> SimplifyPolyline(TArray<FVector2D> Points)
 	return Points;
 }
 
+/** Drops only repeated points, keeping collinear knots that mark column edges. */
+TArray<FVector2D> RemoveRepeatedPoints(TArray<FVector2D> Points)
+{
+	for (int32 Index = Points.Num() - 1; Index > 0; --Index)
+	{
+		if (Points[Index].Equals(Points[Index - 1])) { Points.RemoveAt(Index); }
+	}
+	return Points;
+}
+
 bool IsOrthogonalPolyline(TConstArrayView<FVector2D> Points)
 {
 	for (int32 Index = 1; Index < Points.Num(); ++Index)
@@ -810,8 +820,12 @@ TArray<FVector2D> BuildRoute(
 	// A layout-core hint that reduces to the clear direct connection must never bend a straight
 	// execution wire. Diagonal hints are ignored because generated knot plans are orthogonal.
 	const bool bHasPreferredRoute = PreferredRoute.Num() >= 3 && IsOrthogonalPolyline(PreferredRoute);
-	if (!bBackward && !bObstructed && !bWireConflict && !bLongData && !bHasPreferredRoute) { return {}; }
-	bOutRouteRequired = true;
+	const bool bColumnRule = Settings.bColumnReroutes && !Edge.ColumnSpans.IsEmpty();
+	const bool bDefectRoute = bBackward || bObstructed || bWireConflict || bLongData || bHasPreferredRoute;
+	if (!bDefectRoute && !bColumnRule) { return {}; }
+	// The column rule alone is presentation: if no column route is safe the wire stays direct
+	// without being reported as a failed required route.
+	bOutRouteRequired = bDefectRoute;
 	// A multi-link manual knot derives its tangent direction from averages of every neighbor.
 	// Replacing only this edge can flip that average after installation, invalidating all planned
 	// spline geometry. Preserve such authored junctions rather than routing from stale tangents.
@@ -851,10 +865,11 @@ TArray<FVector2D> BuildRoute(
 	int32 MinimumRequiredKnots = MAX_int32;
 	bool bFoundObstacleClearRoute = false;
 	bool bRejectedCrossingRegression = false;
-	const auto ConsiderCandidate = [&](TArray<FVector2D> Candidate, const int32 Order, const bool bPreferred)
+	const auto ConsiderCandidate =
+		[&](TArray<FVector2D> Candidate, const int32 Order, const double Bonus, const bool bKeepCollinear)
 	{
 		if (Budget.bExhausted) { return; }
-		Candidate = SimplifyPolyline(MoveTemp(Candidate));
+		Candidate = bKeepCollinear ? RemoveRepeatedPoints(MoveTemp(Candidate)) : SimplifyPolyline(MoveTemp(Candidate));
 		if (Candidate.Num() < 3 || !IsOrthogonalPolyline(Candidate)
 			|| !CandidatePreservesEndpointKnotTangents(Candidate, Edge, OutputNode, InputNode))
 		{
@@ -900,7 +915,7 @@ TArray<FVector2D> BuildRoute(
 		double Score = CandidateGeometry.RenderedLength
 					 + RouteInteractionCost(CandidateGeometry, ReservedRoutes, Channel, Budget);
 		if (Budget.bExhausted) { return; }
-		if (bPreferred) { Score -= PreferredRouteBonus; }
+		Score -= Bonus;
 		if (Score < BestScore - UE_DOUBLE_SMALL_NUMBER || (FMath::IsNearlyEqual(Score, BestScore) && Order < BestOrder))
 		{
 			BestScore = Score;
@@ -909,9 +924,109 @@ TArray<FVector2D> BuildRoute(
 		}
 	};
 
-	if (bHasPreferredRoute) { ConsiderCandidate(MoveTemp(PreferredRoute), -1, true); }
+	if (bColumnRule && bBackward)
+	{
+		// A backward wire leaves its output to the right, runs right to left along one lane with a
+		// reroute at every spanned column's output and input edge, and enters its input from the left.
+		// The endpoints' own rows are excluded: the lane would pass back through both endpoint nodes.
+		TArray<double> Lanes;
+		if (Edge.PreferredLaneY.IsSet()) { Lanes.Add(Edge.PreferredLaneY.GetValue()); }
+		const int32 RingCount = FMath::Clamp(1 + ReservedRoutes.Num(), 1, MaxChannelCandidateCount / 2);
+		for (const double Gutter : Edge.GutterLanesY)
+		{
+			for (int32 Ring = 0; Ring < FMath::Min(RingCount, 3); ++Ring)
+			{
+				Lanes.AddUnique(Snap(Gutter + Ring * Channel, GridSize));
+				Lanes.AddUnique(Snap(Gutter - Ring * Channel, GridSize));
+			}
+		}
+		for (int32 Ring = 0; Ring < RingCount; ++Ring)
+		{
+			Lanes.AddUnique(TopCandidate - Ring * Channel);
+			Lanes.AddUnique(BottomCandidate + Ring * Channel);
+		}
+		const double OutputDropX = Snap(Edge.OutputAnchor.X + Channel, GridSize);
+		const double InputDropX = Snap(Edge.InputAnchor.X - Channel, GridSize);
+		for (int32 LaneIndex = 0; LaneIndex < Lanes.Num() && !Budget.bExhausted; ++LaneIndex)
+		{
+			const double Lane = Lanes[LaneIndex];
+			if (FMath::IsNearlyEqual(Lane, Edge.OutputAnchor.Y) || FMath::IsNearlyEqual(Lane, Edge.InputAnchor.Y))
+			{
+				continue;
+			}
+			TArray<FVector2D> Candidate{
+				Edge.OutputAnchor,
+				FVector2D(OutputDropX, Edge.OutputAnchor.Y),
+				FVector2D(OutputDropX, Lane),
+			};
+			for (int32 SpanIndex = Edge.ColumnSpans.Num() - 1; SpanIndex >= 0; --SpanIndex)
+			{
+				Candidate.Add(FVector2D(Edge.ColumnSpans[SpanIndex].Y, Lane));
+				Candidate.Add(FVector2D(Edge.ColumnSpans[SpanIndex].X, Lane));
+			}
+			Candidate.Add(FVector2D(InputDropX, Lane));
+			Candidate.Add(FVector2D(InputDropX, Edge.InputAnchor.Y));
+			Candidate.Add(Edge.InputAnchor);
+			const bool bReservedLane = Edge.PreferredLaneY.IsSet() && LaneIndex == 0;
+			ConsiderCandidate(
+				MoveTemp(Candidate), LaneIndex - 1000, bReservedLane ? 2.0 * PreferredRouteBonus : PreferredRouteBonus, true
+			);
+		}
+	}
+	else if (bColumnRule)
+	{
+		TArray<double> Lanes;
+		if (Edge.PreferredLaneY.IsSet()) { Lanes.Add(Edge.PreferredLaneY.GetValue()); }
+		Lanes.AddUnique(Edge.OutputAnchor.Y);
+		Lanes.AddUnique(Edge.InputAnchor.Y);
+		for (const double Gutter : Edge.GutterLanesY)
+		{
+			Lanes.AddUnique(Snap(Gutter, GridSize));
+		}
+		const int32 RingCount = FMath::Clamp(1 + ReservedRoutes.Num(), 1, MaxChannelCandidateCount / 2);
+		for (int32 Ring = 0; Ring < RingCount; ++Ring)
+		{
+			Lanes.AddUnique(TopCandidate - Ring * Channel);
+			Lanes.AddUnique(BottomCandidate + Ring * Channel);
+		}
+		const double FirstColumnLeft = Edge.ColumnSpans[0].X;
+		const double LastColumnRight = Edge.ColumnSpans.Last().Y;
+		const double OutputDropX = Snap(
+			Edge.OutputAnchor.X + FMath::Min(Channel, FMath::Max(0.0, FirstColumnLeft - Edge.OutputAnchor.X) * 0.5), GridSize
+		);
+		const double InputDropX = Snap(
+			Edge.InputAnchor.X - FMath::Min(Channel, FMath::Max(0.0, Edge.InputAnchor.X - LastColumnRight) * 0.5), GridSize
+		);
+		for (int32 LaneIndex = 0; LaneIndex < Lanes.Num() && !Budget.bExhausted; ++LaneIndex)
+		{
+			const double Lane = Lanes[LaneIndex];
+			TArray<FVector2D> Candidate{ Edge.OutputAnchor };
+			if (!FMath::IsNearlyEqual(Lane, Edge.OutputAnchor.Y))
+			{
+				Candidate.Add(FVector2D(OutputDropX, Edge.OutputAnchor.Y));
+				Candidate.Add(FVector2D(OutputDropX, Lane));
+			}
+			for (const FVector2D& Span : Edge.ColumnSpans)
+			{
+				Candidate.Add(FVector2D(Span.X, Lane));
+				Candidate.Add(FVector2D(Span.Y, Lane));
+			}
+			if (!FMath::IsNearlyEqual(Lane, Edge.InputAnchor.Y))
+			{
+				Candidate.Add(FVector2D(InputDropX, Lane));
+				Candidate.Add(FVector2D(InputDropX, Edge.InputAnchor.Y));
+			}
+			Candidate.Add(Edge.InputAnchor);
+			const bool bReservedLane = Edge.PreferredLaneY.IsSet() && LaneIndex == 0;
+			ConsiderCandidate(
+				MoveTemp(Candidate), LaneIndex - 1000, bReservedLane ? 2.0 * PreferredRouteBonus : PreferredRouteBonus, true
+			);
+		}
+	}
 
-	if (!Edge.bValidatePreferredWaypointsOnly)
+	if (bHasPreferredRoute) { ConsiderCandidate(MoveTemp(PreferredRoute), -1, PreferredRouteBonus, false); }
+
+	if (!Edge.bValidatePreferredWaypointsOnly && bDefectRoute)
 	{
 		double TerminalStub = Channel;
 		const bool bGeometricallyBackward = Edge.InputAnchor.X <= Edge.OutputAnchor.X;
@@ -947,7 +1062,7 @@ TArray<FVector2D> BuildRoute(
 			Candidate.Add(FVector2D(InputChannelX, RouteY));
 			Candidate.Add(FVector2D(InputChannelX, Edge.InputAnchor.Y));
 			Candidate.Add(Edge.InputAnchor);
-			ConsiderCandidate(MoveTemp(Candidate), CandidateIndex, false);
+			ConsiderCandidate(MoveTemp(Candidate), CandidateIndex, 0.0, false);
 		}
 	}
 	if (Budget.bExhausted) { return {}; }

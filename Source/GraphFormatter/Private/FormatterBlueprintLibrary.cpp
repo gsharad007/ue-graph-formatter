@@ -1,5 +1,5 @@
 ﻿/*---------------------------------------------------------------------------------------------
-*  Copyright (c) Howaajin. All rights reserved.
+ *  Copyright (c) Howaajin. All rights reserved.
  *  Licensed under the MIT License. See License in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
@@ -13,20 +13,14 @@ UFormatterGraph* UGraphLayoutLibrary::CreateGraph(bool InIsVertical)
 	return FormatterGraph;
 }
 
-void UGraphLayoutLibrary::DestroyGraph(UFormatterGraph* Graph)
-{
-	delete Graph->Graph;
-}
+void UGraphLayoutLibrary::DestroyGraph(UFormatterGraph* Graph) { delete Graph->Graph; }
 
 UFormatterNode* UGraphLayoutLibrary::AddNode(UFormatterGraph* Graph, FVector2D Position, FVector2D Size, UFormatterGraph* SubGraph)
 {
 	FFormatterNode* Node = new FFormatterNode();
 	Node->Size = Size;
 	Node->SetPosition(Position);
-	if (SubGraph && SubGraph->Graph)
-	{
-		Node->SetSubGraph(SubGraph->Graph);
-	}
+	if (SubGraph && SubGraph->Graph) { Node->SetSubGraph(SubGraph->Graph); }
 	UFormatterNode* FormatterNode = NewObject<UFormatterNode>(Graph);
 	FormatterNode->Node = Node;
 	Node->OriginalNode = FormatterNode;
@@ -87,10 +81,7 @@ TArray<TSet<UFormatterNode*>> FindIsolated(const TArray<FFormatterNode*>& Nodes)
 				}
 			}
 		}
-		if (IsolatedNodes.Num() != 0)
-		{
-			Result.Add(IsolatedNodes);
-		}
+		if (IsolatedNodes.Num() != 0) { Result.Add(IsolatedNodes); }
 	}
 	return Result;
 }
@@ -114,18 +105,18 @@ void UGraphLayoutLibrary::ApplySettings(UFormatterGraph* Graph, FGraphFormatterS
 
 void UGraphLayoutLibrary::SortNodes(UFormatterGraph* Graph)
 {
-	Graph->Graph->Nodes.Sort([Graph](const FFormatterNode& A, const FFormatterNode& B)
-	{
-		return Graph->Graph->GetIsVerticalLayout() ? A.GetPosition().X < B.GetPosition().X : A.GetPosition().Y < B.GetPosition().Y;
-	});
+	Graph->Graph->Nodes.Sort(
+		[Graph](const FFormatterNode& A, const FFormatterNode& B)
+		{
+			return Graph->Graph->GetIsVerticalLayout() ? A.GetPosition().X < B.GetPosition().X
+													   : A.GetPosition().Y < B.GetPosition().Y;
+		}
+	);
 }
 
 void UGraphLayoutLibrary::BuildIsolatedGraph(UFormatterGraph* Graph)
 {
-	if (!Graph || !Graph->Graph)
-	{
-		return;
-	}
+	if (!Graph || !Graph->Graph) { return; }
 	auto FoundIsolatedGraphs = FindIsolated(Graph->Graph->Nodes);
 	if (FoundIsolatedGraphs.Num() > 1)
 	{
@@ -157,10 +148,7 @@ void UGraphLayoutLibrary::BuildIsolatedGraph(UFormatterGraph* Graph)
 
 void UGraphLayoutLibrary::Format(UFormatterGraph* Graph)
 {
-	if (!Graph || !Graph->Graph || Graph->Graph->Nodes.Num() == 0)
-	{
-		return;
-	}
+	if (!Graph || !Graph->Graph || Graph->Graph->Nodes.Num() == 0) { return; }
 	SortNodes(Graph);
 	BuildIsolatedGraph(Graph);
 	Graph->Graph->Format();
@@ -168,10 +156,7 @@ void UGraphLayoutLibrary::Format(UFormatterGraph* Graph)
 
 FBox2D UGraphLayoutLibrary::GetTotalBound(UFormatterGraph* Graph)
 {
-	if (Graph && Graph->Graph)
-	{
-		return Graph->Graph->GetTotalBound();
-	}
+	if (Graph && Graph->Graph) { return Graph->Graph->GetTotalBound(); }
 	else
 	{
 		return FBox2d(ForceInit);
@@ -180,19 +165,13 @@ FBox2D UGraphLayoutLibrary::GetTotalBound(UFormatterGraph* Graph)
 
 void UGraphLayoutLibrary::ShiftBy(UFormatterGraph* Graph, FVector2D Offset)
 {
-	if (!Graph || !Graph->Graph)
-	{
-		return;
-	}
+	if (!Graph || !Graph->Graph) { return; }
 	Graph->Graph->OffsetBy(Offset);
 }
 
 TMap<UFormatterNode*, FBox2D> UGraphLayoutLibrary::GetBoundMap(UFormatterGraph* Graph)
 {
-	if (!Graph || !Graph->Graph)
-	{
-		return TMap<UFormatterNode*, FBox2D>();
-	}
+	if (!Graph || !Graph->Graph) { return TMap<UFormatterNode*, FBox2D>(); }
 	TMap<void*, FBox2D> BoundMap = Graph->Graph->GetBoundMap();
 	TMap<UFormatterNode*, FBox2D> Result;
 	for (auto [Key, Value] : BoundMap)

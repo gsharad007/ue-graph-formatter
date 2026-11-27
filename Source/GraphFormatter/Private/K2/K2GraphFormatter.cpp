@@ -18,6 +18,9 @@
 #include "K2/K2LayoutCore.h"
 #include "K2/K2RerouteRouter.h"
 #include "K2Node.h"
+#include "K2Node_CustomEvent.h"
+#include "K2Node_Event.h"
+#include "K2Node_FunctionEntry.h"
 #include "K2Node_Knot.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "SNodePanel.h"
@@ -31,6 +34,28 @@ namespace GraphFormatter::K2
 {
 namespace
 {
+struct FEntryIdentity
+{
+	EGraphEntryKind Kind{ EGraphEntryKind::None };
+	FString Name;
+};
+
+/** Names an entry point for EntryOrder matching; nodes that only root a subsection by accident are "Other". */
+[[nodiscard]]
+FEntryIdentity ClassifyEntry(const UK2Node& Node, const UEdGraph& Graph)
+{
+	if (Node.IsA<UK2Node_FunctionEntry>()) { return FEntryIdentity{ EGraphEntryKind::Function, Graph.GetName() }; }
+	if (const UK2Node_CustomEvent* CustomEvent = Cast<UK2Node_CustomEvent>(&Node))
+	{
+		return FEntryIdentity{ EGraphEntryKind::CustomEvent, CustomEvent->GetFunctionName().ToString() };
+	}
+	if (const UK2Node_Event* Event = Cast<UK2Node_Event>(&Node))
+	{
+		return FEntryIdentity{ EGraphEntryKind::Event, Event->GetFunctionName().ToString() };
+	}
+	return FEntryIdentity{ EGraphEntryKind::Other, Node.GetNodeTitle(ENodeTitleType::ListView).ToString() };
+}
+
 constexpr double MinimumNodeExtent = 1.0;
 constexpr double FallbackNodeWidth = 160.0;
 constexpr double FallbackNodeHeight = 80.0;
@@ -172,9 +197,24 @@ struct FMeasuredWirePath
 	bool bExecution = false;
 };
 
+/** One rendered wire passing through an unrelated node, kept so a rejection can explain itself. */
+struct FPhysicalWireNodeHit
+{
+	FString Key;
+	const UEdGraphNode* OutputNode = nullptr;
+	const UEdGraphNode* InputNode = nullptr;
+	const UEdGraphNode* Obstacle = nullptr;
+	FVector2D OutputAnchor = FVector2D::ZeroVector;
+	FVector2D InputAnchor = FVector2D::ZeroVector;
+	FBox2D ObstacleBounds = FBox2D(EForceInit::ForceInit);
+	bool bExecution = false;
+	bool bRerouted = false;
+};
+
 struct FPhysicalWireNodeMetrics
 {
 	TSet<FString> WiresThroughNodes;
+	TArray<FPhysicalWireNodeHit> Hits;
 	int32 MeasuredWirePathCount = 0;
 	bool bWorkBudgetExhausted = false;
 	bool bMeasurementIncomplete = false;
@@ -905,7 +945,18 @@ FPhysicalWireNodeMetrics MeasurePhysicalWireNodeIntersections(
 									RenderedPoints[PointIndex - 1], RenderedPoints[PointIndex], ObstacleBounds
 								))
 							{
-								Metrics.WiresThroughNodes.Add(EdgeKey + TEXT("|") + MakeStableNodeKey(Graph, *ObstacleNode));
+								const FString HitKey = EdgeKey + TEXT("|") + MakeStableNodeKey(Graph, *ObstacleNode);
+								Metrics.WiresThroughNodes.Add(HitKey);
+								FPhysicalWireNodeHit& Hit = Metrics.Hits.AddDefaulted_GetRef();
+								Hit.Key = HitKey;
+								Hit.OutputNode = OutputNode;
+								Hit.InputNode = InputNode;
+								Hit.Obstacle = ObstacleNode;
+								Hit.OutputAnchor = OutputAnchor;
+								Hit.InputAnchor = InputAnchor;
+								Hit.ObstacleBounds = ObstacleBounds;
+								Hit.bExecution = bExecution;
+								Hit.bRerouted = LogicalPoints.Num() > 2;
 								break;
 							}
 						}
@@ -1353,6 +1404,96 @@ FString FindWireThroughNodeRegression(
 		);
 	}
 	return FString();
+}
+
+/**
+ * Explains every new wire-under-node pair by wire kind, column span, and obstacle type so a
+ * rejected layout says which layout decision produced it, not only the first offending key.
+ */
+[[nodiscard]]
+FString DescribeNewWireNodeHits(
+	const FPhysicalWireNodeMetrics& Original,
+	const FPhysicalWireNodeMetrics& Candidate,
+	const TMap<UEdGraphNode*, int32>& ExecutionRanks,
+	const TMap<const UEdGraphNode*, int32>& Components
+)
+{
+	const auto RankOf = [&ExecutionRanks](const UEdGraphNode* Node)
+	{
+		const int32* Rank = ExecutionRanks.Find(const_cast<UEdGraphNode*>(Node));
+		return Rank != nullptr ? *Rank : INDEX_NONE;
+	};
+	const auto ComponentOf = [&Components](const UEdGraphNode* Node)
+	{
+		const int32* Component = Components.Find(Node);
+		return Component != nullptr ? *Component : INDEX_NONE;
+	};
+	TMap<FString, int32> Categories;
+	TArray<FString> Samples;
+	int32 NewHits = 0;
+	for (const FPhysicalWireNodeHit& Hit : Candidate.Hits)
+	{
+		if (Original.WiresThroughNodes.Contains(Hit.Key)) { continue; }
+		++NewHits;
+		const int32 SourceRank = RankOf(Hit.OutputNode);
+		const int32 TargetRank = RankOf(Hit.InputNode);
+		const int32 ObstacleRank = RankOf(Hit.Obstacle);
+		const bool bSourceProvider = SourceRank == INDEX_NONE;
+		const bool bBackward = Hit.InputAnchor.X <= Hit.OutputAnchor.X;
+		const bool bCrossComponent = ComponentOf(Hit.OutputNode) != ComponentOf(Hit.InputNode);
+		const bool bObstacleBetween = Hit.ObstacleBounds.Min.X >= FMath::Min(Hit.OutputAnchor.X, Hit.InputAnchor.X)
+								   && Hit.ObstacleBounds.Max.X <= FMath::Max(Hit.OutputAnchor.X, Hit.InputAnchor.X);
+		FString Shape;
+		if (bCrossComponent) { Shape = TEXT("cross-subsection"); }
+		else if (bBackward) { Shape = TEXT("backward"); }
+		else if (bSourceProvider) { Shape = TEXT("from-provider"); }
+		else if (TargetRank != INDEX_NONE && TargetRank - SourceRank > 1) { Shape = TEXT("long"); }
+		else
+		{
+			Shape = TEXT("adjacent");
+		}
+		const FString Category = FString::Printf(
+			TEXT("%s %s%s under %s%s"),
+			Hit.bExecution ? TEXT("exec") : TEXT("data"),
+			*Shape,
+			Hit.bRerouted ? TEXT(" rerouted") : TEXT(""),
+			ObstacleRank == INDEX_NONE ? TEXT("provider") : TEXT("exec node"),
+			bObstacleBetween ? TEXT("") : TEXT(" outside span")
+		);
+		++Categories.FindOrAdd(Category);
+		if (Samples.Num() < 6)
+		{
+			Samples.Add(
+				FString::Printf(
+					TEXT("[%s: ranks %d->%d over %d, dx %.0f dy %.0f, obstacle %s at (%.0f,%.0f)-(%.0f,%.0f)]"),
+					*Category,
+					SourceRank,
+					TargetRank,
+					ObstacleRank,
+					Hit.InputAnchor.X - Hit.OutputAnchor.X,
+					Hit.InputAnchor.Y - Hit.OutputAnchor.Y,
+					*Hit.Obstacle->GetName(),
+					Hit.ObstacleBounds.Min.X,
+					Hit.ObstacleBounds.Min.Y,
+					Hit.ObstacleBounds.Max.X,
+					Hit.ObstacleBounds.Max.Y
+				)
+			);
+		}
+	}
+	if (NewHits == 0) { return FString(); }
+	Categories.ValueSort([](const int32 A, const int32 B) { return A > B; });
+	TArray<FString> CategoryText;
+	for (const TPair<FString, int32>& Category : Categories)
+	{
+		CategoryText.Add(FString::Printf(TEXT("%d %s"), Category.Value, *Category.Key));
+	}
+	return FString::Printf(
+		TEXT("Wire-under-node analysis: %d new pair(s): %s; samples %s"),
+		NewHits,
+		*FString::Join(CategoryText, TEXT(", ")),
+		*FString::Join(Samples, TEXT(" "))
+	);
 }
 
 [[nodiscard]]
@@ -3868,12 +4009,22 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 )
 {
 	FK2FormatResult Result;
-	const FGraphFormattingStyle Style = FGraphFormattingStyle::Load(Settings);
+	const FGraphFormattingStyle Style = FGraphFormattingStyle::LoadForGraph(Settings, Graph);
 	Result.Diagnostics.Append(Style.Diagnostics);
 	if (!Style.bIsValid)
 	{
 		Result.Status = EK2FormatStatus::LayoutFailed;
-		Result.Message = TEXT("The project .graphformatter style is invalid; no graph state was changed.");
+		Result.Message = FString::Printf(
+			TEXT("The .graphformatter style at %s is invalid; no graph state was changed."), *Style.SourcePath
+		);
+		return Result;
+	}
+	if (Style.bDisableFormat)
+	{
+		Result.Status = EK2FormatStatus::NoChanges;
+		Result.Message = FString::Printf(
+			TEXT("Formatting is disabled for this asset by %s; no graph state was changed."), *Style.SourcePath
+		);
 		return Result;
 	}
 	if (!CanFormat(Graph, Scope))
@@ -4064,6 +4215,17 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		// UK2Node_Knot reports itself pure even after wildcard propagation turns it into an exec reroute.
 		// Treating that case as a pure provider makes the layout core reject a graph it routed itself.
 		LayoutNode.bIsPure = K2Node->IsNodePure() && !bHasExecutionPin;
+		const bool bMayRootSubsection = !AdapterNode.Node->Pins.ContainsByPredicate(
+			[](const UEdGraphPin* Pin)
+			{
+				return Pin != nullptr && Pin->Direction == EGPD_Input && IsExecutionPin(*Pin) && !Pin->LinkedTo.IsEmpty();
+			}
+		);
+		if (Style.bLifecycleSubsectionOrder && bMayRootSubsection)
+		{
+			const FEntryIdentity Entry = ClassifyEntry(*K2Node, Graph);
+			LayoutNode.SubsectionPriority = Style.ResolveEntryPriority(Entry.Kind, Entry.Name);
+		}
 		LayoutNode.Ports.Reserve(AdapterNode.Node->Pins.Num());
 
 		int32 InputOrdinal = 0;
@@ -4511,6 +4673,25 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 															   : K2Layout::EGridPolicy::NodeGrid;
 	LayoutSettings.LayoutMode = bPreserveHumanLayout ? K2Layout::ELayoutMode::PreserveAuthored
 													 : K2Layout::ELayoutMode::Reflow;
+	LayoutSettings.bOrderSubsectionsByLifecycle = Style.bLifecycleSubsectionOrder;
+	LayoutSettings.bAlignSubsectionBoundsToCell = Style.bAlignSubsectionBounds;
+	LayoutSettings.bStackInputsFromConsumerTop = Style.bStackInputsFromConsumerTop;
+	LayoutSettings.BranchSliceGapCells = Style.BranchSliceGapCells;
+	LayoutSettings.bColumnEdgeRouteWaypoints = Style.bColumnReroutes;
+	LayoutSettings.bShiftSubsectionsForDataFlow = Style.bShiftSubsectionsForDataFlow;
+	Result.Diagnostics.Add(
+		FString::Printf(
+			TEXT("Layout settings: grid=%.0f cell=%.0f column-gap=%.0f provider-gap=%.0f subsection-gap=%.0f (style cells %d/%d/%d)."),
+			GridSize,
+			LayoutCellSize,
+			LayoutSettings.HorizontalSpacing,
+			LayoutSettings.PureNodeHorizontalSpacing,
+			LayoutSettings.ComponentSpacing.Y,
+			Style.MinimumColumnGapCells,
+			Style.MinimumProviderGapCells,
+			Style.SubsectionGapCells
+		)
+	);
 
 	K2Layout::FLayoutPlan LayoutPlan = K2Layout::BuildLayout(LayoutSnapshot, LayoutSettings);
 	if (Style.bRequireFixedPoint && !bPreserveHumanLayout && !LayoutPlan.HasErrors()
@@ -4637,8 +4818,23 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		};
 		CanonicalPlannedAnchor = PlannedNode.Position;
 	}
-	const FVector2D AnchorOffset = bPreserveHumanLayout ? FVector2D::ZeroVector
-														: CanonicalAuthoredAnchor - CanonicalPlannedAnchor;
+	bool bFormatsWholeGraph = true;
+	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
+	{
+		UEdGraphNode* Node = NodePointer.Get();
+		if (Node != nullptr && !Node->IsA<UEdGraphNode_Comment>() && !FK2RerouteRouter::IsGeneratedRerouteNode(Node)
+			&& !Scope.Contains(Node))
+		{
+			bFormatsWholeGraph = false;
+			break;
+		}
+	}
+	// A whole-graph format under DocumentOrigin keeps the core's (0, 0) document start. A partial
+	// selection still returns to its authored anchor because stationary nodes surround it.
+	const bool bAnchorAtGraphOrigin = Style.bDocumentOrigin && bFormatsWholeGraph;
+	const FVector2D AnchorOffset = bPreserveHumanLayout || bAnchorAtGraphOrigin
+									 ? FVector2D::ZeroVector
+									 : CanonicalAuthoredAnchor - CanonicalPlannedAnchor;
 
 	TArray<FPlannedAdapterNode> PlannedNodes;
 	PlannedNodes.Reserve(LayoutPlan.Nodes.Num());
@@ -4905,6 +5101,10 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		}
 	}
 
+	for (const TPair<UEdGraphNode*, FVector2D>& Planned : FinalNodePositions)
+	{
+		if (Planned.Key != nullptr) { Result.PrimaryCandidatePositions.Add(Planned.Key->GetFName(), Planned.Value); }
+	}
 	TMap<UEdGraphNode*, FVector2D> OriginalNodePositions;
 	OriginalNodePositions.Reserve(NodeRecords.Num() + StationaryReadabilityPositions.Num());
 	for (const FAdapterNodeRecord& Node : NodeRecords)
@@ -4949,9 +5149,265 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	{
 		ReadabilityRegression = PhysicalRegression;
 	}
+	{
+		TMap<const UEdGraphNode*, int32> PlannedComponents;
+		for (const FPlannedAdapterNode& PlannedNode : PlannedNodes)
+		{
+			PlannedComponents.Add(PlannedNode.Node, PlannedNode.ComponentIndex);
+		}
+		if (FString Analysis = DescribeNewWireNodeHits(
+				OriginalPhysicalWireNodes, CandidatePhysicalWireNodes, ExecutionRanks, PlannedComponents
+			);
+			!Analysis.IsEmpty())
+		{
+			Result.Diagnostics.Add(MoveTemp(Analysis));
+		}
+		if (CandidateReadability.BackwardDataDistance > OriginalReadability.BackwardDataDistance + LayoutCellSize)
+		{
+			TArray<TPair<double, FString>> Grown;
+			for (const TPair<FString, double>& Edge : CandidateReadability.BackwardDataDistances)
+			{
+				const double Before = OriginalReadability.BackwardDataDistances.FindRef(Edge.Key);
+				if (Edge.Value > Before + ReadabilityEpsilon) { Grown.Emplace(Edge.Value - Before, Edge.Key); }
+			}
+			Grown.Sort([](const TPair<double, FString>& A, const TPair<double, FString>& B) { return A.Key > B.Key; });
+			TArray<FString> Lines;
+			for (int32 Index = 0; Index < FMath::Min(4, Grown.Num()); ++Index)
+			{
+				Lines.Add(FString::Printf(TEXT("+%.0f %s"), Grown[Index].Key, *Grown[Index].Value));
+			}
+			Result.Diagnostics.Add(
+				FString::Printf(
+					TEXT("Backward data analysis: distance %.0f->%.0f; largest growth %s"),
+					OriginalReadability.BackwardDataDistance,
+					CandidateReadability.BackwardDataDistance,
+					*FString::Join(Lines, TEXT(" ; "))
+				)
+			);
+		}
+	}
+	bool bUsedConservativeFallback = false;
+	TArray<FRerouteEdge> RerouteEdges;
+	TArray<FRerouteObstacle> RerouteObstacles;
+	// Seeds the router from the current candidate positions; it only reads planning state.
+	const auto BuildRerouteInputs = [&](const bool bReportDiagnostics)
+	{
+		RerouteEdges.Reset();
+		RerouteObstacles.Reset();
+		// Seed routing with the complete graph-wide wire field used by the readability gate.
+		// Out-of-scope edges are skipped for mutation by the router, but their rendered paths
+		// remain reservations so a newly routed selected wire cannot cross them after acceptance.
+		RerouteEdges.Reserve(ReadabilityEdgeRecords.Num() + ValidatedGeneratedRoutes.Num());
+		TSet<FString> AddedRerouteKeys;
+		for (const FAdapterEdgeRecord& Edge : ReadabilityEdgeRecords)
+		{
+			UEdGraphNode* OutputNode = Edge.OutputPin->GetOwningNodeUnchecked();
+			UEdGraphNode* InputNode = Edge.InputPin->GetOwningNodeUnchecked();
+			const FVector2D* OutputPosition = CandidateReadabilityPositions.Find(OutputNode);
+			const FVector2D* InputPosition = CandidateReadabilityPositions.Find(InputNode);
+			const FAdapterPinRecord* OutputPinRecord = PinRecords.Find(Edge.OutputPin);
+			const FAdapterPinRecord* InputPinRecord = PinRecords.Find(Edge.InputPin);
+			if (OutputPosition == nullptr || InputPosition == nullptr || OutputPinRecord == nullptr
+				|| InputPinRecord == nullptr)
+			{
+				continue;
+			}
+
+			FRerouteEdge& RerouteEdge = RerouteEdges.AddDefaulted_GetRef();
+			RerouteEdge.OutputPin = Edge.OutputPin;
+			RerouteEdge.InputPin = Edge.InputPin;
+			RerouteEdge.OutputAnchor = *OutputPosition + OutputPinRecord->Offset;
+			RerouteEdge.InputAnchor = *InputPosition + InputPinRecord->Offset;
+			RerouteEdge.StableKey = Edge.Key;
+			AddedRerouteKeys.Add(Edge.Key);
+			RerouteEdge.bExecution = Edge.bExecution;
+			RerouteEdge.bReverseOutputTangent =
+				ShouldReverseKnotTangent(OutputNode, PinRecords, CandidateReadabilityPositions);
+			RerouteEdge.bReverseInputTangent =
+				ShouldReverseKnotTangent(InputNode, PinRecords, CandidateReadabilityPositions);
+			RerouteEdge.bExistingGeneratedRoute = Edge.bExistingGeneratedRoute;
+			RerouteEdge.bReservationOnly = !Scope.Contains(OutputNode) || !Scope.Contains(InputNode);
+			if (Edge.bExistingGeneratedRoute)
+			{
+				RerouteEdge.PreferredWaypoints = !Edge.PlannedRouteWaypoints.IsEmpty() ? Edge.PlannedRouteWaypoints
+																					   : Edge.ExistingRouteWaypoints;
+				if (RerouteEdge.PreferredWaypoints.IsEmpty() && bReportDiagnostics)
+				{
+					Result.Diagnostics.Add(
+						FString::Printf(TEXT("Could not validate the generated reroute chain for '%s'."), *Edge.Key)
+					);
+				}
+			}
+			else if (Edge.bExecution && !bUsedConservativeFallback)
+			{
+				if (const TArray<FVector2D>* CoreWaypoints = ExecutionRouteWaypoints.Find(Edge.Key))
+				{
+					const int32* PlannedOutputIndex = PlannedNodeIndices.Find(OutputNode);
+					if (PlannedOutputIndex != nullptr)
+					{
+						const int32 ComponentIndex = PlannedNodes[*PlannedOutputIndex].ComponentIndex;
+						const FVector2D RouteOffset = AnchorOffset
+													+ FVector2D(0.0, ComponentVerticalShifts.FindRef(ComponentIndex));
+						if (Style.bColumnReroutes && !CoreWaypoints->IsEmpty())
+						{
+							// The router builds the column-edge chain itself; only the reserved lane is needed.
+							RerouteEdge.PreferredLaneY = (*CoreWaypoints)[0].Y + RouteOffset.Y;
+						}
+						else
+						{
+							RerouteEdge.PreferredWaypoints.Reserve(CoreWaypoints->Num());
+							for (const FVector2D& Waypoint : *CoreWaypoints)
+							{
+								RerouteEdge.PreferredWaypoints.Add(Waypoint + RouteOffset);
+							}
+						}
+					}
+				}
+			}
+			if (Style.bColumnReroutes && !Edge.bExistingGeneratedRoute && !bUsedConservativeFallback)
+			{
+				const int32* PlannedOutputIndex = PlannedNodeIndices.Find(OutputNode);
+				const int32* PlannedInputIndex = PlannedNodeIndices.Find(InputNode);
+				if (PlannedOutputIndex != nullptr && PlannedInputIndex != nullptr)
+				{
+					// A wire spans the columns of both endpoint subsections that lie strictly between its
+					// pins; a backward wire visits the same spans right to left.
+					const int32 OutputComponent = PlannedNodes[*PlannedOutputIndex].ComponentIndex;
+					const int32 InputComponent = PlannedNodes[*PlannedInputIndex].ComponentIndex;
+					const bool bBackwardWire = RerouteEdge.InputAnchor.X <= RerouteEdge.OutputAnchor.X;
+					const double SpanLeft = bBackwardWire ? RerouteEdge.InputAnchor.X : RerouteEdge.OutputAnchor.X;
+					const double SpanRight = bBackwardWire ? RerouteEdge.OutputAnchor.X : RerouteEdge.InputAnchor.X;
+					TArray<FVector2D> Spans;
+					for (const K2Layout::FPlannedColumn& Column : LayoutPlan.Columns)
+					{
+						if (Column.ComponentIndex != OutputComponent && Column.ComponentIndex != InputComponent)
+						{
+							continue;
+						}
+						const double Left = Column.Left + AnchorOffset.X;
+						const double Right = Column.Right + AnchorOffset.X;
+						if (Left > SpanLeft && Right < SpanRight) { Spans.Add(FVector2D(Left, Right)); }
+					}
+					Spans.Sort([](const FVector2D& A, const FVector2D& B) { return A.X < B.X; });
+					for (const FVector2D& Span : Spans)
+					{
+						// Columns of two subsections can overlap; one knot pair per merged span keeps knots apart.
+						if (!RerouteEdge.ColumnSpans.IsEmpty()
+							&& Span.X <= RerouteEdge.ColumnSpans.Last().Y + 2.0 * RerouteKnotWidth)
+						{
+							RerouteEdge.ColumnSpans.Last().Y = FMath::Max(RerouteEdge.ColumnSpans.Last().Y, Span.Y);
+						}
+						else
+						{
+							RerouteEdge.ColumnSpans.Add(Span);
+						}
+					}
+					if (bBackwardWire || OutputComponent != InputComponent)
+					{
+						for (const int32 Component : { InputComponent, OutputComponent })
+						{
+							if (const FBox2D* Bounds = ResolvedComponentBounds.Find(Component))
+							{
+								RerouteEdge.GutterLanesY.AddUnique(Bounds->Max.Y + LayoutCellSize);
+								RerouteEdge.GutterLanesY.AddUnique(Bounds->Min.Y - LayoutCellSize);
+							}
+						}
+					}
+				}
+			}
+			const int32* OutputRank = ExecutionRanks.Find(OutputNode);
+			const int32* InputRank = ExecutionRanks.Find(InputNode);
+			if (OutputRank != nullptr && InputRank != nullptr && *OutputRank != INDEX_NONE && *InputRank != INDEX_NONE)
+			{
+				RerouteEdge.RankSpan = FMath::Abs(*InputRank - *OutputRank);
+			}
+			else
+			{
+				const double RankWidth = FMath::Max(1.0, static_cast<double>(Settings.K2HorizontalSpacing));
+				RerouteEdge.RankSpan =
+					FMath::RoundToInt(FMath::Abs(RerouteEdge.InputAnchor.X - RerouteEdge.OutputAnchor.X) / RankWidth);
+			}
+		}
+
+		const auto ResolveRoutePinOffset = [&Geometry, &PinRecords](UEdGraphPin& Pin)
+		{
+			if (const FAdapterPinRecord* Existing = PinRecords.Find(&Pin)) { return Existing->Offset; }
+			UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
+			const FVector2D NodeSize = ResolveNodeSize(*Node, Geometry);
+			int32 DirectionOrdinal = 0;
+			for (UEdGraphPin* CandidatePin : Node->Pins)
+			{
+				if (CandidatePin == &Pin) { break; }
+				if (CandidatePin != nullptr && CandidatePin->Direction == Pin.Direction) { ++DirectionOrdinal; }
+			}
+			return ResolvePinOffset(Pin, Geometry, NodeSize, DirectionOrdinal);
+		};
+		TArray<FString> ValidatedRouteKeys;
+		ValidatedGeneratedRoutes.GetKeys(ValidatedRouteKeys);
+		ValidatedRouteKeys.Sort();
+		for (const FString& StableKey : ValidatedRouteKeys)
+		{
+			if (AddedRerouteKeys.Contains(StableKey)) { continue; }
+			const FValidatedGeneratedRoute& ExistingRoute = ValidatedGeneratedRoutes.FindChecked(StableKey);
+			UEdGraphNode* OutputNode = ExistingRoute.OutputPin->GetOwningNodeUnchecked();
+			UEdGraphNode* InputNode = ExistingRoute.InputPin->GetOwningNodeUnchecked();
+			const FVector2D OutputPosition =
+				FinalNodePositions.Contains(OutputNode)
+					? FinalNodePositions.FindChecked(OutputNode)
+					: FVector2D(static_cast<double>(OutputNode->NodePosX), static_cast<double>(OutputNode->NodePosY));
+			const FVector2D InputPosition =
+				FinalNodePositions.Contains(InputNode)
+					? FinalNodePositions.FindChecked(InputNode)
+					: FVector2D(static_cast<double>(InputNode->NodePosX), static_cast<double>(InputNode->NodePosY));
+			FRerouteEdge& Reservation = RerouteEdges.AddDefaulted_GetRef();
+			Reservation.OutputPin = ExistingRoute.OutputPin;
+			Reservation.InputPin = ExistingRoute.InputPin;
+			Reservation.OutputAnchor = OutputPosition + ResolveRoutePinOffset(*ExistingRoute.OutputPin);
+			Reservation.InputAnchor = InputPosition + ResolveRoutePinOffset(*ExistingRoute.InputPin);
+			Reservation.StableKey = StableKey;
+			Reservation.PreferredWaypoints = ExistingRoute.Waypoints;
+			Reservation.bExecution = IsExecutionPin(*ExistingRoute.OutputPin);
+			Reservation.bReverseOutputTangent =
+				ShouldReverseKnotTangent(OutputNode, PinRecords, CandidateReadabilityPositions);
+			Reservation.bReverseInputTangent =
+				ShouldReverseKnotTangent(InputNode, PinRecords, CandidateReadabilityPositions);
+			Reservation.bExistingGeneratedRoute = true;
+		}
+
+		RerouteObstacles.Reserve(Graph.Nodes.Num());
+		for (const TObjectPtr<UEdGraphNode>& GraphNodePointer : Graph.Nodes)
+		{
+			UEdGraphNode* GraphNode = GraphNodePointer.Get();
+			if (GraphNode == nullptr || GraphNode->IsA<UEdGraphNode_Comment>()) { continue; }
+			FRerouteObstacle& Obstacle = RerouteObstacles.AddDefaulted_GetRef();
+			Obstacle.Node = GraphNode;
+			if (const FVector2D* Position = FinalNodePositions.Find(GraphNode))
+			{
+				Obstacle.Bounds = MakeNodeBox(*Position, PlannedNodeSizes.FindChecked(GraphNode));
+			}
+			else
+			{
+				Obstacle.Bounds = ResolveCurrentNodeBounds(*GraphNode, Geometry);
+			}
+		}
+	};
+
+	const auto MakeRerouteSettings = [&Settings, &Style]()
+	{
+		FRerouteSettings RerouteSettings;
+		RerouteSettings.ObstacleClearance = static_cast<double>(Settings.K2ObstacleClearance);
+		RerouteSettings.ChannelSpacing = static_cast<double>(Settings.K2RoutingChannelSpacing);
+		RerouteSettings.MaxKnotsPerWire = Style.MaxRerouteKnotsPerWire > 0 ? Style.MaxRerouteKnotsPerWire
+																		   : Settings.K2MaxGeneratedKnots;
+		RerouteSettings.LongDataWireRankThreshold = Settings.K2LongDataWireRankThreshold;
+		RerouteSettings.PlanningWorkBudget = Settings.K2RoutingPlanningWorkBudget;
+		RerouteSettings.bRouteDataWires = Settings.bRouteDataWires;
+		RerouteSettings.bColumnReroutes = Style.bColumnReroutes;
+		return RerouteSettings;
+	};
+
 	const FString PrimaryReadabilityRegression = ReadabilityRegression;
 	const bool bPrimaryLayoutRejected = !PrimaryReadabilityRegression.IsEmpty();
-	bool bUsedConservativeFallback = false;
 	if (bPrimaryLayoutRejected)
 	{
 		const auto RebuildFallbackPreferredPositions = [&LayoutSnapshot,
@@ -5338,164 +5794,16 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		}
 	}
 
-	TArray<FRerouteEdge> RerouteEdges;
-	TArray<FRerouteObstacle> RerouteObstacles;
 	FReroutePlan ReroutePlan;
 	int32 SafetySkippedRerouteWireCount = 0;
 	const bool bNodeLayoutAcceptedBeforeRouting = ReadabilityRegression.IsEmpty();
-	if (bRouteWires)
-	{
-		// Seed routing with the complete graph-wide wire field used by the readability gate.
-		// Out-of-scope edges are skipped for mutation by the router, but their rendered paths
-		// remain reservations so a newly routed selected wire cannot cross them after acceptance.
-		RerouteEdges.Reserve(ReadabilityEdgeRecords.Num() + ValidatedGeneratedRoutes.Num());
-		TSet<FString> AddedRerouteKeys;
-		for (const FAdapterEdgeRecord& Edge : ReadabilityEdgeRecords)
-		{
-			UEdGraphNode* OutputNode = Edge.OutputPin->GetOwningNodeUnchecked();
-			UEdGraphNode* InputNode = Edge.InputPin->GetOwningNodeUnchecked();
-			const FVector2D* OutputPosition = CandidateReadabilityPositions.Find(OutputNode);
-			const FVector2D* InputPosition = CandidateReadabilityPositions.Find(InputNode);
-			const FAdapterPinRecord* OutputPinRecord = PinRecords.Find(Edge.OutputPin);
-			const FAdapterPinRecord* InputPinRecord = PinRecords.Find(Edge.InputPin);
-			if (OutputPosition == nullptr || InputPosition == nullptr || OutputPinRecord == nullptr
-				|| InputPinRecord == nullptr)
-			{
-				continue;
-			}
-
-			FRerouteEdge& RerouteEdge = RerouteEdges.AddDefaulted_GetRef();
-			RerouteEdge.OutputPin = Edge.OutputPin;
-			RerouteEdge.InputPin = Edge.InputPin;
-			RerouteEdge.OutputAnchor = *OutputPosition + OutputPinRecord->Offset;
-			RerouteEdge.InputAnchor = *InputPosition + InputPinRecord->Offset;
-			RerouteEdge.StableKey = Edge.Key;
-			AddedRerouteKeys.Add(Edge.Key);
-			RerouteEdge.bExecution = Edge.bExecution;
-			RerouteEdge.bReverseOutputTangent =
-				ShouldReverseKnotTangent(OutputNode, PinRecords, CandidateReadabilityPositions);
-			RerouteEdge.bReverseInputTangent =
-				ShouldReverseKnotTangent(InputNode, PinRecords, CandidateReadabilityPositions);
-			RerouteEdge.bExistingGeneratedRoute = Edge.bExistingGeneratedRoute;
-			RerouteEdge.bReservationOnly = !Scope.Contains(OutputNode) || !Scope.Contains(InputNode);
-			if (Edge.bExistingGeneratedRoute)
-			{
-				RerouteEdge.PreferredWaypoints = !Edge.PlannedRouteWaypoints.IsEmpty() ? Edge.PlannedRouteWaypoints
-																					   : Edge.ExistingRouteWaypoints;
-				if (RerouteEdge.PreferredWaypoints.IsEmpty())
-				{
-					Result.Diagnostics.Add(
-						FString::Printf(TEXT("Could not validate the generated reroute chain for '%s'."), *Edge.Key)
-					);
-				}
-			}
-			else if (Edge.bExecution && !bUsedConservativeFallback)
-			{
-				if (const TArray<FVector2D>* CoreWaypoints = ExecutionRouteWaypoints.Find(Edge.Key))
-				{
-					const int32* PlannedOutputIndex = PlannedNodeIndices.Find(OutputNode);
-					if (PlannedOutputIndex != nullptr)
-					{
-						const int32 ComponentIndex = PlannedNodes[*PlannedOutputIndex].ComponentIndex;
-						const FVector2D RouteOffset = AnchorOffset
-													+ FVector2D(0.0, ComponentVerticalShifts.FindRef(ComponentIndex));
-						RerouteEdge.PreferredWaypoints.Reserve(CoreWaypoints->Num());
-						for (const FVector2D& Waypoint : *CoreWaypoints)
-						{
-							RerouteEdge.PreferredWaypoints.Add(Waypoint + RouteOffset);
-						}
-					}
-				}
-			}
-			const int32* OutputRank = ExecutionRanks.Find(OutputNode);
-			const int32* InputRank = ExecutionRanks.Find(InputNode);
-			if (OutputRank != nullptr && InputRank != nullptr && *OutputRank != INDEX_NONE && *InputRank != INDEX_NONE)
-			{
-				RerouteEdge.RankSpan = FMath::Abs(*InputRank - *OutputRank);
-			}
-			else
-			{
-				const double RankWidth = FMath::Max(1.0, static_cast<double>(Settings.K2HorizontalSpacing));
-				RerouteEdge.RankSpan =
-					FMath::RoundToInt(FMath::Abs(RerouteEdge.InputAnchor.X - RerouteEdge.OutputAnchor.X) / RankWidth);
-			}
-		}
-
-		const auto ResolveRoutePinOffset = [&Geometry, &PinRecords](UEdGraphPin& Pin)
-		{
-			if (const FAdapterPinRecord* Existing = PinRecords.Find(&Pin)) { return Existing->Offset; }
-			UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
-			const FVector2D NodeSize = ResolveNodeSize(*Node, Geometry);
-			int32 DirectionOrdinal = 0;
-			for (UEdGraphPin* CandidatePin : Node->Pins)
-			{
-				if (CandidatePin == &Pin) { break; }
-				if (CandidatePin != nullptr && CandidatePin->Direction == Pin.Direction) { ++DirectionOrdinal; }
-			}
-			return ResolvePinOffset(Pin, Geometry, NodeSize, DirectionOrdinal);
-		};
-		TArray<FString> ValidatedRouteKeys;
-		ValidatedGeneratedRoutes.GetKeys(ValidatedRouteKeys);
-		ValidatedRouteKeys.Sort();
-		for (const FString& StableKey : ValidatedRouteKeys)
-		{
-			if (AddedRerouteKeys.Contains(StableKey)) { continue; }
-			const FValidatedGeneratedRoute& ExistingRoute = ValidatedGeneratedRoutes.FindChecked(StableKey);
-			UEdGraphNode* OutputNode = ExistingRoute.OutputPin->GetOwningNodeUnchecked();
-			UEdGraphNode* InputNode = ExistingRoute.InputPin->GetOwningNodeUnchecked();
-			const FVector2D OutputPosition =
-				FinalNodePositions.Contains(OutputNode)
-					? FinalNodePositions.FindChecked(OutputNode)
-					: FVector2D(static_cast<double>(OutputNode->NodePosX), static_cast<double>(OutputNode->NodePosY));
-			const FVector2D InputPosition =
-				FinalNodePositions.Contains(InputNode)
-					? FinalNodePositions.FindChecked(InputNode)
-					: FVector2D(static_cast<double>(InputNode->NodePosX), static_cast<double>(InputNode->NodePosY));
-			FRerouteEdge& Reservation = RerouteEdges.AddDefaulted_GetRef();
-			Reservation.OutputPin = ExistingRoute.OutputPin;
-			Reservation.InputPin = ExistingRoute.InputPin;
-			Reservation.OutputAnchor = OutputPosition + ResolveRoutePinOffset(*ExistingRoute.OutputPin);
-			Reservation.InputAnchor = InputPosition + ResolveRoutePinOffset(*ExistingRoute.InputPin);
-			Reservation.StableKey = StableKey;
-			Reservation.PreferredWaypoints = ExistingRoute.Waypoints;
-			Reservation.bExecution = IsExecutionPin(*ExistingRoute.OutputPin);
-			Reservation.bReverseOutputTangent =
-				ShouldReverseKnotTangent(OutputNode, PinRecords, CandidateReadabilityPositions);
-			Reservation.bReverseInputTangent =
-				ShouldReverseKnotTangent(InputNode, PinRecords, CandidateReadabilityPositions);
-			Reservation.bExistingGeneratedRoute = true;
-		}
-
-		RerouteObstacles.Reserve(Graph.Nodes.Num());
-		for (const TObjectPtr<UEdGraphNode>& GraphNodePointer : Graph.Nodes)
-		{
-			UEdGraphNode* GraphNode = GraphNodePointer.Get();
-			if (GraphNode == nullptr || GraphNode->IsA<UEdGraphNode_Comment>()) { continue; }
-			FRerouteObstacle& Obstacle = RerouteObstacles.AddDefaulted_GetRef();
-			Obstacle.Node = GraphNode;
-			if (const FVector2D* Position = FinalNodePositions.Find(GraphNode))
-			{
-				Obstacle.Bounds = MakeNodeBox(*Position, PlannedNodeSizes.FindChecked(GraphNode));
-			}
-			else
-			{
-				Obstacle.Bounds = ResolveCurrentNodeBounds(*GraphNode, Geometry);
-			}
-		}
-	}
+	if (bRouteWires) { BuildRerouteInputs(true); }
 
 	if (bRouteWires)
 	{
 		const FReadabilityMetrics PreRoutingReadability = CandidateReadability;
 		const FPhysicalWireNodeMetrics PreRoutingPhysicalWireNodes = CandidatePhysicalWireNodes;
-		FRerouteSettings RerouteSettings;
-		RerouteSettings.ObstacleClearance = static_cast<double>(Settings.K2ObstacleClearance);
-		RerouteSettings.ChannelSpacing = static_cast<double>(Settings.K2RoutingChannelSpacing);
-		RerouteSettings.MaxKnotsPerWire = Settings.K2MaxGeneratedKnots;
-		RerouteSettings.LongDataWireRankThreshold = Settings.K2LongDataWireRankThreshold;
-		RerouteSettings.PlanningWorkBudget = Settings.K2RoutingPlanningWorkBudget;
-		RerouteSettings.bRouteDataWires = Settings.bRouteDataWires;
-		ReroutePlan = FK2RerouteRouter::Plan(RerouteEdges, RerouteObstacles, Scope, RerouteSettings, GridSize);
+		ReroutePlan = FK2RerouteRouter::Plan(RerouteEdges, RerouteObstacles, Scope, MakeRerouteSettings(), GridSize);
 		for (const FPlannedReroute& PlannedRoute : ReroutePlan.Routes)
 		{
 			FAdapterEdgeRecord* ReadabilityEdge =

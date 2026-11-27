@@ -36,6 +36,11 @@ struct FK2FormatResult
 	bool bSafetyRejected = false;
 	FString Message;
 	TArray<FString> Diagnostics;
+	/**
+	 * Measurement only: the full layout's node positions, by node object name, before the safety
+	 * gate judged it. Names survive DuplicateObject; node GUIDs do not.
+	 */
+	TMap<FName, FVector2D> PrimaryCandidatePositions;
 
 	[[nodiscard]]
 	bool WasModified() const noexcept

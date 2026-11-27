@@ -33,6 +33,7 @@ namespace UnrealBuildTool.Rules
 					"EditorStyle",
 					"GraphEditor",
 					"Json",
+					"AssetRegistry",
 					"Projects",
 					"BlueprintGraph",
 					"MaterialEditor",

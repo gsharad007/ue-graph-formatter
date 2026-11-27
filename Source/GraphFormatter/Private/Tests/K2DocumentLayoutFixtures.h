@@ -1,0 +1,597 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Howaajin. All rights reserved.
+ *  Licensed under the MIT License. See License in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+#pragma once
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+#include "K2/K2LayoutCore.h"
+#include "Math/UnrealMathUtility.h"
+
+/**
+ * Synthetic snapshots and geometry queries shared by the document-rule spec and unit tests.
+ * Settings mirror what the adapter resolves for the project style: a 128-unit major cell,
+ * 16-unit snap, one-cell spacing and clearance, and a four-cell subsection gutter.
+ */
+namespace GraphFormatter::K2Layout::DocumentRulesTests
+{
+inline constexpr double Cell = 128.0;
+inline constexpr double Tolerance = 0.001;
+
+struct FBounds
+{
+	double Left{ DBL_MAX };
+	double Top{ DBL_MAX };
+	double Right{ -DBL_MAX };
+	double Bottom{ -DBL_MAX };
+
+	void Expand(const FBounds& Other)
+	{
+		Left = FMath::Min(Left, Other.Left);
+		Top = FMath::Min(Top, Other.Top);
+		Right = FMath::Max(Right, Other.Right);
+		Bottom = FMath::Max(Bottom, Other.Bottom);
+	}
+
+	[[nodiscard]]
+	bool IsValid() const
+	{ return Left <= Right && Top <= Bottom; }
+};
+
+[[nodiscard]]
+inline FLayoutSettings MakeDocumentSettings()
+{
+	FLayoutSettings Settings;
+	Settings.LayoutMode = ELayoutMode::Reflow;
+	Settings.GridPolicy = EGridPolicy::HybridExecution;
+	Settings.GridSize = FVector2D{ 16.0, 16.0 };
+	Settings.LayoutCellSize = Cell;
+	Settings.HorizontalSpacing = Cell;
+	Settings.VerticalSpacing = Cell;
+	Settings.BranchSpacing = Cell;
+	Settings.PureNodeHorizontalSpacing = Cell;
+	Settings.PureNodeVerticalSpacing = Cell;
+	Settings.CollisionClearance = Cell;
+	Settings.ComponentSpacing = FVector2D{ 4.0 * Cell, 4.0 * Cell };
+	Settings.bOrderSubsectionsByLifecycle = true;
+	Settings.bAlignSubsectionBoundsToCell = true;
+	Settings.bStackInputsFromConsumerTop = true;
+	Settings.BranchSliceGapCells = 4;
+	Settings.bColumnEdgeRouteWaypoints = true;
+	Settings.bShiftSubsectionsForDataFlow = true;
+	return Settings;
+}
+
+[[nodiscard]]
+inline FPortSnapshot MakePort(
+	const TCHAR* Key, const EPortDirection Direction, const EPortKind Kind, const double OffsetY, const int32 SemanticOrder
+)
+{
+	FPortSnapshot Port;
+	Port.Key = FPortKey{ FString{ Key } };
+	Port.Direction = Direction;
+	Port.Kind = Kind;
+	Port.Offset = FVector2D{ Direction == EPortDirection::Input ? 0.0 : 1.0, OffsetY };
+	Port.SemanticOrder = SemanticOrder;
+	Port.bPreferredExecutionPort = Kind == EPortKind::Execution && SemanticOrder == 0;
+	return Port;
+}
+
+/** An event-like root: no execution input, one or more ordered execution outputs. */
+[[nodiscard]]
+inline FNodeSnapshot MakeRoot(
+	const TCHAR* Key,
+	const int32 Priority,
+	const FVector2D AuthoredPosition,
+	const int32 ExecOutputs = 1,
+	const FVector2D Size = FVector2D{ 192.0, 96.0 }
+)
+{
+	FNodeSnapshot Node;
+	Node.Key = FNodeKey{ FString{ Key } };
+	Node.Size = Size;
+	Node.SubsectionPriority = Priority;
+	Node.OriginalPosition = AuthoredPosition;
+	Node.bHasOriginalPosition = true;
+	for (int32 Index = 0; Index < ExecOutputs; ++Index)
+	{
+		Node.Ports.Add(MakePort(
+			*FString::Printf(TEXT("Then%d"), Index), EPortDirection::Output, EPortKind::Execution, 40.0 + 24.0 * Index, Index
+		));
+	}
+	return Node;
+}
+
+/** An impure statement: one execution input, ExecOutputs ordered outputs, and DataInputs data pins. */
+[[nodiscard]]
+inline FNodeSnapshot MakeStatement(
+	const TCHAR* Key,
+	const FVector2D AuthoredPosition,
+	const FVector2D Size = FVector2D{ 224.0, 112.0 },
+	const int32 ExecOutputs = 1,
+	const int32 DataInputs = 0
+)
+{
+	FNodeSnapshot Node;
+	Node.Key = FNodeKey{ FString{ Key } };
+	Node.Size = Size;
+	Node.OriginalPosition = AuthoredPosition;
+	Node.bHasOriginalPosition = true;
+	Node.Ports.Add(MakePort(TEXT("Exec"), EPortDirection::Input, EPortKind::Execution, 28.0, 0));
+	for (int32 Index = 0; Index < ExecOutputs; ++Index)
+	{
+		Node.Ports.Add(MakePort(
+			*FString::Printf(TEXT("Then%d"), Index), EPortDirection::Output, EPortKind::Execution, 28.0 + 24.0 * Index, Index
+		));
+	}
+	for (int32 Index = 0; Index < DataInputs; ++Index)
+	{
+		Node.Ports.Add(MakePort(
+			*FString::Printf(TEXT("In%d"), Index), EPortDirection::Input, EPortKind::Data, 52.0 + 24.0 * Index, Index + 1
+		));
+	}
+	return Node;
+}
+
+/** A pure provider with one output and DataInputs data pins. */
+[[nodiscard]]
+inline FNodeSnapshot MakeProvider(
+	const TCHAR* Key, const FVector2D AuthoredPosition, const FVector2D Size = FVector2D{ 160.0, 64.0 }, const int32 DataInputs = 0
+)
+{
+	FNodeSnapshot Node;
+	Node.Key = FNodeKey{ FString{ Key } };
+	Node.Size = Size;
+	Node.bIsPure = true;
+	Node.OriginalPosition = AuthoredPosition;
+	Node.bHasOriginalPosition = true;
+	Node.Ports.Add(MakePort(TEXT("Out"), EPortDirection::Output, EPortKind::Data, 24.0, 0));
+	for (int32 Index = 0; Index < DataInputs; ++Index)
+	{
+		Node.Ports.Add(MakePort(
+			*FString::Printf(TEXT("In%d"), Index), EPortDirection::Input, EPortKind::Data, 24.0 + 24.0 * Index, Index
+		));
+	}
+	return Node;
+}
+
+/** A statement whose "Value" data output, like a function's return value, feeds other nodes. */
+[[nodiscard]]
+inline FNodeSnapshot MakeProducer(
+	const TCHAR* Key,
+	const FVector2D AuthoredPosition,
+	const FVector2D Size = FVector2D{ 224.0, 112.0 },
+	const int32 DataInputs = 0
+)
+{
+	FNodeSnapshot Node = MakeStatement(Key, AuthoredPosition, Size, 1, DataInputs);
+	Node.Ports.Add(MakePort(TEXT("Value"), EPortDirection::Output, EPortKind::Data, 76.0, 1));
+	return Node;
+}
+
+inline void AddExec(FGraphSnapshot& Snapshot, const TCHAR* Source, const int32 SourceOutput, const TCHAR* Target)
+{
+	FExecutionEdgeSnapshot Edge;
+	Edge.Key = FEdgeKey{ FString::Printf(TEXT("%s.Then%d->%s"), Source, SourceOutput, Target) };
+	Edge.Source = FPortReference{ FNodeKey{ FString{ Source } }, FPortKey{ FString::Printf(TEXT("Then%d"), SourceOutput) } };
+	Edge.Target = FPortReference{ FNodeKey{ FString{ Target } }, FPortKey{ FString{ TEXT("Exec") } } };
+	Edge.BranchOrder = SourceOutput;
+	Edge.bPreferredAlignment = SourceOutput == 0;
+	Snapshot.ExecutionEdges.Add(MoveTemp(Edge));
+}
+
+inline void AddData(FGraphSnapshot& Snapshot, const TCHAR* Source, const TCHAR* Target, const int32 TargetInput)
+{
+	FDataEdgeSnapshot Edge;
+	Edge.Key = FEdgeKey{ FString::Printf(TEXT("%s.Out->%s.In%d"), Source, Target, TargetInput) };
+	Edge.Source = FPortReference{ FNodeKey{ FString{ Source } }, FPortKey{ FString{ TEXT("Out") } } };
+	Edge.Target = FPortReference{ FNodeKey{ FString{ Target } }, FPortKey{ FString::Printf(TEXT("In%d"), TargetInput) } };
+	Snapshot.DataEdges.Add(MoveTemp(Edge));
+}
+
+inline void AddValue(FGraphSnapshot& Snapshot, const TCHAR* Source, const TCHAR* Target, const int32 TargetInput)
+{
+	FDataEdgeSnapshot Edge;
+	Edge.Key = FEdgeKey{ FString::Printf(TEXT("%s.Value->%s.In%d"), Source, Target, TargetInput) };
+	Edge.Source = FPortReference{ FNodeKey{ FString{ Source } }, FPortKey{ FString{ TEXT("Value") } } };
+	Edge.Target = FPortReference{ FNodeKey{ FString{ Target } }, FPortKey{ FString::Printf(TEXT("In%d"), TargetInput) } };
+	Snapshot.DataEdges.Add(MoveTemp(Edge));
+}
+
+[[nodiscard]]
+inline const FPlannedNodePosition* FindNode(const FLayoutPlan& Plan, const TCHAR* Key)
+{
+	return Plan.Nodes.FindByPredicate([Key](const FPlannedNodePosition& Node)
+									  { return Node.Node.Value.Equals(Key, ESearchCase::CaseSensitive); });
+}
+
+[[nodiscard]]
+inline const FNodeSnapshot* FindSnapshot(const FGraphSnapshot& Snapshot, const FString& Key)
+{
+	return Snapshot.Nodes.FindByPredicate([&Key](const FNodeSnapshot& Node)
+										  { return Node.Key.Value.Equals(Key, ESearchCase::CaseSensitive); });
+}
+
+[[nodiscard]]
+inline FBounds NodeBounds(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan, const TCHAR* Key)
+{
+	const FPlannedNodePosition* Planned = FindNode(Plan, Key);
+	const FNodeSnapshot* Source = FindSnapshot(Snapshot, FString{ Key });
+	if (Planned == nullptr || Source == nullptr) { return FBounds{}; }
+	return FBounds{
+		Planned->Position.X,
+		Planned->Position.Y,
+		Planned->Position.X + Source->Size.X,
+		Planned->Position.Y + Source->Size.Y,
+	};
+}
+
+[[nodiscard]]
+inline FBounds UnionBounds(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan, std::initializer_list<const TCHAR*> Keys)
+{
+	FBounds Result;
+	for (const TCHAR* Key : Keys)
+	{
+		Result.Expand(NodeBounds(Snapshot, Plan, Key));
+	}
+	return Result;
+}
+
+/** Complete node bounds of each planned component, in component-index order. */
+[[nodiscard]]
+inline TArray<FBounds> ComponentBounds(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan)
+{
+	TArray<FBounds> Result;
+	for (const FPlannedNodePosition& Planned : Plan.Nodes)
+	{
+		const FNodeSnapshot* Source = FindSnapshot(Snapshot, Planned.Node.Value);
+		if (Source == nullptr || Planned.ComponentIndex == INDEX_NONE) { continue; }
+		if (Result.Num() <= Planned.ComponentIndex) { Result.SetNum(Planned.ComponentIndex + 1); }
+		Result[Planned.ComponentIndex].Expand(
+			FBounds{
+				Planned.Position.X,
+				Planned.Position.Y,
+				Planned.Position.X + Source->Size.X,
+				Planned.Position.Y + Source->Size.Y,
+			}
+		);
+	}
+	return Result;
+}
+
+[[nodiscard]]
+inline bool IsOnGrid(const double Value, const double Grid = Cell)
+{ return FMath::IsNearlyEqual(Value / Grid, FMath::RoundToDouble(Value / Grid), Tolerance); }
+
+[[nodiscard]]
+inline bool NearlyEqual(const double A, const double B)
+{ return FMath::IsNearlyEqual(A, B, Tolerance); }
+
+[[nodiscard]]
+inline double PortY(const FNodeSnapshot& Node, const TCHAR* Port)
+{
+	const FPortSnapshot* Found =
+		Node.Ports.FindByPredicate([Port](const FPortSnapshot& Candidate) { return Candidate.Key.Value.Equals(Port); });
+	return Found != nullptr ? Found->Offset.Y : 0.0;
+}
+
+/**
+ * Every pin-aligned (horizontal) wire whose straight run passes through the interior of an
+ * unrelated node. This is the dominant wire-under-node pattern the adapter's physical gate
+ * rejects, measured on plan geometry: a straight Kismet wire renders as its straight segment.
+ */
+[[nodiscard]]
+inline TArray<FString> StraightWiresThroughNodes(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan)
+{
+	TArray<FString> Hits;
+	const auto CheckWire =
+		[&Snapshot, &Plan, &Hits](const FString& EdgeKey, const FPortReference& Source, const FPortReference& Target)
+	{
+		const FNodeSnapshot* SourceNode = FindSnapshot(Snapshot, Source.Node.Value);
+		const FNodeSnapshot* TargetNode = FindSnapshot(Snapshot, Target.Node.Value);
+		const FPlannedNodePosition* SourcePlan = FindNode(Plan, *Source.Node.Value);
+		const FPlannedNodePosition* TargetPlan = FindNode(Plan, *Target.Node.Value);
+		if (SourceNode == nullptr || TargetNode == nullptr || SourcePlan == nullptr || TargetPlan == nullptr)
+		{
+			return;
+		}
+		const double SourceY = SourcePlan->Position.Y + PortY(*SourceNode, *Source.Port.Value);
+		const double TargetY = TargetPlan->Position.Y + PortY(*TargetNode, *Target.Port.Value);
+		if (!NearlyEqual(SourceY, TargetY)) { return; }
+		const double Left = SourcePlan->Position.X + SourceNode->Size.X;
+		const double Right = TargetPlan->Position.X;
+		for (const FNodeSnapshot& Other : Snapshot.Nodes)
+		{
+			if (Other.Key == SourceNode->Key || Other.Key == TargetNode->Key) { continue; }
+			const FBounds Box = NodeBounds(Snapshot, Plan, *Other.Key.Value);
+			if (Box.Left < Right - Tolerance && Box.Right > Left + Tolerance && Box.Top < SourceY - Tolerance
+				&& Box.Bottom > SourceY + Tolerance)
+			{
+				Hits.Add(FString::Printf(TEXT("%s under %s"), *EdgeKey, *Other.Key.Value));
+			}
+		}
+	};
+	for (const FExecutionEdgeSnapshot& Edge : Snapshot.ExecutionEdges)
+	{
+		CheckWire(Edge.Key.Value, Edge.Source, Edge.Target);
+	}
+	for (const FDataEdgeSnapshot& Edge : Snapshot.DataEdges)
+	{
+		CheckWire(Edge.Key.Value, Edge.Source, Edge.Target);
+	}
+	return Hits;
+}
+
+/** Re-runs the plan with its own output as the authored layout, as the adapter's fixed-point loop does. */
+[[nodiscard]]
+inline FGraphSnapshot WithPlanAsAuthored(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan)
+{
+	FGraphSnapshot Result = Snapshot;
+	for (FNodeSnapshot& Node : Result.Nodes)
+	{
+		const FPlannedNodePosition* Planned = FindNode(Plan, *Node.Key.Value);
+		if (Planned == nullptr) { continue; }
+		Node.OriginalPosition = Planned->Position;
+		Node.bHasOriginalPosition = true;
+	}
+	return Result;
+}
+
+// ---- Scenarios -----------------------------------------------------------------------------
+
+/** R1: BeginPlay -> A -> Branch; Branch.True -> T; Branch.False -> F. */
+[[nodiscard]]
+inline FGraphSnapshot MakeStraightSpineScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 300.0, 900.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("A"), FVector2D{ 100.0, 100.0 }, FVector2D{ 256.0, 144.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Branch"), FVector2D{ 900.0, 500.0 }, FVector2D{ 176.0, 96.0 }, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("T"), FVector2D{ 600.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("F"), FVector2D{ 1400.0, -300.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("A"));
+	AddExec(Snapshot, TEXT("A"), 0, TEXT("Branch"));
+	AddExec(Snapshot, TEXT("Branch"), 0, TEXT("T"));
+	AddExec(Snapshot, TEXT("Branch"), 1, TEXT("F"));
+	return Snapshot;
+}
+
+/** R2: four one-statement subsections authored in reverse lifecycle order, plus a second custom event. */
+[[nodiscard]]
+inline FGraphSnapshot MakeLifecycleScenario()
+{
+	FGraphSnapshot Snapshot;
+	const auto AddSubsection = [&Snapshot](const TCHAR* Root, const TCHAR* Body, const int32 Priority, const double AuthoredY)
+	{
+		Snapshot.Nodes.Add(MakeRoot(Root, Priority, FVector2D{ 0.0, AuthoredY }));
+		Snapshot.Nodes.Add(MakeStatement(Body, FVector2D{ 400.0, AuthoredY }));
+		AddExec(Snapshot, Root, 0, Body);
+	};
+	AddSubsection(TEXT("EndPlay"), TEXT("EndBody"), EntryPointPriority::End, 0.0);
+	AddSubsection(TEXT("CustomB"), TEXT("CustomBBody"), EntryPointPriority::Event, 600.0);
+	AddSubsection(TEXT("Tick"), TEXT("TickBody"), EntryPointPriority::Tick, 1200.0);
+	AddSubsection(TEXT("CustomA"), TEXT("CustomABody"), EntryPointPriority::Event, 1800.0);
+	AddSubsection(TEXT("BeginPlay"), TEXT("BeginBody"), EntryPointPriority::BeginPlay, 2400.0);
+	return Snapshot;
+}
+
+/**
+ * R6: BeginPlay -> Call(Self, ValueA, ValueB). ValueA has its own pure input ValueA2. The widest
+ * provider is deliberately not the first, so a shared left edge is observable.
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeInputStackScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Call"), FVector2D{ 500.0, 0.0 }, FVector2D{ 256.0, 160.0 }, 1, 3));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("GetSelf"), FVector2D{ 300.0, 300.0 }, FVector2D{ 144.0, 64.0 }));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("ValueA"), FVector2D{ 300.0, -300.0 }, FVector2D{ 240.0, 80.0 }, 1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("ValueA2"), FVector2D{ 100.0, -300.0 }, FVector2D{ 128.0, 64.0 }));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("ValueB"), FVector2D{ 300.0, -100.0 }, FVector2D{ 112.0, 48.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Call"));
+	AddData(Snapshot, TEXT("GetSelf"), TEXT("Call"), 0);
+	AddData(Snapshot, TEXT("ValueA"), TEXT("Call"), 1);
+	AddData(Snapshot, TEXT("ValueB"), TEXT("Call"), 2);
+	AddData(Snapshot, TEXT("ValueA2"), TEXT("ValueA"), 0);
+	return Snapshot;
+}
+
+/**
+ /**
+  * R6 shared input: Shared feeds Early's second input and Late's first input. A provider placed by
+  * pin order alone sits beside Late, making its wire to the earlier column run backward.
+  */
+[[nodiscard]]
+inline FGraphSnapshot MakeSharedInputScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Early"), FVector2D{ 400.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Late"), FVector2D{ 900.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("Shared"), FVector2D{ 700.0, 300.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Early"));
+	AddExec(Snapshot, TEXT("Early"), 0, TEXT("Late"));
+	AddData(Snapshot, TEXT("Shared"), TEXT("Early"), 1);
+	AddData(Snapshot, TEXT("Shared"), TEXT("Late"), 0);
+	return Snapshot;
+}
+
+/** R7: BeginPlay -> Branch. True -> T1 -> T2 where T2 is tall; False -> F1 with a pure input.
+ * Without slices, F1 only clears T1 and sits beside the tall T2.
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeBranchSliceScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Branch"), FVector2D{ 300.0, 0.0 }, FVector2D{ 176.0, 96.0 }, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("T1"), FVector2D{ 600.0, 0.0 }, FVector2D{ 224.0, 96.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("T2"), FVector2D{ 900.0, 0.0 }, FVector2D{ 224.0, 448.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("F1"), FVector2D{ 600.0, 300.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("FInput"), FVector2D{ 400.0, 300.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Branch"));
+	AddExec(Snapshot, TEXT("Branch"), 0, TEXT("T1"));
+	AddExec(Snapshot, TEXT("T1"), 0, TEXT("T2"));
+	AddExec(Snapshot, TEXT("Branch"), 1, TEXT("F1"));
+	AddData(Snapshot, TEXT("FInput"), TEXT("F1"), 0);
+	return Snapshot;
+}
+
+/** R7 nesting: Sequence.Then0 -> Inner branch (True -> A1, False -> A2); Sequence.Then1 -> B1. */
+[[nodiscard]]
+inline FGraphSnapshot MakeNestedSliceScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Sequence"), FVector2D{ 300.0, 0.0 }, FVector2D{ 176.0, 112.0 }, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Inner"), FVector2D{ 600.0, 0.0 }, FVector2D{ 176.0, 96.0 }, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("A1"), FVector2D{ 900.0, 0.0 }, FVector2D{ 224.0, 288.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("A2"), FVector2D{ 900.0, 400.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("B1"), FVector2D{ 600.0, 300.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Sequence"));
+	AddExec(Snapshot, TEXT("Sequence"), 0, TEXT("Inner"));
+	AddExec(Snapshot, TEXT("Inner"), 0, TEXT("A1"));
+	AddExec(Snapshot, TEXT("Inner"), 1, TEXT("A2"));
+	AddExec(Snapshot, TEXT("Sequence"), 1, TEXT("B1"));
+	return Snapshot;
+}
+
+/** R7 ownership: both branches rejoin at Merge, which must stay in the primary slice. */
+[[nodiscard]]
+inline FGraphSnapshot MakeMergeScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Branch"), FVector2D{ 300.0, 0.0 }, FVector2D{ 176.0, 96.0 }, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("T1"), FVector2D{ 600.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("F1"), FVector2D{ 600.0, 300.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Merge"), FVector2D{ 900.0, 0.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Branch"));
+	AddExec(Snapshot, TEXT("Branch"), 0, TEXT("T1"));
+	AddExec(Snapshot, TEXT("Branch"), 1, TEXT("F1"));
+	AddExec(Snapshot, TEXT("T1"), 0, TEXT("Merge"));
+	AddExec(Snapshot, TEXT("F1"), 0, TEXT("Merge"));
+	return Snapshot;
+}
+
+/** R8: Sequence.Then0 -> A -> B -> C and Sequence.Then1 -> C, a long edge spanning A's and B's columns. */
+[[nodiscard]]
+inline FGraphSnapshot MakeLongEdgeScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Sequence"), FVector2D{ 300.0, 0.0 }, FVector2D{ 176.0, 112.0 }, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("A"), FVector2D{ 600.0, 0.0 }, FVector2D{ 288.0, 112.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("B"), FVector2D{ 1000.0, 0.0 }, FVector2D{ 208.0, 112.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("C"), FVector2D{ 1400.0, 0.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Sequence"));
+	AddExec(Snapshot, TEXT("Sequence"), 0, TEXT("A"));
+	AddExec(Snapshot, TEXT("A"), 0, TEXT("B"));
+	AddExec(Snapshot, TEXT("B"), 0, TEXT("C"));
+	AddExec(Snapshot, TEXT("Sequence"), 1, TEXT("C"));
+	return Snapshot;
+}
+
+/**
+ * R3 data flow, modelled on a widget create/remove pair: Create (third column of the first
+ * subsection) returns a value read by Close in the second subsection, whose value Use reads in
+ * the third. With a shared left edge both wires would run backward.
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeCrossSubsectionScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("CreateEvent"), EntryPointPriority::Event, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Prepare"), FVector2D{ 400.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeProducer(TEXT("Create"), FVector2D{ 800.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeRoot(TEXT("RemoveEvent"), EntryPointPriority::Event, FVector2D{ 0.0, 600.0 }));
+	Snapshot.Nodes.Add(MakeProducer(TEXT("Close"), FVector2D{ 400.0, 600.0 }, FVector2D{ 224.0, 112.0 }, 1));
+	Snapshot.Nodes.Add(MakeRoot(TEXT("UseEvent"), EntryPointPriority::Event, FVector2D{ 0.0, 1200.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Use"), FVector2D{ 400.0, 1200.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	AddExec(Snapshot, TEXT("CreateEvent"), 0, TEXT("Prepare"));
+	AddExec(Snapshot, TEXT("Prepare"), 0, TEXT("Create"));
+	AddExec(Snapshot, TEXT("RemoveEvent"), 0, TEXT("Close"));
+	AddExec(Snapshot, TEXT("UseEvent"), 0, TEXT("Use"));
+	AddValue(Snapshot, TEXT("Create"), TEXT("Close"), 0);
+	AddValue(Snapshot, TEXT("Close"), TEXT("Use"), 0);
+	return Snapshot;
+}
+
+/**
+ * R3 data loop: each subsection reads in its first column and produces in its second, and
+ * First.Give feeds Second.Take while Second.Give feeds First.Take. Both wires cannot run forward.
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeSubsectionLoopScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("First"), EntryPointPriority::Event, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("First.Take"), FVector2D{ 400.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeProducer(TEXT("First.Give"), FVector2D{ 800.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeRoot(TEXT("Second"), EntryPointPriority::Event, FVector2D{ 0.0, 600.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Second.Take"), FVector2D{ 400.0, 600.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeProducer(TEXT("Second.Give"), FVector2D{ 800.0, 600.0 }));
+	AddExec(Snapshot, TEXT("First"), 0, TEXT("First.Take"));
+	AddExec(Snapshot, TEXT("First.Take"), 0, TEXT("First.Give"));
+	AddExec(Snapshot, TEXT("Second"), 0, TEXT("Second.Take"));
+	AddExec(Snapshot, TEXT("Second.Take"), 0, TEXT("Second.Give"));
+	AddValue(Snapshot, TEXT("First.Give"), TEXT("Second.Take"), 0);
+	AddValue(Snapshot, TEXT("Second.Give"), TEXT("First.Take"), 0);
+	return Snapshot;
+}
+
+/** R3 data flow upward: BeginPlay's statement reads a value produced on Tick. */
+[[nodiscard]]
+inline FGraphSnapshot MakeUpwardDataScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Read"), FVector2D{ 400.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeRoot(TEXT("Tick"), EntryPointPriority::Tick, FVector2D{ 0.0, 600.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Step"), FVector2D{ 400.0, 600.0 }));
+	Snapshot.Nodes.Add(MakeProducer(TEXT("Produce"), FVector2D{ 800.0, 600.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Read"));
+	AddExec(Snapshot, TEXT("Tick"), 0, TEXT("Step"));
+	AddExec(Snapshot, TEXT("Step"), 0, TEXT("Produce"));
+	AddValue(Snapshot, TEXT("Produce"), TEXT("Read"), 0);
+	return Snapshot;
+}
+
+/** Every rule at once: two subsections, providers, a branch, and a long edge. */
+[[nodiscard]]
+inline FGraphSnapshot MakeKitchenSinkScenario()
+{
+	FGraphSnapshot Snapshot = MakeBranchSliceScenario();
+	const FGraphSnapshot Tick = MakeInputStackScenario();
+	for (FNodeSnapshot Node : Tick.Nodes)
+	{
+		Node.Key.Value = TEXT("Tick.") + Node.Key.Value;
+		Node.OriginalPosition.Y -= 2000.0;
+		if (Node.SubsectionPriority == EntryPointPriority::BeginPlay)
+		{
+			Node.SubsectionPriority = EntryPointPriority::Tick;
+		}
+		Snapshot.Nodes.Add(MoveTemp(Node));
+	}
+	for (FExecutionEdgeSnapshot Edge : Tick.ExecutionEdges)
+	{
+		Edge.Key.Value = TEXT("Tick.") + Edge.Key.Value;
+		Edge.Source.Node.Value = TEXT("Tick.") + Edge.Source.Node.Value;
+		Edge.Target.Node.Value = TEXT("Tick.") + Edge.Target.Node.Value;
+		Snapshot.ExecutionEdges.Add(MoveTemp(Edge));
+	}
+	for (FDataEdgeSnapshot Edge : Tick.DataEdges)
+	{
+		Edge.Key.Value = TEXT("Tick.") + Edge.Key.Value;
+		Edge.Source.Node.Value = TEXT("Tick.") + Edge.Source.Node.Value;
+		Edge.Target.Node.Value = TEXT("Tick.") + Edge.Target.Node.Value;
+		Snapshot.DataEdges.Add(MoveTemp(Edge));
+	}
+	return Snapshot;
+}
+} // namespace GraphFormatter::K2Layout::DocumentRulesTests
+
+#endif

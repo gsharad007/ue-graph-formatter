@@ -525,7 +525,24 @@ void FFormatter::Format(const bool bRouteWires, const bool bAllowDeferredK2)
 	auto SelectedNodes = GetSelectedNodes(CurrentEditor);
 	SelectedNodes = DoSelectionStrategy(CurrentGraph, SelectedNodes);
 	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
-	const GraphFormatter::FGraphFormattingStyle Style = GraphFormatter::FGraphFormattingStyle::Load(Settings);
+	const GraphFormatter::FGraphFormattingStyle Style =
+		GraphFormatter::FGraphFormattingStyle::LoadForGraph(Settings, *CurrentGraph);
+	if (Style.bDisableFormat)
+	{
+		UE_LOG(LogGraphFormatter, Log, TEXT("Formatting is disabled for this asset by %s."), *Style.SourcePath);
+		if (Settings.bShowLayoutNotifications)
+		{
+			ShowFormatterNotification(
+				FText::Format(
+					LOCTEXT("FormattingDisabled", "Formatting is disabled for this asset by {0}."),
+					FText::FromString(Style.SourcePath)
+				),
+				SNotificationItem::CS_None
+			);
+		}
+		PostCommand();
+		return;
+	}
 	const bool bEffectiveRouteWires = bRouteWires || Style.bRouteWiresOnFormat;
 	if (bAllowDeferredK2 && Settings.bEnableK2Formatter
 		&& GraphFormatter::K2::FK2GraphFormatter::CanFormat(*CurrentGraph, SelectedNodes))

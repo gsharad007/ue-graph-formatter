@@ -45,6 +45,29 @@ double SnapUp(const double Value, const double Grid)
 double SnapDown(const double Value, const double Grid)
 { return Grid > 0.0 ? FMath::FloorToDouble(Value / Grid) * Grid : Value; }
 
+/** Lexicographic order where a prefix sorts before its extensions. */
+[[nodiscard]]
+bool SliceKeyLess(const TArray<int32>& A, const TArray<int32>& B)
+{
+	const int32 Shared = FMath::Min(A.Num(), B.Num());
+	for (int32 Index = 0; Index < Shared; ++Index)
+	{
+		if (A[Index] != B[Index]) { return A[Index] < B[Index]; }
+	}
+	return A.Num() < B.Num();
+}
+
+[[nodiscard]]
+bool SliceKeyHasPrefix(const TArray<int32>& Key, const TArray<int32>& Prefix)
+{
+	if (Key.Num() < Prefix.Num()) { return false; }
+	for (int32 Index = 0; Index < Prefix.Num(); ++Index)
+	{
+		if (Key[Index] != Prefix[Index]) { return false; }
+	}
+	return true;
+}
+
 [[nodiscard]]
 double Median(TArray<double> Values)
 {
@@ -74,6 +97,10 @@ struct FNodeState
 	int32 Rank{ INDEX_NONE };
 	int32 Order{ INDEX_NONE };
 	int32 Vertex{ INDEX_NONE };
+	/** The consumer a pure provider was placed against; providers move with their consumer's slice. */
+	int32 ProviderAnchor{ INDEX_NONE };
+	/** Branch-slice path from the subsection root: one child index per branching ancestor. */
+	TArray<int32> SliceKey;
 	bool bPlaced{ false };
 };
 
@@ -170,6 +197,8 @@ struct FComponentState
 	int32 AnchorNode{ INDEX_NONE };
 	FVector2D AuthoredAnchor{ FVector2D::ZeroVector };
 	bool bHasAuthoredAnchor{ false };
+	TArray<int32> Roots;
+	int32 LifecyclePriority{ EntryPointPriority::Event };
 };
 
 enum class EProviderSide : uint8
@@ -211,7 +240,11 @@ private:
 	void OrderExecutionLayers();
 	void PlaceExecutionLayers();
 	void PlacePureDataNodes();
+	void PlaceDataNodesAndSlices();
+	void BuildSliceKeys();
+	void SeparateBranchSlices();
 	void PackComponents();
+	void ShiftSubsectionsForDataFlow();
 	void BuildResult();
 
 	void AddDiagnostic(EDiagnosticSeverity Severity, EDiagnosticCode Code, const FString& Subject, FString Message);
@@ -267,6 +300,14 @@ private:
 		const FNodeState& Node, double X, double DesiredY, EProviderSide ProviderSide, const TArray<FRect>& Obstacles
 	) const;
 	[[nodiscard]]
+	double FindStackedProviderY(const FNodeState& Node, double X, double OriginY, const TArray<FRect>& Obstacles) const;
+	[[nodiscard]]
+	double MeasureStackedInputCorridor(const FComponentState& Component, int32 Rank) const;
+	[[nodiscard]]
+	TArray<int32> ForwardExecutionChildren(int32 NodeIndex) const;
+	[[nodiscard]]
+	int32 ResolveSliceOwner(int32 NodeIndex) const;
+	[[nodiscard]]
 	FRect CalculateComponentBounds(const FComponentState& Component) const;
 	void OffsetComponent(FComponentState& Component, const FVector2D& Offset);
 
@@ -282,6 +323,10 @@ private:
 	bool IsHybridGrid() const;
 	[[nodiscard]]
 	bool IsPreserveMode() const;
+	[[nodiscard]]
+	bool UsesDocumentRule(bool bRule) const;
+	[[nodiscard]]
+	bool UsesBranchSlices() const;
 	[[nodiscard]]
 	bool AuthoredNodeLess(int32 A, int32 B) const;
 	[[nodiscard]]
@@ -334,6 +379,7 @@ void FLayoutBuilder::SanitizeSettings()
 	Settings.OrderingSweeps = FMath::Clamp(Settings.OrderingSweeps, 0, 64);
 	Settings.AdjacentSwapPasses = FMath::Clamp(Settings.AdjacentSwapPasses, 0, 32);
 	Settings.AdjacentSwapEvaluationBudget = FMath::Clamp(Settings.AdjacentSwapEvaluationBudget, 0, 100000);
+	Settings.BranchSliceGapCells = FMath::Clamp(Settings.BranchSliceGapCells, 0, 64);
 }
 
 bool FLayoutBuilder::IsGridEnabled() const { return Settings.GridPolicy != EGridPolicy::None; }
@@ -342,6 +388,10 @@ bool FLayoutBuilder::IsHybridGrid() const { return Settings.GridPolicy == EGridP
 
 bool FLayoutBuilder::IsPreserveMode() const
 { return Settings.LayoutMode == ELayoutMode::PreserveAuthored && bHasAuthoredLayout; }
+
+bool FLayoutBuilder::UsesDocumentRule(const bool bRule) const { return bRule && !IsPreserveMode(); }
+
+bool FLayoutBuilder::UsesBranchSlices() const { return UsesDocumentRule(Settings.BranchSliceGapCells > 0); }
 
 double FLayoutBuilder::LayoutCell() const { return Settings.LayoutCellSize; }
 
@@ -940,8 +990,22 @@ void FLayoutBuilder::BuildExecutionSubsectionComponents()
 			}
 			if (!bHasComponentInput) { Roots.Add(NodeIndex); }
 		}
-		Roots.Sort([this](const int32 A, const int32 B) { return AuthoredNodeLess(A, B); });
-		if (!Roots.IsEmpty()) { Component.AnchorNode = Roots[0]; }
+		const bool bLifecycleOrder = UsesDocumentRule(Settings.bOrderSubsectionsByLifecycle);
+		Roots.Sort(
+			[this, bLifecycleOrder](const int32 A, const int32 B)
+			{
+				const int32 LeftPriority = Nodes[A].Snapshot.SubsectionPriority;
+				const int32 RightPriority = Nodes[B].Snapshot.SubsectionPriority;
+				if (bLifecycleOrder && LeftPriority != RightPriority) { return LeftPriority < RightPriority; }
+				return AuthoredNodeLess(A, B);
+			}
+		);
+		Component.Roots = Roots;
+		if (!Roots.IsEmpty())
+		{
+			Component.AnchorNode = Roots[0];
+			Component.LifecyclePriority = Nodes[Roots[0]].Snapshot.SubsectionPriority;
+		}
 		else
 		{
 			Component.AnchorNode = Component.Nodes[0];
@@ -979,6 +1043,10 @@ void FLayoutBuilder::BuildExecutionSubsectionComponents()
 				const bool bLeftHasExecution = HasExecutionParticipant(Left);
 				const bool bRightHasExecution = HasExecutionParticipant(Right);
 				if (bLeftHasExecution != bRightHasExecution) { return bLeftHasExecution; }
+				if (Settings.bOrderSubsectionsByLifecycle && Left.LifecyclePriority != Right.LifecyclePriority)
+				{
+					return Left.LifecyclePriority < Right.LifecyclePriority;
+				}
 			}
 			if (Left.bHasAuthoredAnchor != Right.bHasAuthoredAnchor) { return Left.bHasAuthoredAnchor; }
 			if (Left.bHasAuthoredAnchor)
@@ -1724,6 +1792,14 @@ void FLayoutBuilder::SelectAlignmentBlocks(FComponentState& Component, TArray<FA
 									  || GetPort(Right.SourceNode, Right.SourcePort).Snapshot.bPreferredExecutionPort
 									  || GetPort(Right.TargetNode, Right.TargetPort).Snapshot.bPreferredExecutionPort;
 			if (bLeftPreferred != bRightPreferred) { return bLeftPreferred; }
+			if (UsesBranchSlices())
+			{
+				// A rejoining node stays straight with the earliest slice that reaches it.
+				const TArray<int32>& LeftKey = Nodes[Left.SourceNode].SliceKey;
+				const TArray<int32>& RightKey = Nodes[Right.SourceNode].SliceKey;
+				if (SliceKeyLess(LeftKey, RightKey)) { return true; }
+				if (SliceKeyLess(RightKey, LeftKey)) { return false; }
+			}
 			if (Left.EffectiveBranchOrder != Right.EffectiveBranchOrder)
 			{
 				return Left.EffectiveBranchOrder < Right.EffectiveBranchOrder;
@@ -1758,6 +1834,30 @@ void FLayoutBuilder::SelectAlignmentBlocks(FComponentState& Component, TArray<FA
 					SelectedOutgoing[Source] = SegmentIndex;
 					SelectedIncoming[Target] = SegmentIndex;
 					break;
+				}
+			}
+		}
+	}
+	if (UsesDocumentRule(Settings.bColumnEdgeRouteWaypoints))
+	{
+		// A long edge whose endpoints are claimed by straighter edges still keeps its virtual run on
+		// one lane, so its column-edge reroutes form a single horizontal channel.
+		for (const int32 EdgeIndex : CandidateEdges)
+		{
+			const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
+			for (int32 ChainIndex = 1; ChainIndex + 2 < Edge.Chain.Num(); ++ChainIndex)
+			{
+				const int32 Source = Edge.Chain[ChainIndex];
+				const int32 Target = Edge.Chain[ChainIndex + 1];
+				if (SelectedOutgoing[Source] != INDEX_NONE || SelectedIncoming[Target] != INDEX_NONE) { continue; }
+				for (const int32 SegmentIndex : Vertices[Source].OutSegments)
+				{
+					if (Segments[SegmentIndex].TargetVertex == Target)
+					{
+						SelectedOutgoing[Source] = SegmentIndex;
+						SelectedIncoming[Target] = SegmentIndex;
+						break;
+					}
 				}
 			}
 		}
@@ -1931,6 +2031,45 @@ double FLayoutBuilder::MeasurePureInputCorridor(const int32 NodeIndex, TSet<int3
 	return Width;
 }
 
+double FLayoutBuilder::MeasureStackedInputCorridor(const FComponentState& Component, const int32 Rank) const
+{
+	// Providers are placed one column per provider depth, each as wide as its widest member and
+	// snapped down to the cell grid. Rounding every depth up to whole cells keeps the left-most
+	// column at least the configured gap clear of the previous execution column.
+	const double ProviderGap = FMath::Max(Settings.PureNodeHorizontalSpacing, LayoutCell());
+	TArray<int32> Level;
+	for (const int32 VertexIndex : Component.Layers[Rank])
+	{
+		if (!Vertices[VertexIndex].bVirtual) { Level.Add(Vertices[VertexIndex].Node); }
+	}
+	TSet<int32> Visited;
+	double Corridor = 0.0;
+	while (!Level.IsEmpty())
+	{
+		TArray<int32> Next;
+		double Widest = 0.0;
+		for (const int32 Consumer : Level)
+		{
+			for (const int32 EdgeIndex : Nodes[Consumer].DataIn)
+			{
+				const int32 ProviderIndex = DataEdges[EdgeIndex].SourceNode;
+				const FNodeState& Provider = Nodes[ProviderIndex];
+				if (Provider.Component != Nodes[Consumer].Component || IsExecutionParticipant(Provider)
+					|| Visited.Contains(ProviderIndex))
+				{
+					continue;
+				}
+				Visited.Add(ProviderIndex);
+				Next.Add(ProviderIndex);
+				Widest = FMath::Max(Widest, Provider.Snapshot.Size.X);
+			}
+		}
+		if (!Next.IsEmpty()) { Corridor += SnapUp(Widest + ProviderGap, LayoutCell()); }
+		Level = MoveTemp(Next);
+	}
+	return Corridor;
+}
+
 void FLayoutBuilder::PositionRankColumns(FComponentState& Component)
 {
 	TArray<double> RankWidths;
@@ -1958,6 +2097,10 @@ void FLayoutBuilder::PositionRankColumns(FComponentState& Component)
 					AuthoredRankPositions[Rank].Add(Vertex.OriginalPosition.X);
 				}
 			}
+		}
+		if (UsesDocumentRule(Settings.bStackInputsFromConsumerTop))
+		{
+			RankInputCorridors[Rank] = MeasureStackedInputCorridor(Component, Rank);
 		}
 	}
 	double X = 0.0;
@@ -2206,6 +2349,25 @@ double FLayoutBuilder::FindCollisionFreeProviderY(
 	return IsGridEnabled() ? (bAbove ? SnapDown(Extreme, PlacementGrid) : SnapUp(Extreme, PlacementGrid)) : Extreme;
 }
 
+double FLayoutBuilder::FindStackedProviderY(
+	const FNodeState& Node, const double X, const double OriginY, const TArray<FRect>& Obstacles
+) const
+{
+	// Rows are whole cells below the consumer's top, so every input in a stack shares the
+	// consumer's vertical rhythm even when execution-pin alignment leaves the consumer off-grid.
+	// Each collision moves the candidate strictly past one obstacle, so this terminates.
+	double Y = OriginY;
+	for (int32 Attempt = 0; Attempt <= Obstacles.Num(); ++Attempt)
+	{
+		const FRect Candidate{ X, Y, X + Node.Snapshot.Size.X, Y + Node.Snapshot.Size.Y };
+		const FRect* Blocking = Obstacles.FindByPredicate([&Candidate](const FRect& Obstacle)
+														  { return RectsOverlap(Candidate, Obstacle); });
+		if (Blocking == nullptr) { return Y; }
+		Y = OriginY + SnapUp(Blocking->Bottom - OriginY, LayoutCell());
+	}
+	return Y;
+}
+
 void FLayoutBuilder::PlacePureNode(
 	const int32 NodeIndex,
 	const TArray<int32>& PlacedTargets,
@@ -2254,18 +2416,52 @@ void FLayoutBuilder::PlacePureNode(
 		if (bHasMinimumX) { DesiredX = SnapUp(FMath::Max(DesiredX, MinimumX), LayoutCell()); }
 	}
 	double DesiredY = Median(MoveTemp(DesiredPinYs));
+	const bool bStackFromTop = UsesDocumentRule(Settings.bStackInputsFromConsumerTop) && PrimaryTarget != INDEX_NONE;
 	if (PrimaryTarget != INDEX_NONE)
 	{
 		const FNodeState& Target = Nodes[PrimaryTarget];
 		const double VerticalGap = FMath::Max(Settings.PureNodeVerticalSpacing, LayoutCell());
-		if (ProviderSide == EProviderSide::Above) { DesiredY = Target.Position.Y - VerticalGap - Node.Snapshot.Size.Y; }
+		if (bStackFromTop)
+		{
+			// Every wire entering an execution node crosses this provider column at its pin row, so
+			// the stack begins on the first whole cell below the node's lowest wired input pin.
+			// Nested providers feed a pure node, whose rows only their own wires use.
+			double WiredBandBottom = 0.0;
+			bool bHasWiredPin = false;
+			if (IsExecutionParticipant(Target))
+			{
+				const auto Consider = [this, &Target, &WiredBandBottom, &bHasWiredPin](const int32 PortIndex)
+				{
+					const double PinY = Target.Ports[PortIndex].Snapshot.Offset.Y;
+					WiredBandBottom = bHasWiredPin ? FMath::Max(WiredBandBottom, PinY) : PinY;
+					bHasWiredPin = true;
+				};
+				for (const int32 EdgeIndex : Target.ExecutionIn)
+				{
+					Consider(ExecutionEdges[EdgeIndex].TargetPort);
+				}
+				for (const int32 EdgeIndex : Target.DataIn)
+				{
+					Consider(DataEdges[EdgeIndex].TargetPort);
+				}
+			}
+			DesiredY = Target.Position.Y
+					 + (bHasWiredPin ? SnapUp(WiredBandBottom + FMath::Max(GridY(), 1.0), LayoutCell()) : 0.0);
+		}
+		else if (ProviderSide == EProviderSide::Above)
+		{
+			DesiredY = Target.Position.Y - VerticalGap - Node.Snapshot.Size.Y;
+		}
 		else
 		{
 			DesiredY = Target.Position.Y + Target.Snapshot.Size.Y + VerticalGap;
 		}
 	}
-	const double PositionY = FindCollisionFreeProviderY(Node, DesiredX, DesiredY, ProviderSide, Obstacles);
+	const double PositionY = bStackFromTop
+							   ? FindStackedProviderY(Node, DesiredX, DesiredY, Obstacles)
+							   : FindCollisionFreeProviderY(Node, DesiredX, DesiredY, ProviderSide, Obstacles);
 	Node.Position = FVector2D{ DesiredX, PositionY };
+	Node.ProviderAnchor = PrimaryTarget;
 	Node.bPlaced = true;
 	const double VerticalClearance = FMath::Max(Settings.CollisionClearance, Settings.PureNodeVerticalSpacing);
 	Obstacles.Add(MakeNodeObstacle(Node, Settings.CollisionClearance, VerticalClearance));
@@ -2295,9 +2491,22 @@ void FLayoutBuilder::PlacePureWave(FComponentState& Component, TArray<int32>& Re
 			{
 				Candidate.Targets.AddUnique(Edge.TargetNode);
 				const int32 PortOrder = GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.SemanticOrder;
-				if (Candidate.PrimaryTarget == INDEX_NONE || PortOrder < Candidate.TargetPortOrder
-					|| (PortOrder == Candidate.TargetPortOrder
-						&& AuthoredNodeLess(Edge.TargetNode, Candidate.PrimaryTarget)))
+				// A shared input sits before its leftmost consumer so none of its wires run backward.
+				const bool bLeftmostFirst =
+					UsesDocumentRule(Settings.bStackInputsFromConsumerTop) && Candidate.PrimaryTarget != INDEX_NONE
+					&& !FMath::IsNearlyEqual(Nodes[Edge.TargetNode].Position.X, Nodes[Candidate.PrimaryTarget].Position.X);
+				if (bLeftmostFirst)
+				{
+					if (Nodes[Edge.TargetNode].Position.X < Nodes[Candidate.PrimaryTarget].Position.X)
+					{
+						Candidate.PrimaryTarget = Edge.TargetNode;
+						Candidate.TargetPortOrder = PortOrder;
+					}
+				}
+				else if (
+					Candidate.PrimaryTarget == INDEX_NONE || PortOrder < Candidate.TargetPortOrder
+					|| (PortOrder == Candidate.TargetPortOrder && AuthoredNodeLess(Edge.TargetNode, Candidate.PrimaryTarget))
+				)
 				{
 					Candidate.PrimaryTarget = Edge.TargetNode;
 					Candidate.TargetPortOrder = PortOrder;
@@ -2320,6 +2529,10 @@ void FLayoutBuilder::PlacePureWave(FComponentState& Component, TArray<int32>& Re
 				const double ProviderCenter = Provider.Snapshot.OriginalPosition.Y + Provider.Snapshot.Size.Y * 0.5;
 				const double TargetCenter = PrimaryTarget.Snapshot.OriginalPosition.Y + PrimaryTarget.Snapshot.Size.Y * 0.5;
 				Candidate.ProviderSide = ProviderCenter <= TargetCenter ? EProviderSide::Above : EProviderSide::Below;
+			}
+			else if (UsesDocumentRule(Settings.bStackInputsFromConsumerTop))
+			{
+				Candidate.ProviderSide = EProviderSide::Below;
 			}
 			else
 			{
@@ -2492,6 +2705,240 @@ void FLayoutBuilder::PlacePureDataNodes()
 	}
 }
 
+TArray<int32> FLayoutBuilder::ForwardExecutionChildren(const int32 NodeIndex) const
+{
+	TArray<int32> Children;
+	for (const int32 EdgeIndex : Nodes[NodeIndex].ExecutionOut)
+	{
+		const int32 Target = ExecutionEdges[EdgeIndex].TargetNode;
+		if (Nodes[Target].Component == Nodes[NodeIndex].Component && Nodes[Target].Rank > Nodes[NodeIndex].Rank)
+		{
+			Children.AddUnique(Target);
+		}
+	}
+	return Children;
+}
+
+void FLayoutBuilder::BuildSliceKeys()
+{
+	if (!UsesBranchSlices()) { return; }
+	// Every root and every output of a branching node opens a slice. Ranks only increase along
+	// forward edges, so visiting by rank sees all of a node's offers before it passes its own key
+	// on; a node reachable from several slices keeps the earliest one.
+	for (const FComponentState& Component : Components)
+	{
+		TArray<int32> ExecutionNodes;
+		for (const int32 NodeIndex : Component.Nodes)
+		{
+			if (IsExecutionParticipant(Nodes[NodeIndex])) { ExecutionNodes.Add(NodeIndex); }
+		}
+		ExecutionNodes.Sort(
+			[this](const int32 A, const int32 B)
+			{
+				if (Nodes[A].Rank != Nodes[B].Rank) { return Nodes[A].Rank < Nodes[B].Rank; }
+				return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
+			}
+		);
+		TSet<int32> Assigned;
+		const auto Offer = [this, &Assigned](const int32 NodeIndex, TArray<int32> Key)
+		{
+			FNodeState& Node = Nodes[NodeIndex];
+			if (!Assigned.Contains(NodeIndex) || SliceKeyLess(Key, Node.SliceKey))
+			{
+				Node.SliceKey = MoveTemp(Key);
+				Assigned.Add(NodeIndex);
+			}
+		};
+		for (int32 RootIndex = 0; RootIndex < Component.Roots.Num(); ++RootIndex)
+		{
+			Offer(Component.Roots[RootIndex], TArray<int32>{ RootIndex });
+		}
+		for (const int32 NodeIndex : ExecutionNodes)
+		{
+			if (!Assigned.Contains(NodeIndex)) { Offer(NodeIndex, TArray<int32>{ 0 }); }
+			const TArray<int32> Key = Nodes[NodeIndex].SliceKey;
+			const TArray<int32> Children = ForwardExecutionChildren(NodeIndex);
+			for (int32 ChildIndex = 0; ChildIndex < Children.Num(); ++ChildIndex)
+			{
+				TArray<int32> ChildKey = Key;
+				if (Children.Num() > 1) { ChildKey.Add(ChildIndex); }
+				Offer(Children[ChildIndex], MoveTemp(ChildKey));
+			}
+		}
+	}
+}
+
+int32 FLayoutBuilder::ResolveSliceOwner(const int32 NodeIndex) const
+{
+	int32 Current = NodeIndex;
+	for (int32 Step = 0; Step < Nodes.Num() && Current != INDEX_NONE; ++Step)
+	{
+		if (IsExecutionParticipant(Nodes[Current])) { return Current; }
+		Current = Nodes[Current].ProviderAnchor;
+	}
+	return INDEX_NONE;
+}
+
+void FLayoutBuilder::SeparateBranchSlices()
+{
+	if (!UsesBranchSlices()) { return; }
+	const double Gap = LayoutCell() * static_cast<double>(Settings.BranchSliceGapCells);
+	struct FMember
+	{
+		int32 Node{ INDEX_NONE };
+		int32 Vertex{ INDEX_NONE };
+		TArray<int32> Key;
+	};
+	for (const FComponentState& Component : Components)
+	{
+		if (Component.Roots.IsEmpty()) { continue; }
+		TArray<FMember> Members;
+		for (const int32 NodeIndex : Component.Nodes)
+		{
+			const FNodeState& Node = Nodes[NodeIndex];
+			if (IsExecutionParticipant(Node))
+			{
+				Members.Add(FMember{ NodeIndex, INDEX_NONE, Node.SliceKey });
+				continue;
+			}
+			if (!Node.bPlaced) { continue; }
+			const int32 Owner = ResolveSliceOwner(NodeIndex);
+			Members.Add(FMember{ NodeIndex, INDEX_NONE, Owner != INDEX_NONE ? Nodes[Owner].SliceKey : TArray<int32>{ 0 } });
+		}
+		for (const FExecutionEdgeState& Edge : ExecutionEdges)
+		{
+			if (Nodes[Edge.SourceNode].Component != Nodes[Component.Nodes[0]].Component) { continue; }
+			const TArray<int32>& SourceKey = Nodes[Edge.SourceNode].SliceKey;
+			const TArray<int32>& TargetKey = Nodes[Edge.TargetNode].SliceKey;
+			const TArray<int32>& Key = SliceKeyHasPrefix(TargetKey, SourceKey) ? TargetKey : SourceKey;
+			for (int32 ChainIndex = 1; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
+			{
+				Members.Add(FMember{ INDEX_NONE, Edge.Chain[ChainIndex], Key });
+			}
+		}
+
+		// Every distinct parent prefix with two or more child slices is a branching level.
+		// Deepest levels go first so outer levels move already-separated inner slices rigidly.
+		TArray<TArray<int32>> Prefixes;
+		for (const FMember& Member : Members)
+		{
+			for (int32 Length = 0; Length < Member.Key.Num(); ++Length)
+			{
+				TArray<int32> Prefix(Member.Key.GetData(), Length);
+				if (!Prefixes.Contains(Prefix)) { Prefixes.Add(MoveTemp(Prefix)); }
+			}
+		}
+		Prefixes.Sort([](const TArray<int32>& A, const TArray<int32>& B)
+					  { return A.Num() != B.Num() ? A.Num() > B.Num() : SliceKeyLess(A, B); });
+
+		const auto MemberRect = [this](const FMember& Member)
+		{
+			if (Member.Node != INDEX_NONE)
+			{
+				const FNodeState& Node = Nodes[Member.Node];
+				return FRect{ Node.Position.X,
+							  Node.Position.Y,
+							  Node.Position.X + Node.Snapshot.Size.X,
+							  Node.Position.Y + Node.Snapshot.Size.Y };
+			}
+			const FVector2D& Position = Vertices[Member.Vertex].Position;
+			return FRect{ Position.X, Position.Y, Position.X, Position.Y };
+		};
+		for (const TArray<int32>& Prefix : Prefixes)
+		{
+			const int32 Depth = Prefix.Num();
+			TArray<int32> ChildIndices;
+			for (const FMember& Member : Members)
+			{
+				if (Member.Key.Num() > Depth && SliceKeyHasPrefix(Member.Key, Prefix))
+				{
+					ChildIndices.AddUnique(Member.Key[Depth]);
+				}
+			}
+			if (ChildIndices.Num() < 2) { continue; }
+			ChildIndices.Sort();
+			for (int32 SlotIndex = 1; SlotIndex < ChildIndices.Num(); ++SlotIndex)
+			{
+				const int32 Child = ChildIndices[SlotIndex];
+				bool bHasPrevious = false;
+				double PreviousBottom = 0.0;
+				bool bHasSlice = false;
+				double SliceTop = 0.0;
+				for (const FMember& Member : Members)
+				{
+					if (!SliceKeyHasPrefix(Member.Key, Prefix)) { continue; }
+					const FRect Rect = MemberRect(Member);
+					if (Member.Key.Num() == Depth || Member.Key[Depth] < Child)
+					{
+						PreviousBottom = bHasPrevious ? FMath::Max(PreviousBottom, Rect.Bottom) : Rect.Bottom;
+						bHasPrevious = true;
+					}
+					else if (Member.Key[Depth] == Child)
+					{
+						SliceTop = bHasSlice ? FMath::Min(SliceTop, Rect.Top) : Rect.Top;
+						bHasSlice = true;
+					}
+				}
+				if (!bHasPrevious || !bHasSlice) { continue; }
+				const double TargetTop =
+					FMath::Max(SnapUp(PreviousBottom + Gap, LayoutCell()), SnapUp(SliceTop, LayoutCell()));
+				const double Delta = TargetTop - SliceTop;
+				if (Delta <= 0.0) { continue; }
+				for (const FMember& Member : Members)
+				{
+					if (Member.Key.Num() <= Depth || Member.Key[Depth] != Child || !SliceKeyHasPrefix(Member.Key, Prefix))
+					{
+						continue;
+					}
+					if (Member.Node != INDEX_NONE)
+					{
+						Nodes[Member.Node].Position.Y += Delta;
+						if (Nodes[Member.Node].Vertex != INDEX_NONE)
+						{
+							Vertices[Nodes[Member.Node].Vertex].Position.Y += Delta;
+						}
+					}
+					else
+					{
+						Vertices[Member.Vertex].Position.Y += Delta;
+					}
+				}
+			}
+		}
+	}
+}
+
+void FLayoutBuilder::PlaceDataNodesAndSlices()
+{
+	PlacePureDataNodes();
+	if (!UsesBranchSlices()) { return; }
+	// Slices move providers with their consumers, but a stack displaced by a neighbouring lane
+	// keeps that displacement. Re-place every provider against the separated slices, then
+	// separate once more for any stack that grew.
+	SeparateBranchSlices();
+	for (FNodeState& Node : Nodes)
+	{
+		if (Node.Snapshot.bIsPure && !IsExecutionParticipant(Node))
+		{
+			Node.bPlaced = false;
+			Node.ProviderAnchor = INDEX_NONE;
+		}
+	}
+	const int32 FirstRepeatedDiagnostic = Plan.Diagnostics.Num();
+	PlacePureDataNodes();
+	for (int32 Index = Plan.Diagnostics.Num() - 1; Index >= FirstRepeatedDiagnostic; --Index)
+	{
+		bool bDuplicate = false;
+		for (int32 Earlier = 0; Earlier < FirstRepeatedDiagnostic && !bDuplicate; ++Earlier)
+		{
+			bDuplicate = Plan.Diagnostics[Earlier].Code == Plan.Diagnostics[Index].Code
+					  && StableEqual(Plan.Diagnostics[Earlier].SubjectKey, Plan.Diagnostics[Index].SubjectKey);
+		}
+		if (bDuplicate) { Plan.Diagnostics.RemoveAt(Index, 1, EAllowShrinking::No); }
+	}
+	SeparateBranchSlices();
+}
+
 FRect FLayoutBuilder::CalculateComponentBounds(const FComponentState& Component) const
 {
 	FRect Bounds;
@@ -2591,6 +3038,21 @@ void FLayoutBuilder::PackComponents()
 	const double BandGap = SnapUp(FMath::Max(Settings.ComponentSpacing.Y, LayoutCell()), LayoutCell());
 	double PreviousBandBottom = 0.0;
 	bool bHasPreviousBand = false;
+	if (Settings.bAlignSubsectionBoundsToCell)
+	{
+		// Each complete subsection, providers included, starts on the document's left edge and on
+		// a whole cell at least one gutter below the previous slice; the first starts at (0, 0).
+		for (FComponentState& Component : Components)
+		{
+			const FRect Bounds = CalculateComponentBounds(Component);
+			const double Top = bHasPreviousBand ? SnapUp(PreviousBandBottom + BandGap, LayoutCell()) : 0.0;
+			const FVector2D Offset{ -Bounds.Left, Top - Bounds.Top };
+			OffsetComponent(Component, Offset);
+			PreviousBandBottom = Bounds.Bottom + Offset.Y;
+			bHasPreviousBand = true;
+		}
+		return;
+	}
 	for (FComponentState& Component : Components)
 	{
 		const FRect Bounds = CalculateComponentBounds(Component);
@@ -2606,6 +3068,117 @@ void FLayoutBuilder::PackComponents()
 	}
 }
 
+void FLayoutBuilder::ShiftSubsectionsForDataFlow()
+{
+	if (!UsesDocumentRule(Settings.bShiftSubsectionsForDataFlow) || Components.Num() < 2) { return; }
+	const int32 Count = Components.Num();
+	struct FRequirement
+	{
+		int32 Source{ INDEX_NONE };
+		int32 Target{ INDEX_NONE };
+		double Distance{ 0.0 };
+		int32 SourceNode{ INDEX_NONE };
+		int32 TargetNode{ INDEX_NONE };
+	};
+	TArray<FRequirement> Requirements;
+	TArray<TArray<int32>> Successors;
+	Successors.SetNum(Count);
+	for (const FDataEdgeState& Edge : DataEdges)
+	{
+		const FNodeState& Source = Nodes[Edge.SourceNode];
+		const FNodeState& Target = Nodes[Edge.TargetNode];
+		if (!Components.IsValidIndex(Source.Component) || !Components.IsValidIndex(Target.Component)
+			|| Source.Component == Target.Component)
+		{
+			continue;
+		}
+		Requirements.Add(
+			FRequirement{
+				Source.Component,
+				Target.Component,
+				Source.Position.X + Source.Snapshot.Size.X + LayoutCell() - Target.Position.X,
+				Edge.SourceNode,
+				Edge.TargetNode,
+			}
+		);
+		Successors[Source.Component].AddUnique(Target.Component);
+	}
+	if (Requirements.IsEmpty()) { return; }
+
+	TArray<TBitArray<>> Reaches;
+	Reaches.SetNum(Count);
+	for (int32 Start = 0; Start < Count; ++Start)
+	{
+		Reaches[Start].Init(false, Count);
+		TArray<int32> Pending = Successors[Start];
+		while (!Pending.IsEmpty())
+		{
+			const int32 Next = Pending.Pop(EAllowShrinking::No);
+			if (Reaches[Start][Next]) { continue; }
+			Reaches[Start][Next] = true;
+			Pending.Append(Successors[Next]);
+		}
+	}
+	// A wire between subsections that reach each other closes a loop when it points up the page;
+	// dropping exactly those leaves an acyclic set, so longest-path relaxation settles in Count passes.
+	TArray<double> Shifts;
+	Shifts.Init(0.0, Count);
+	TArray<const FRequirement*> Binding;
+	Binding.Init(nullptr, Count);
+	for (int32 Pass = 0; Pass < Count; ++Pass)
+	{
+		bool bChanged = false;
+		for (const FRequirement& Requirement : Requirements)
+		{
+			if (Requirement.Source > Requirement.Target && Reaches[Requirement.Target][Requirement.Source])
+			{
+				continue;
+			}
+			const double Required = SnapUp(Shifts[Requirement.Source] + Requirement.Distance, LayoutCell());
+			if (Required > Shifts[Requirement.Target] + UE_DOUBLE_KINDA_SMALL_NUMBER)
+			{
+				Shifts[Requirement.Target] = Required;
+				Binding[Requirement.Target] = &Requirement;
+				bChanged = true;
+			}
+		}
+		if (!bChanged) { break; }
+	}
+	for (int32 ComponentIndex = 0; ComponentIndex < Count; ++ComponentIndex)
+	{
+		if (Shifts[ComponentIndex] <= 0.0) { continue; }
+		FComponentState& Component = Components[ComponentIndex];
+		if (const FRequirement* Reason = Binding[ComponentIndex])
+		{
+			const FString& Root = Component.AnchorNode != INDEX_NONE ? Nodes[Component.AnchorNode].Snapshot.Key.Value
+																	 : Component.StableKey;
+			AddDiagnostic(
+				EDiagnosticSeverity::Information,
+				EDiagnosticCode::SubsectionShiftedForDataFlow,
+				Root,
+				FString::Printf(
+					TEXT("Data-flow shift: subsection %d (%s) moved right %.0f so '%s' reads '%s' from subsection %d forward."),
+					ComponentIndex,
+					*Root,
+					Shifts[ComponentIndex],
+					*Nodes[Reason->TargetNode].Snapshot.Key.Value,
+					*Nodes[Reason->SourceNode].Snapshot.Key.Value,
+					Reason->Source
+				)
+			);
+		}
+		for (const int32 NodeIndex : Component.Nodes)
+		{
+			Nodes[NodeIndex].Position.X += Shifts[ComponentIndex];
+		}
+		for (const int32 VertexIndex : Component.Vertices)
+		{
+			Vertices[VertexIndex].Position.X += Shifts[ComponentIndex];
+		}
+		Component.PackedOffset.X += Shifts[ComponentIndex];
+	}
+}
+
 void FLayoutBuilder::BuildResult()
 {
 	for (const FNodeState& Node : Nodes)
@@ -2616,13 +3189,54 @@ void FLayoutBuilder::BuildResult()
 			Plan.Statistics.TotalNodeDisplacement += (Node.Position - Node.Snapshot.OriginalPosition).Size();
 		}
 	}
+	const bool bColumnEdges = UsesDocumentRule(Settings.bColumnEdgeRouteWaypoints);
+	if (bColumnEdges)
+	{
+		for (int32 ComponentIndex = 0; ComponentIndex < Components.Num(); ++ComponentIndex)
+		{
+			const FComponentState& Component = Components[ComponentIndex];
+			for (int32 Rank = 0; Rank < Component.Layers.Num(); ++Rank)
+			{
+				FPlannedColumn Column;
+				Column.ComponentIndex = ComponentIndex;
+				Column.Rank = Rank;
+				bool bHasNode = false;
+				for (const int32 VertexIndex : Component.Layers[Rank])
+				{
+					const FVertexState& Vertex = Vertices[VertexIndex];
+					if (Vertex.bVirtual) { continue; }
+					Column.Left = bHasNode ? FMath::Min(Column.Left, Vertex.Position.X) : Vertex.Position.X;
+					Column.Right = bHasNode ? FMath::Max(Column.Right, Vertex.Position.X + Vertex.Size.X)
+											: Vertex.Position.X + Vertex.Size.X;
+					bHasNode = true;
+				}
+				if (bHasNode) { Plan.Columns.Add(Column); }
+			}
+		}
+	}
 	for (const FExecutionEdgeState& Edge : ExecutionEdges)
 	{
 		FPlannedEdgeRoute Route;
 		Route.Edge = Edge.Snapshot.Key;
 		for (int32 ChainIndex = 1; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
 		{
-			Route.Waypoints.Add(Vertices[Edge.Chain[ChainIndex]].Position);
+			const FVertexState& Virtual = Vertices[Edge.Chain[ChainIndex]];
+			Route.Waypoints.Add(Virtual.Position);
+			if (!bColumnEdges) { continue; }
+			// The first waypoint already sits on the spanned column's input edge; add its output
+			// edge so a reroute frames every node the wire passes.
+			double ColumnWidth = 0.0;
+			for (const int32 VertexIndex : Components[Virtual.Component].Layers[Virtual.Rank])
+			{
+				if (!Vertices[VertexIndex].bVirtual)
+				{
+					ColumnWidth = FMath::Max(ColumnWidth, Vertices[VertexIndex].Size.X);
+				}
+			}
+			if (ColumnWidth > 0.0)
+			{
+				Route.Waypoints.Add(FVector2D{ Virtual.Position.X + ColumnWidth, Virtual.Position.Y });
+			}
 		}
 		if (!Route.Waypoints.IsEmpty()) { Plan.ExecutionRoutes.Add(MoveTemp(Route)); }
 	}
@@ -2655,10 +3269,12 @@ FLayoutPlan FLayoutBuilder::Build()
 	RankExecutionSccs();
 	BuildExecutionVertices();
 	BuildBranchConstraints();
+	BuildSliceKeys();
 	OrderExecutionLayers();
 	PlaceExecutionLayers();
-	PlacePureDataNodes();
+	PlaceDataNodesAndSlices();
 	PackComponents();
+	ShiftSubsectionsForDataFlow();
 	BuildResult();
 	return MoveTemp(Plan);
 }
@@ -2672,6 +3288,39 @@ double ResolveMajorGridAlignedCellSize(const double RequestedCellSize, const dou
 	const double SafeRequestedCellSize = FMath::IsFinite(RequestedCellSize) ? FMath::Max(1.0, RequestedCellSize)
 																			: SafeFineGridSize * SafeRulePeriod;
 	return Private::SnapUp(SafeRequestedCellSize, SafeFineGridSize * SafeRulePeriod);
+}
+
+int32 ResolveEntryPointPriority(const EEntryPointKind Kind, const FStringView MemberName)
+{
+	if (Kind == EEntryPointKind::FunctionEntry) { return EntryPointPriority::FunctionEntry; }
+	if (Kind != EEntryPointKind::OverrideEvent) { return EntryPointPriority::Event; }
+
+	// Native BlueprintImplementableEvent names (AActor, UActorComponent, UUserWidget, UAnimInstance),
+	// listed in runtime order within each band. Member names are FNames, so matching ignores case.
+	struct FLifecycleEvent
+	{
+		const TCHAR* Name;
+		int32 Priority;
+	};
+	static constexpr FLifecycleEvent LifecycleEvents[] = {
+		{ TEXT("OnInitialized"),                EntryPointPriority::Initialize      },
+		{ TEXT("BlueprintInitializeAnimation"), EntryPointPriority::Initialize + 1  },
+		{ TEXT("PreConstruct"),                 EntryPointPriority::Initialize + 10 },
+		{ TEXT("Construct"),                    EntryPointPriority::Initialize + 20 },
+		{ TEXT("ReceiveBeginPlay"),             EntryPointPriority::BeginPlay       },
+		{ TEXT("BlueprintBeginPlay"),           EntryPointPriority::BeginPlay       },
+		{ TEXT("ReceiveTick"),                  EntryPointPriority::Tick            },
+		{ TEXT("Tick"),						 EntryPointPriority::Tick            },
+		{ TEXT("BlueprintUpdateAnimation"),     EntryPointPriority::Tick            },
+		{ TEXT("ReceiveEndPlay"),               EntryPointPriority::End             },
+		{ TEXT("Destruct"),                     EntryPointPriority::End + 10        },
+		{ TEXT("ReceiveDestroyed"),             EntryPointPriority::End + 20        },
+	};
+	for (const FLifecycleEvent& Event : LifecycleEvents)
+	{
+		if (MemberName.Equals(Event.Name, ESearchCase::IgnoreCase)) { return Event.Priority; }
+	}
+	return EntryPointPriority::Event;
 }
 
 FLayoutPlan BuildLayout(const FGraphSnapshot& Snapshot, const FLayoutSettings& Settings)

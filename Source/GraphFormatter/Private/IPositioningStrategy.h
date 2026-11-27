@@ -13,14 +13,15 @@ class FFormatterNode;
 class IPositioningStrategy
 {
 protected:
-    FBox2D TotalBound = FBox2D(ForceInit);
-    TArray<TArray<FFormatterNode*>> LayeredNodes;
-public:
-    explicit IPositioningStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes)
-        : LayeredNodes(InLayeredNodes)
-    {
-    }
+	FBox2D TotalBound = FBox2D(ForceInit);
+	TArray<TArray<FFormatterNode*>> LayeredNodes;
 
-    virtual ~IPositioningStrategy() = default;
-    FBox2D GetTotalBound() const { return TotalBound; }
+public:
+	explicit IPositioningStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes)
+		: LayeredNodes(InLayeredNodes)
+	{
+	}
+
+	virtual ~IPositioningStrategy() = default;
+	FBox2D GetTotalBound() const { return TotalBound; }
 };

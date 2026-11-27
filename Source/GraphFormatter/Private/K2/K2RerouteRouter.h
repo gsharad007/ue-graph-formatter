@@ -26,6 +26,12 @@ struct FRerouteSettings
 	/** Maximum primitive geometry comparisons performed by one deterministic routing pass. */
 	int32 PlanningWorkBudget = 1000000;
 	bool bRouteDataWires = true;
+	/**
+	 * Give every wire that passes whole layout columns a reroute at each spanned column's input
+	 * and output edge, on one horizontal lane. A wire whose only reason to route is this rule
+	 * stays direct when no such route is safe.
+	 */
+	bool bColumnReroutes = false;
 };
 
 struct FRerouteEdge
@@ -48,6 +54,15 @@ struct FRerouteEdge
 	bool bExistingGeneratedRoute = false;
 	/** An ordinary stationary wire supplied as routing context; reserve it without reporting a skip. */
 	bool bReservationOnly = false;
+	/**
+	 * Layout columns strictly between the endpoints, left to right: X is the input edge, Y the output
+	 * edge. A backward wire visits them right to left.
+	 */
+	TArray<FVector2D> ColumnSpans;
+	/** Lane the layout reserved for this wire, tried before generic channels. */
+	TOptional<double> PreferredLaneY;
+	/** Lanes in the gutters beside the endpoints' subsections, tried after PreferredLaneY. */
+	TArray<double> GutterLanesY;
 };
 
 struct FRerouteObstacle
