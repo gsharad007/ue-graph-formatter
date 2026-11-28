@@ -15,8 +15,14 @@
 #include "Engine/Blueprint.h"
 #include "FormatterSettings.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/K2InputWire.h"
 #include "K2/K2ReadabilityScore.h"
+#include "K2/TransientBlueprintCopy.h"
 #include "K2/K2RerouteRouter.h"
+#include "Dom/JsonObject.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/Paths.h"
+#include "Scorecard/GraphFormatterScorecard.h"
 #include "K2Node.h"
 #include "K2Node_Knot.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -133,6 +139,8 @@ struct FGraphQualityMetrics
 {
 	int32 NodeCount = 0;
 	int32 NodeOverlapCount = 0;
+	/** Semantic pairs, or a reroute whose drawn centre is inside the other node. */
+	int32 VisibleOverlapCount = 0;
 	int32 BackwardExecutionEdgeCount = 0;
 	int32 BackwardDataEdgeCount = 0;
 	int32 NonStraightPreferredExecutionEdgeCount = 0;
@@ -299,10 +307,84 @@ FString CaptureGraphState(const UEdGraph& Graph)
 	return FString::Join(NodeStates, TEXT("\n")) + TEXT("\n--links--\n") + FString::Join(Topology, TEXT("\n"));
 }
 
+TAutoConsoleVariable<FString> CVarCorpusDumpDirectory(
+	TEXT("GraphFormatter.Corpus.DumpDirectory"),
+	TEXT(""),
+	TEXT("Measurement only: write each corpus graph's before, after and second-press states in the scorecard format.")
+);
+
+/** One corpus graph's states for `scorecard.py render`; inert unless the dump directory is set. */
+class FCorpusDump
+{
+public:
+	FCorpusDump(const UEdGraph& Graph, const FGraphGeometrySnapshot& Geometry, FString InFileName)
+		: Sizes(&Geometry)
+		, FileName(MoveTemp(InFileName))
+	{
+		if (CVarCorpusDumpDirectory.GetValueOnGameThread().IsEmpty()) { return; }
+		Record = MakeShared<FJsonObject>();
+		Record->SetNumberField(TEXT("schema"), 1);
+		Record->SetNumberField(TEXT("cell"), 128);
+		Record->SetStringField(TEXT("graph"), FileName);
+		Record->SetObjectField(TEXT("before"), Scorecard::ExportGraphState(Graph, Sizes));
+	}
+
+	void Add(const TCHAR* State, const TCHAR* ResultField, const UEdGraph& Graph, const FK2FormatResult& Result)
+	{
+		if (!Record.IsValid()) { return; }
+		Record->SetObjectField(State, Scorecard::ExportGraphState(Graph, Sizes));
+		Record->SetObjectField(ResultField, Scorecard::ExportFormatResult(Result));
+	}
+
+	~FCorpusDump()
+	{
+		if (!Record.IsValid()) { return; }
+		const FString Directory = CVarCorpusDumpDirectory.GetValueOnGameThread();
+		Scorecard::WriteGraphRecord(Record.ToSharedRef(), FPaths::Combine(Directory, FileName + TEXT(".json")));
+	}
+
+private:
+	TSharedPtr<FJsonObject> Record;
+	const FGraphGeometrySnapshot* Sizes;
+	FString FileName;
+};
+
+/** The 1:1 node sizes and pin offsets of the graph under test; null measures with fallback sizes. */
+const FGraphGeometrySnapshot* GOracleGeometry = nullptr;
+
+struct FScopedOracleGeometry
+{
+	explicit FScopedOracleGeometry(const FGraphGeometrySnapshot& Geometry)
+		: Previous(GOracleGeometry)
+	{ GOracleGeometry = &Geometry; }
+	~FScopedOracleGeometry() { GOracleGeometry = Previous; }
+	FScopedOracleGeometry(const FScopedOracleGeometry&) = delete;
+	FScopedOracleGeometry& operator=(const FScopedOracleGeometry&) = delete;
+	const FGraphGeometrySnapshot* Previous;
+};
+
+/**
+ * Detached-widget sizes are what the editor draws at 1:1; NodeWidth/NodeHeight are zero for most K2
+ * nodes, and the 160x80 fallback was wrong for 89% of real nodes. Captured from current positions.
+ */
+[[nodiscard]]
+FGraphGeometrySnapshot MeasureCorpusGeometry(const UEdGraph& Graph)
+{
+	FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::CaptureDetached(Graph);
+	Geometry.Status = EGraphGeometrySnapshotStatus::Ready;
+	return Geometry;
+}
+
 [[nodiscard]]
 FVector2D ResolveNodeSize(const UEdGraphNode& Node)
 {
 	if (Node.IsA<UK2Node_Knot>()) { return FVector2D(RerouteKnotWidth, RerouteKnotHeight); }
+	if (const FGraphNodeGeometrySnapshot* Measured = GOracleGeometry != nullptr ? GOracleGeometry->FindNode(&Node) : nullptr;
+		Measured != nullptr && Measured->Bounds.IsSet())
+	{
+		const FSlateRect& Bounds = Measured->Bounds.GetValue();
+		return FVector2D(Bounds.Right - Bounds.Left, Bounds.Bottom - Bounds.Top);
+	}
 	return FVector2D(
 		Node.NodeWidth >= 1 ? static_cast<double>(Node.NodeWidth) : FallbackNodeWidth,
 		Node.NodeHeight >= 1 ? static_cast<double>(Node.NodeHeight) : FallbackNodeHeight
@@ -320,7 +402,37 @@ const UEdGraphNode* FindNodeByObjectName(const UEdGraph& Graph, const TCHAR* Nam
 	return nullptr;
 }
 
-void VerifyResourceCarrierDetachRerouteColumns(FAutomationTestBase& Test, const FString& Context, const UEdGraph& Graph)
+[[nodiscard]]
+FVector2D ResolvePinAnchor(const UEdGraphPin& Pin);
+
+/**
+ * A reroute either aligns to its pin column or the formatter reports that aligning it would create a
+ * hard defect (a wire under a node, or an overlap) and kept its authored column. With true node sizes
+ * two DetachActor reroutes are in the second case; 160x80 fallback sizes hid that conflict.
+ */
+[[nodiscard]]
+bool KeptColumnForHardDefect(const FK2FormatResult& Result, const TCHAR* Knot)
+{
+	const FString Move = FString::Printf(TEXT("moving '%s' to"), Knot);
+	for (const FString& Diagnostic : Result.Diagnostics)
+	{
+		const int32 Start = Diagnostic.Find(Move);
+		if (!Diagnostic.StartsWith(TEXT("Kept ")) || Start == INDEX_NONE) { continue; }
+		const int32 Next =
+			Diagnostic.Find(TEXT("; moving '"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Start + 1);
+		const FString Reason = Next == INDEX_NONE ? Diagnostic.Mid(Start) : Diagnostic.Mid(Start, Next - Start);
+		if (Reason.Contains(TEXT("makes a wire pass through a new node"))
+			|| Reason.Contains(TEXT("creates a new node overlap")))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void VerifyResourceCarrierDetachRerouteColumns(
+	FAutomationTestBase& Test, const FString& Context, const UEdGraph& Graph, const FK2FormatResult& Result
+)
 {
 	struct FExpectedAlignment
 	{
@@ -347,8 +459,41 @@ void VerifyResourceCarrierDetachRerouteColumns(FAutomationTestBase& Test, const 
 		);
 		if (Knot == nullptr || SemanticNode == nullptr) { continue; }
 		const double KnotCenterX = static_cast<double>(Knot->NodePosX) + RerouteKnotWidth * 0.5;
-		const double ExpectedPinX = static_cast<double>(SemanticNode->NodePosX)
-								  + (Expected.bInputColumn ? 0.0 : ResolveNodeSize(*SemanticNode).X);
+		// The column is a real pin anchor, which sits inside the node edge: the pin wired to this
+		// reroute, else (bus continuation) the node's output column, its rightmost output anchor.
+		double ExpectedPinX = static_cast<double>(SemanticNode->NodePosX)
+							+ (Expected.bInputColumn ? 0.0 : ResolveNodeSize(*SemanticNode).X);
+		const EEdGraphPinDirection SemanticDirection = Expected.bInputColumn ? EGPD_Input : EGPD_Output;
+		TOptional<double> WiredPinX;
+		TOptional<double> OutputColumnX;
+		for (const UEdGraphPin* Pin : SemanticNode->Pins)
+		{
+			if (Pin == nullptr || Pin->Direction != SemanticDirection) { continue; }
+			const double PinX = ResolvePinAnchor(*Pin).X;
+			OutputColumnX = OutputColumnX.IsSet() ? FMath::Max(OutputColumnX.GetValue(), PinX) : PinX;
+			if (!WiredPinX.IsSet()
+				&& Pin->LinkedTo.ContainsByPredicate(
+					[Knot](const UEdGraphPin* Linked)
+					{ return Linked != nullptr && Linked->GetOwningNodeUnchecked() == Knot; }
+				))
+			{
+				WiredPinX = PinX;
+			}
+		}
+		if (WiredPinX.IsSet()) { ExpectedPinX = WiredPinX.GetValue(); }
+		else if (!Expected.bInputColumn && OutputColumnX.IsSet()) { ExpectedPinX = OutputColumnX.GetValue(); }
+		if (!FMath::IsNearlyEqual(KnotCenterX, ExpectedPinX, GeometryEpsilon)
+			&& KeptColumnForHardDefect(Result, Expected.Knot))
+		{
+			Test.AddInfo(
+				FString::Printf(
+					TEXT("%s: reroute '%s' kept its authored column because aligning it would create a hard defect"),
+					*Context,
+					Expected.Knot
+				)
+			);
+			continue;
+		}
 		Test.TestTrue(
 			*FString::Printf(
 				TEXT("%s: reroute '%s' center %.0f aligns with the %s pin column %.0f of '%s'"),
@@ -404,6 +549,10 @@ FVector2D ResolvePinAnchor(const UEdGraphPin& Pin)
 	const FVector2D Position(Node->NodePosX, Node->NodePosY);
 	const FVector2D Size = ResolveNodeSize(*Node);
 	if (Node->IsA<UK2Node_Knot>()) { return Position + Size * 0.5; }
+	if (const FGraphPinGeometrySnapshot* Measured = GOracleGeometry != nullptr ? GOracleGeometry->FindPin(&Pin) : nullptr)
+	{
+		return Position + Measured->NodeOffset;
+	}
 
 	const double MaximumY = FMath::Max(FallbackPinTop, Size.Y - FallbackPinPitch * 0.5);
 	const double Y = FMath::Clamp(
@@ -649,9 +798,25 @@ FGraphQualityMetrics MeasureQuality(const UEdGraph& Graph)
 			if (Overlaps(First, Second))
 			{
 				++Metrics.NodeOverlapCount;
+				const auto CentreInside = [](const UEdGraphNode& Knot, const UEdGraphNode& Other)
+				{
+					const FVector2D Centre = FVector2D(Knot.NodePosX, Knot.NodePosY) + ResolveNodeSize(Knot) * 0.5;
+					const FVector2D Minimum(Other.NodePosX, Other.NodePosY);
+					const FVector2D Maximum = Minimum + ResolveNodeSize(Other);
+					return Centre.X > Minimum.X + GeometryEpsilon && Centre.X < Maximum.X - GeometryEpsilon
+						&& Centre.Y > Minimum.Y + GeometryEpsilon && Centre.Y < Maximum.Y - GeometryEpsilon;
+				};
+				const bool bFirstKnot = First.IsA<UK2Node_Knot>();
+				const bool bSecondKnot = Second.IsA<UK2Node_Knot>();
+				Metrics.VisibleOverlapCount += (!bFirstKnot && !bSecondKnot)
+													|| (bFirstKnot && CentreInside(First, Second))
+													|| (bSecondKnot && CentreInside(Second, First))
+												 ? 1
+												 : 0;
 				continue;
 			}
 			if (First.IsA<UK2Node_Knot>() || Second.IsA<UK2Node_Knot>()) { continue; }
+			if (IsStackedInputSource(First) && IsStackedInputSource(Second)) { continue; }
 
 			const FVector2D FirstPosition(First.NodePosX, First.NodePosY);
 			const FVector2D SecondPosition(Second.NodePosX, Second.NodePosY);
@@ -684,7 +849,8 @@ FGraphQualityMetrics MeasureQuality(const UEdGraph& Graph)
 	for (const FEdgeSample& Edge : Edges)
 	{
 		if (Edge.bExecution && Edge.End.X < Edge.Start.X - GeometryEpsilon) { ++Metrics.BackwardExecutionEdgeCount; }
-		if (!Edge.bExecution)
+		const bool bInputWire = IsInputWire(*Edge.OutputPin, *Edge.InputPin);
+		if (!Edge.bExecution && !bInputWire)
 		{
 			const double BackwardDistance = FMath::Max(0.0, Edge.Start.X - Edge.End.X);
 			Metrics.BackwardDataDistance += BackwardDistance;
@@ -722,7 +888,7 @@ FGraphQualityMetrics MeasureQuality(const UEdGraph& Graph)
 
 		for (const UEdGraphNode* Node : Nodes)
 		{
-			if (Node == Edge.Source || Node == Edge.Target) { continue; }
+			if (bInputWire || Node == Edge.Source || Node == Edge.Target) { continue; }
 			for (int32 PointIndex = 1; PointIndex < Edge.RenderedPoints.Num(); ++PointIndex)
 			{
 				if (SegmentPassesThroughNode(Edge.RenderedPoints[PointIndex - 1], Edge.RenderedPoints[PointIndex], *Node))
@@ -974,7 +1140,7 @@ FReadabilityScoreTerms MakeScoreTerms(const FGraphQualityMetrics& Metrics)
 	Terms.ExecutionExecutionCrossings = Metrics.ExecutionOnlyCrossingCount;
 	Terms.DataExecutionCrossings = Metrics.ExecutionCrossingCount - Metrics.ExecutionOnlyCrossingCount;
 	Terms.DataDataCrossings = Metrics.DataCrossingCount;
-	Terms.OverlapPairs = Metrics.NodeOverlapCount;
+	Terms.OverlapPairs = Metrics.VisibleOverlapCount;
 	Terms.WiresThroughNodes = Metrics.WireThroughNodeCount;
 	Terms.BackwardExecutionEdges = Metrics.BackwardExecutionEdgeCount;
 	Terms.NonStraightPreferredExecutionEdges = Metrics.NonStraightPreferredExecutionEdgeCount;
@@ -1331,6 +1497,7 @@ void VerifyFormattedSemanticNodeXGrid(
 	if (Result.Status != EK2FormatStatus::Formatted) { return; }
 
 	const int32 MajorGridSize = FMath::RoundToInt(LayoutCellSize);
+	constexpr int32 MicrogridSize = 16;
 	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
 	{
 		const UEdGraphNode* Node = NodePointer.Get();
@@ -1339,6 +1506,16 @@ void VerifyFormattedSemanticNodeXGrid(
 		if (OriginalPosition != nullptr && Node->NodePosX == FMath::RoundToInt(OriginalPosition->X)
 			&& Node->NodePosY == FMath::RoundToInt(OriginalPosition->Y))
 		{
+			continue;
+		}
+		// Rule 6 packs stacked inputs after the first in a grid row a microgrid apart.
+		if (IsStackedInputSource(*Node))
+		{
+			Test.TestEqual(
+				*FString::Printf(TEXT("%s: every moved input '%s' starts on a microgrid X rule"), *Context, *Node->GetName()),
+				Node->NodePosX % MicrogridSize,
+				0
+			);
 			continue;
 		}
 		Test.TestEqual(
@@ -1430,15 +1607,6 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 		AddError(FString::Printf(TEXT("Unknown Blueprint corpus object path '%s'."), *ObjectPath));
 		return false;
 	}
-	if (FCString::Strcmp(Entry->ObjectPath, TEXT("/Game/Player/HeldObject/BPC_ResourceCarrier.BPC_ResourceCarrier")) == 0)
-	{
-		// Duplicating this component Blueprint under /Engine/Transient causes two existing
-		// viewmodel/self links to be reconstructed against the transient generated class. The source
-		// asset compiles normally; these eight messages are a DuplicateObject test-fixture artifact.
-		AddExpectedError(TEXT("Can't connect pins  Viewmodel  and  Self"), EAutomationExpectedErrorFlags::Contains, 4);
-		AddExpectedError(TEXT("Can't connect pins  Self  and  Viewmodel"), EAutomationExpectedErrorFlags::Contains, 4);
-	}
-
 	UBlueprint* SourceBlueprint = LoadObject<UBlueprint>(nullptr, Entry->ObjectPath);
 	if (SourceBlueprint == nullptr)
 	{
@@ -1464,30 +1632,15 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 	}
 	UPackage* SourcePackage = SourceBlueprint->GetOutermost();
 	const bool bSourcePackageWasDirty = SourcePackage != nullptr && SourcePackage->IsDirty();
-	const FName WorkingBlueprintName = MakeUniqueObjectName(
-		GetTransientPackage(), UBlueprint::StaticClass(), *FString::Printf(TEXT("GFCorpus_%s"), *SourceBlueprint->GetName())
-	);
-	UBlueprint* WorkingBlueprint =
-		DuplicateObject<UBlueprint>(SourceBlueprint, GetTransientPackage(), WorkingBlueprintName);
-	const FName RoutedBlueprintName = MakeUniqueObjectName(
-		GetTransientPackage(),
-		UBlueprint::StaticClass(),
-		*FString::Printf(TEXT("GFCorpusRouted_%s"), *SourceBlueprint->GetName())
-	);
-	UBlueprint* RoutedBlueprint = DuplicateObject<UBlueprint>(SourceBlueprint, GetTransientPackage(), RoutedBlueprintName);
+	UBlueprint* WorkingBlueprint = DuplicateBlueprintKeepingName(*SourceBlueprint, TEXT("Corpus"));
+	UBlueprint* RoutedBlueprint = DuplicateBlueprintKeepingName(*SourceBlueprint, TEXT("CorpusRouted"));
 	if (WorkingBlueprint == nullptr || RoutedBlueprint == nullptr)
 	{
 		AddError(FString::Printf(TEXT("Could not create transient Blueprint copies for '%s'."), Entry->ObjectPath));
 		return false;
 	}
-	WorkingBlueprint->ClearFlags(RF_Public | RF_Standalone);
-	WorkingBlueprint->SetFlags(RF_Transient | RF_Transactional);
-	RoutedBlueprint->ClearFlags(RF_Public | RF_Standalone);
-	RoutedBlueprint->SetFlags(RF_Transient | RF_Transactional);
 
 	UFormatterSettings* Settings = MakeCorpusSettings(bCanonicalReflow);
-	FGraphGeometrySnapshot HeadlessGeometry;
-	HeadlessGeometry.Status = EGraphGeometrySnapshotStatus::Ready;
 	int32 TestedGraphCount = 0;
 	int32 TestedNodeCount = 0;
 
@@ -1517,11 +1670,16 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 		TestedNodeCount += RealNodeCount;
 		const FString Context = Mode + TEXT(".") + SourceBlueprint->GetName() + TEXT(".") + SourceGraph->GetName();
 
+		const FGraphGeometrySnapshot OracleGeometry = MeasureCorpusGeometry(*WorkingGraph);
+		const FScopedOracleGeometry Oracle(OracleGeometry);
 		const TArray<FString> TopologyBefore = CaptureTopology(*WorkingGraph);
 		const int32 GraphNodeCountBefore = WorkingGraph->Nodes.Num();
 		const FGraphQualityMetrics QualityBefore = MeasureQuality(*WorkingGraph);
+		const FString DumpName = Mode + TEXT("__") + SourceBlueprint->GetName() + TEXT("__") + SourceGraph->GetName();
+		FCorpusDump Dump(*WorkingGraph, OracleGeometry, DumpName);
 		const FK2FormatResult FirstResult =
-			FK2GraphFormatter::Format(*WorkingGraph, HeadlessGeometry, Scope, false, *Settings);
+			FK2GraphFormatter::Format(*WorkingGraph, OracleGeometry, Scope, false, *Settings);
+		Dump.Add(TEXT("after"), TEXT("result"), *WorkingGraph, FirstResult);
 		const bool bResourceCarrierDetachGraph =
 			FCString::Strcmp(Entry->ObjectPath, TEXT("/Game/Player/HeldObject/BPC_ResourceCarrier.BPC_ResourceCarrier")) == 0
 			&& SourceGraph->GetName() == TEXT("DetachActor");
@@ -1613,11 +1771,12 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 				QualityAfter.InsufficientHorizontalNodeGapCount,
 				0
 			);
-			VerifyResourceCarrierDetachRerouteColumns(*this, Context, *WorkingGraph);
+			VerifyResourceCarrierDetachRerouteColumns(*this, Context, *WorkingGraph, FirstResult);
 		}
 
 		const FK2FormatResult SecondResult =
-			FK2GraphFormatter::Format(*WorkingGraph, HeadlessGeometry, Scope, false, *Settings);
+			FK2GraphFormatter::Format(*WorkingGraph, MeasureCorpusGeometry(*WorkingGraph), Scope, false, *Settings);
+		Dump.Add(TEXT("second"), TEXT("second_pass"), *WorkingGraph, SecondResult);
 		if (SecondResult.MovedNodeCount > 0)
 		{
 			TArray<FString> SecondPassMoves;
@@ -1717,11 +1876,15 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 			*FString::Printf(TEXT("%s: routed duplicate starts with every real K2 node"), *Context), RoutedRealNodeCount, RealNodeCount
 		);
 
+		const FGraphGeometrySnapshot RoutedOracleGeometry = MeasureCorpusGeometry(*RoutedGraph);
+		const FScopedOracleGeometry RoutedOracle(RoutedOracleGeometry);
 		const TArray<FString> LogicalTopologyBefore = CaptureLogicalTopology(*RoutedGraph);
 		const int32 AuthoredNodeCountBefore = CountAuthoredNodes(*RoutedGraph);
 		const FGraphQualityMetrics RoutedQualityBefore = MeasureQuality(*RoutedGraph);
+		FCorpusDump RoutedDump(*RoutedGraph, RoutedOracleGeometry, DumpName + TEXT("__routed"));
 		const FK2FormatResult RoutedResult =
-			FK2GraphFormatter::Format(*RoutedGraph, HeadlessGeometry, RoutedScope, true, *Settings);
+			FK2GraphFormatter::Format(*RoutedGraph, RoutedOracleGeometry, RoutedScope, true, *Settings);
+		RoutedDump.Add(TEXT("after"), TEXT("result"), *RoutedGraph, RoutedResult);
 		TestTrue(
 			*FString::Printf(TEXT("%s: format-and-route completes or safely keeps the authored layout"), *Context),
 			IsSuccessfulFormatStatus(RoutedResult.Status)
@@ -1773,7 +1936,7 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 				RoutedQualityAfter.InsufficientHorizontalNodeGapCount,
 				0
 			);
-			VerifyResourceCarrierDetachRerouteColumns(*this, Context + TEXT(" routed"), *RoutedGraph);
+			VerifyResourceCarrierDetachRerouteColumns(*this, Context + TEXT(" routed"), *RoutedGraph, RoutedResult);
 		}
 
 		const int32 RoutedNodeCountAfterFirstPass = RoutedGraph->Nodes.Num();
@@ -1785,8 +1948,10 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 			AddError(FString::Printf(TEXT("%s: routed graph became unsupported before its idempotence pass."), *Context));
 			continue;
 		}
-		const FK2FormatResult RoutedSecondResult =
-			FK2GraphFormatter::Format(*RoutedGraph, HeadlessGeometry, RoutedSecondPassScope, true, *Settings);
+		const FK2FormatResult RoutedSecondResult = FK2GraphFormatter::Format(
+			*RoutedGraph, MeasureCorpusGeometry(*RoutedGraph), RoutedSecondPassScope, true, *Settings
+		);
+		RoutedDump.Add(TEXT("second"), TEXT("second_pass"), *RoutedGraph, RoutedSecondResult);
 		const FGraphQualityMetrics RoutedQualityAfterSecondPass = MeasureQuality(*RoutedGraph);
 		if (RoutedSecondResult.MovedNodeCount > 0)
 		{

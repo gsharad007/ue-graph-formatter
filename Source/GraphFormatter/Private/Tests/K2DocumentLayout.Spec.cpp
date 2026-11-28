@@ -34,6 +34,23 @@ FBounds Box(std::initializer_list<const TCHAR*> Keys) const { return UnionBounds
 bool RunsForward(const TCHAR* Source, const TCHAR* Target) const
 { return Box(Source).Right + Cell <= Box(Target).Left + Tolerance; }
 
+/** The execution node a pure provider's stack hangs from, following first consumers; scenarios have no shared inputs. */
+FString StackRoot(const FString& Key) const
+{
+	FString Current = Key;
+	for (int32 Step = 0; Step < Snapshot.Nodes.Num() && IsPureProvider(Snapshot, Current); ++Step)
+	{
+		const FDataEdgeSnapshot* Out = Snapshot.DataEdges.FindByPredicate([&Current](const FDataEdgeSnapshot& Edge)
+																		  { return Edge.Source.Node.Value == Current; });
+		if (Out == nullptr) { break; }
+		Current = Out->Target.Node.Value;
+	}
+	return Current;
+}
+
+bool SharesInputStack(const FString& A, const FString& B) const
+{ return (IsPureProvider(Snapshot, A) || IsPureProvider(Snapshot, B)) && StackRoot(A) == StackRoot(B); }
+
 void ExpectSubsectionSlices()
 {
 	TArray<FBounds> Bounds = ComponentBounds(Snapshot, Plan);
@@ -280,7 +297,7 @@ void FK2DocumentLayoutSpec::Define()
 		TEXT("R5 nodes keep at least one grid cell of space"),
 		[this]()
 		{
-			It(TEXT("Given every rule at once when formatted then each node pair is one cell apart on some axis"),
+			It(TEXT("Given every rule at once when formatted then each node pair outside one input stack is one cell apart on some axis"),
 			   [this]()
 			   {
 				   Format(MakeKitchenSinkScenario());
@@ -288,17 +305,18 @@ void FK2DocumentLayoutSpec::Define()
 				   {
 					   for (int32 Right = Left + 1; Right < Snapshot.Nodes.Num(); ++Right)
 					   {
-						   const FBounds A = Box(*Snapshot.Nodes[Left].Key.Value);
-						   const FBounds B = Box(*Snapshot.Nodes[Right].Key.Value);
+						   const FString& LeftKey = Snapshot.Nodes[Left].Key.Value;
+						   const FString& RightKey = Snapshot.Nodes[Right].Key.Value;
+						   const FBounds A = Box(*LeftKey);
+						   const FBounds B = Box(*RightKey);
 						   const double HorizontalGap = FMath::Max(B.Left - A.Right, A.Left - B.Right);
 						   const double VerticalGap = FMath::Max(B.Top - A.Bottom, A.Top - B.Bottom);
+						   // R6 packs a stack's inputs a microgrid apart and starts it a microgrid below its node.
+						   const bool bSameStack = SharesInputStack(LeftKey, RightKey);
+						   const double Required = bSameStack ? Microgrid : Cell;
 						   TestTrue(
-							   *FString::Printf(
-								   TEXT("%s and %s are separated by a full cell"),
-								   *Snapshot.Nodes[Left].Key.Value,
-								   *Snapshot.Nodes[Right].Key.Value
-							   ),
-							   FMath::Max(HorizontalGap, VerticalGap) + Tolerance >= Cell
+							   *FString::Printf(TEXT("%s and %s are separated by %.0f units"), *LeftKey, *RightKey, Required),
+							   FMath::Max(HorizontalGap, VerticalGap) + Tolerance >= Required
 						   );
 					   }
 				   }
@@ -307,57 +325,108 @@ void FK2DocumentLayoutSpec::Define()
 	);
 
 	Describe(
-		TEXT("R6 inputs stack left of their node below its wired rows"),
+		TEXT("R6 inputs stack below their node left-aligned with it"),
 		[this]()
 		{
 			BeforeEach([this]() { Format(MakeInputStackScenario()); });
 
-			It(TEXT("Given three inputs when formatted then they share one left edge"),
+			It(TEXT("Given inputs when formatted then the first sits on the first grid line below its node at the node's left edge"),
 			   [this]()
 			   {
-				   TestTrue(TEXT("Self and A"), NearlyEqual(Box(TEXT("GetSelf")).Left, Box(TEXT("ValueA")).Left));
-				   TestTrue(TEXT("A and B"), NearlyEqual(Box(TEXT("ValueA")).Left, Box(TEXT("ValueB")).Left));
-			   });
-
-			It(TEXT("Given three inputs when formatted then the column ends a full cell before the consumer"),
-			   [this]()
-			   {
-				   const double ConsumerLeft = Box(TEXT("Call")).Left;
+				   const FBounds Call = Box(TEXT("Call"));
+				   const FBounds Self = Box(TEXT("GetSelf"));
+				   TestTrue(TEXT("left-aligned with the node"), NearlyEqual(Self.Left, Call.Left));
 				   TestTrue(
-					   TEXT("column gap"),
-					   Box({ TEXT("GetSelf"), TEXT("ValueA"), TEXT("ValueB") }).Right + Cell <= ConsumerLeft + Tolerance
+					   TEXT("first grid line at least a microgrid below the node"),
+					   NearlyEqual(Self.Top - Call.Top, NextGridLineBelow(Call.Bottom - Call.Top))
 				   );
 			   });
 
-			It(TEXT("Given a self input when formatted then it starts on the first free cell row below the node's wired pins"),
+			It(TEXT("Given inputs too wide to share a row when formatted then each starts a row at the node's left edge"),
 			   [this]()
 			   {
-				   const double Offset = Box(TEXT("GetSelf")).Top - Box(TEXT("Call")).Top;
-				   const FNodeSnapshot* Call = FindSnapshot(Snapshot, TEXT("Call"));
-				   TestTrue(TEXT("below the last wired pin"), Offset > PortY(*Call, TEXT("In2")));
-				   TestTrue(TEXT("on the consumer's cell rows"), IsOnGrid(Offset));
-				   TestTrue(TEXT("the first such row"), Offset < PortY(*Call, TEXT("In2")) + Cell);
+				   const double ConsumerLeft = Box(TEXT("Call")).Left;
+				   TestTrue(TEXT("A at the node's left edge"), NearlyEqual(Box(TEXT("ValueA")).Left, ConsumerLeft));
+				   TestTrue(TEXT("B at the node's left edge"), NearlyEqual(Box(TEXT("ValueB")).Left, ConsumerLeft));
 			   });
 
-			It(TEXT("Given wires entering the node when formatted then no straight wire runs through an input node"),
+			It(TEXT("Given more inputs when formatted then they follow pin order downward on the next grid lines"),
 			   [this]()
 			   {
-				   for (const FString& Hit : StraightWiresThroughNodes(Snapshot, Plan))
-				   {
-					   AddError(FString::Printf(TEXT("wire under node: %s"), *Hit));
-				   }
+				   const double ConsumerTop = Box(TEXT("Call")).Top;
+				   const FBounds Self = Box(TEXT("GetSelf"));
+				   const FBounds A = Box({ TEXT("ValueA"), TEXT("ValueA2") });
+				   TestTrue(
+					   TEXT("A on the first grid line below Self"),
+					   NearlyEqual(A.Top - ConsumerTop, NextGridLineBelow(Self.Bottom - ConsumerTop))
+				   );
+				   TestTrue(
+					   TEXT("B on the first grid line below A and its own input"),
+					   NearlyEqual(Box(TEXT("ValueB")).Top - ConsumerTop, NextGridLineBelow(A.Bottom - ConsumerTop))
+				   );
 			   });
 
-			It(TEXT("Given an input shared by two nodes when formatted then it sits before the earliest one so no wire runs backward"),
+			It(TEXT("Given a nested input when formatted then it stacks below its own consumer by the same rule"),
+			   [this]()
+			   {
+				   const FBounds A = Box(TEXT("ValueA"));
+				   const FBounds A2 = Box(TEXT("ValueA2"));
+				   TestTrue(TEXT("A2 at A's left edge"), NearlyEqual(A2.Left, A.Left));
+				   TestTrue(
+					   TEXT("A2 on the first grid line below A"),
+					   NearlyEqual(A2.Top - A.Top, NextGridLineBelow(A.Bottom - A.Top))
+				   );
+			   });
+
+			It(TEXT("Given an earlier column when formatted then the input stack does not crowd it"),
+			   [this]()
+			   {
+				   const FBounds Inputs = Box({ TEXT("GetSelf"), TEXT("ValueA"), TEXT("ValueA2"), TEXT("ValueB") });
+				   TestTrue(TEXT("one cell after BeginPlay"), Inputs.Left + Tolerance >= Box(TEXT("BeginPlay")).Right + Cell);
+			   });
+
+			It(TEXT("Given small inputs when formatted then they share a grid row a microgrid apart until the row is full"),
+			   [this]()
+			   {
+				   Format(MakeRowPackingScenario());
+				   const FBounds Call = Box(TEXT("Call"));
+				   const FBounds P0 = Box(TEXT("P0"));
+				   const FBounds P1 = Box(TEXT("P1"));
+				   const FBounds P2 = Box(TEXT("P2"));
+				   const FBounds P3 = Box(TEXT("P3"));
+				   TestTrue(TEXT("P0 at the node's left edge"), NearlyEqual(P0.Left, Call.Left));
+				   TestTrue(TEXT("P1 a microgrid after P0"), NearlyEqual(P1.Left, P0.Right + Microgrid));
+				   TestTrue(TEXT("P2 a microgrid after P1"), NearlyEqual(P2.Left, P1.Right + Microgrid));
+				   TestTrue(TEXT("P0 P1 P2 share a row"), NearlyEqual(P0.Top, P1.Top) && NearlyEqual(P1.Top, P2.Top));
+				   TestTrue(TEXT("the row stays inside the node's column"), P2.Right <= Call.Right + Tolerance);
+				   TestTrue(TEXT("P3 starts the next row at the node's left edge"), NearlyEqual(P3.Left, Call.Left));
+				   TestTrue(
+					   TEXT("P3 on the first grid line below the row"),
+					   NearlyEqual(P3.Top - Call.Top, NextGridLineBelow(P0.Bottom - Call.Top))
+				   );
+			   });
+
+			It(TEXT("Given an input wider than its node when formatted then the next column clears the input"),
+			   [this]()
+			   {
+				   Format(MakeWideInputScenario());
+				   TestTrue(TEXT("Wide at Call's left edge"), NearlyEqual(Box(TEXT("Wide")).Left, Box(TEXT("Call")).Left));
+				   TestTrue(
+					   TEXT("Next a cell after Wide"), Box(TEXT("Wide")).Right + Cell <= Box(TEXT("Next")).Left + Tolerance
+				   );
+			   });
+
+			It(TEXT("Given an input shared by two nodes when formatted then it sits below the earliest one"),
 			   [this]()
 			   {
 				   Format(MakeSharedInputScenario());
 				   const FBounds Shared = Box(TEXT("Shared"));
-				   TestTrue(TEXT("wire to Early runs forward"), Shared.Right <= Box(TEXT("Early")).Left + Tolerance);
-				   TestTrue(TEXT("wire to Late runs forward"), Shared.Right <= Box(TEXT("Late")).Left + Tolerance);
+				   const FBounds Early = Box(TEXT("Early"));
+				   TestTrue(TEXT("at Early's left edge"), NearlyEqual(Shared.Left, Early.Left));
+				   TestTrue(TEXT("below Early"), Shared.Top >= Early.Bottom + Microgrid - Tolerance);
 			   });
 
-			It(TEXT("Given every rule at once when formatted then no straight wire runs through any node"),
+			It(TEXT("Given every rule at once when formatted then no straight non-input wire runs through any node"),
 			   [this]()
 			   {
 				   Format(MakeKitchenSinkScenario());
@@ -367,30 +436,18 @@ void FK2DocumentLayoutSpec::Define()
 				   }
 			   });
 
-			It(TEXT("Given more inputs when formatted then they follow pin order downward on whole-cell rows"),
+			It(TEXT("Given a formatted stack when formatted again then nothing moves"),
 			   [this]()
 			   {
-				   const double ConsumerTop = Box(TEXT("Call")).Top;
-				   TestTrue(TEXT("A below Self"), Box(TEXT("ValueA")).Top + Tolerance >= Box(TEXT("GetSelf")).Bottom + Cell);
-				   TestTrue(TEXT("B below A"), Box(TEXT("ValueB")).Top + Tolerance >= Box(TEXT("ValueA")).Bottom + Cell);
-				   TestTrue(TEXT("A row on the consumer's cell grid"), IsOnGrid(Box(TEXT("ValueA")).Top - ConsumerTop));
-				   TestTrue(TEXT("B row on the consumer's cell grid"), IsOnGrid(Box(TEXT("ValueB")).Top - ConsumerTop));
-			   });
-
-			It(TEXT("Given a nested input when formatted then it stacks beside its own consumer by the same rule"),
-			   [this]()
-			   {
-				   TestTrue(TEXT("A2 level with A"), NearlyEqual(Box(TEXT("ValueA2")).Top, Box(TEXT("ValueA")).Top));
-				   TestTrue(
-					   TEXT("A2 a cell left of A"), Box(TEXT("ValueA2")).Right + Cell <= Box(TEXT("ValueA")).Left + Tolerance
-				   );
-			   });
-
-			It(TEXT("Given an earlier column when formatted then the input stack does not crowd it"),
-			   [this]()
-			   {
-				   const FBounds Inputs = Box({ TEXT("GetSelf"), TEXT("ValueA"), TEXT("ValueA2"), TEXT("ValueB") });
-				   TestTrue(TEXT("one cell after BeginPlay"), Inputs.Left + Tolerance >= Box(TEXT("BeginPlay")).Right + Cell);
+				   const FLayoutPlan Second = BuildLayout(WithPlanAsAuthored(Snapshot, Plan), MakeDocumentSettings());
+				   for (const FPlannedNodePosition& Node : Plan.Nodes)
+				   {
+					   const FPlannedNodePosition* Again = FindNode(Second, *Node.Node.Value);
+					   TestTrue(
+						   *FString::Printf(TEXT("%s stays put"), *Node.Node.Value),
+						   Again != nullptr && Again->Position.Equals(Node.Position, Tolerance)
+					   );
+				   }
 			   });
 		}
 	);

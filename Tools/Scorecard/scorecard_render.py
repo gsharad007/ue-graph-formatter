@@ -25,6 +25,7 @@ KIND_FILL = {
 }
 EXEC_WIRE = (240, 240, 240)
 DATA_WIRE = (120, 170, 230)
+INPUT_WIRE = (90, 120, 150)
 BACKWARD_WIRE = (255, 110, 40)
 THROUGH_WIRE = (255, 60, 220)
 
@@ -57,10 +58,17 @@ def _bounds(states: list[dict]) -> tuple[float, float, float, float]:
 
 
 def _wire_flags(state: dict) -> dict[int, str]:
-    """Index of wires that are backward or pass through a node, for highlighting."""
+    """Index of wires that are backward or pass through a node, for highlighting.
+
+    Input wires (from a stacked pure input to its reader) are exempt, as in the metrics.
+    """
     semantic = [n for n in state.get("nodes", []) if n.get("kind") in metrics.SEMANTIC_KINDS]
+    kinds = {n["id"]: n.get("kind") for n in state.get("nodes", []) if "id" in n}
     flags: dict[int, str] = {}
     for index, w in enumerate(state.get("wires", [])):
+        if metrics._is_input_wire(w, kinds):
+            flags[index] = "input"
+            continue
         pts = w.get("points", [])
         if len(pts) < 2:
             continue
@@ -113,6 +121,9 @@ def render_panel(state: dict, title: str, subtitle: str, bounds: tuple, scale: f
         if len(pts) < 2:
             continue
         flag = flags.get(index)
+        if flag == "input":
+            draw.line(pts, fill=INPUT_WIRE, width=1)
+            continue
         colour = THROUGH_WIRE if flag == "through" else BACKWARD_WIRE if flag == "backward" else EXEC_WIRE if w["exec"] else DATA_WIRE
         draw.line(pts, fill=colour, width=3 if w["exec"] or flag else 2)
 
@@ -165,7 +176,8 @@ def render_comparison(left: tuple[dict, str], right: tuple[dict, str], out: path
     draw = ImageDraw.Draw(image)
     draw.text(
         (8, image.height - 20),
-        "white exec, blue data, orange backward, magenta through a node; red entry, blue statement, green pure, yellow reroute",
+        "white exec, blue data, thin grey-blue input wire (exempt), orange backward, magenta through a node; "
+        "red entry, blue statement, green pure, yellow reroute",
         fill=(170, 170, 170),
         font=legend,
     )

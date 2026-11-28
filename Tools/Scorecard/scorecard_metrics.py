@@ -17,6 +17,7 @@ SEMANTIC_KINDS = {"entry", "exec", "pure"}
 # Direction of improvement; metrics not listed are informational.
 LOWER_IS_BETTER = {
     "overlaps",
+    "buried_knots",
     "wire_through_node",
     "crossings_exec_exec",
     "crossings_exec_data",
@@ -30,6 +31,7 @@ LOWER_IS_BETTER = {
     "wire_length_p95",
     "wire_length_max",
     "long_wires",
+    "input_wire_excess",
     "knots_total",
     "tight_gaps",
     "tight_gaps_vertical",
@@ -57,6 +59,8 @@ WEIGHTS = {
     "crossings_exec_data": 0.5,
     "crossings_data_data": 0.25,
     "overlaps": 8.0,
+    # The formatter gate counts a reroute buried in a node as an overlap pair.
+    "buried_knots": 8.0,
     "wire_through_node": 4.0,
     "backward_exec": 4.0,
     "primary_exec_bent": 2.0,
@@ -66,6 +70,11 @@ WEIGHTS = {
 CROSSING_KEYS = ("crossings_exec_exec", "crossings_exec_data", "crossings_data_data")
 BACKWARD_DATA_PER_CELL = 0.25
 ADDED_CROSSING_GROWTH = 0.25
+# Penalty-only terms; the crossing trade-off does not use them (ReadabilityWeights::LongWire...).
+LONG_WIRE_CELLS = 12.0
+LONG_WIRE = 1.0
+INPUT_WIRE_SLACK_CELLS = 4.0
+INPUT_WIRE_EXCESS_PER_CELL = 0.25
 
 
 def _weighted(values: dict, keys) -> float:
@@ -74,7 +83,12 @@ def _weighted(values: dict, keys) -> float:
 
 def readability_penalty(values: dict, cell: float = 128.0) -> float:
     """Lower is better; layout area is deliberately not a term."""
-    return _weighted(values, WEIGHTS) + BACKWARD_DATA_PER_CELL * (values.get("backward_data_distance") or 0) / cell
+    return (
+        _weighted(values, WEIGHTS)
+        + BACKWARD_DATA_PER_CELL * (values.get("backward_data_distance") or 0) / cell
+        + LONG_WIRE * (values.get("long_wires") or 0)
+        + INPUT_WIRE_EXCESS_PER_CELL * (values.get("input_wire_excess") or 0) / cell
+    )
 
 
 def crossing_tradeoff(before: dict, after: dict, cell: float = 128.0) -> dict:
@@ -95,6 +109,20 @@ def crossing_tradeoff(before: dict, after: dict, cell: float = 128.0) -> dict:
         "net": net,
         "accepted": added_count == 0 or net < 0.0,
     }
+
+
+def _is_input_wire(wire: dict, kinds: dict) -> bool:
+    """Mirrors Private/K2/K2InputWire.h; dumps without the flag fall back to the source kind."""
+    if wire.get("exec"):
+        return False
+    if "input" in wire:
+        return bool(wire["input"])
+    return kinds.get(wire.get("from")) == "pure"
+
+
+def _is_stacked_input(node: dict) -> bool:
+    """Mirrors IsStackedInputSource; dumps without the flag fall back to the node kind."""
+    return bool(node.get("stacked_input", node.get("kind") == "pure"))
 
 
 def _semantic(nodes: Iterable[dict]) -> list[dict]:
@@ -218,7 +246,7 @@ def _crossings(wires: list[dict]) -> dict:
     }
 
 
-def measure(state: dict, cell: float = 128.0, long_wire_cells: float = 12.0) -> dict:
+def measure(state: dict, cell: float = 128.0, long_wire_cells: float = LONG_WIRE_CELLS) -> dict:
     nodes = state.get("nodes", [])
     wires = [w for w in state.get("wires", []) if len(w.get("points", [])) >= 2]
     semantic = _semantic(nodes)
@@ -228,8 +256,25 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = 12.0) -> 
         1 for i, a in enumerate(semantic) for b in semantic[i + 1 :] if _interiors_overlap(a, b)
     )
 
+    knots = [n for n in nodes if n.get("kind") == "knot"]
+    buried = 0
+    for k in knots:
+        cx, cy = k["x"] + k["w"] / 2, k["y"] + k["h"] / 2
+        for n in semantic:
+            x0, y0, x1, y1 = _rect(n)
+            if x0 + EPS < cx < x1 - EPS and y0 + EPS < cy < y1 - EPS:
+                buried += 1
+                break
+    result["buried_knots"] = buried
+
+    kinds = {n["id"]: n.get("kind") for n in nodes if "id" in n}
+    input_wires = [_is_input_wire(w, kinds) for w in wires]
+    result["input_wires"] = sum(input_wires)
+
     hits = 0
-    for w in wires:
+    for w, is_input in zip(wires, input_wires):
+        if is_input:
+            continue
         box = _bbox(w["points"])
         for n in semantic:
             if n["id"] in (w["from"], w["to"]):
@@ -245,9 +290,11 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = 12.0) -> 
 
     backward = {"exec": [0, 0.0], "data": [0, 0.0]}
     forward = 0
-    for w in wires:
+    for w, is_input in zip(wires, input_wires):
         start, end = w["points"][0], w["points"][-1]
         key = "exec" if w["exec"] else "data"
+        if is_input:
+            continue
         if end[0] < start[0] - EPS:
             backward[key][0] += 1
             backward[key][1] += start[0] - end[0]
@@ -255,7 +302,8 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = 12.0) -> 
             forward += 1
     result["backward_exec"], result["backward_exec_distance"] = backward["exec"]
     result["backward_data"], result["backward_data_distance"] = backward["data"]
-    result["forward_wire_ratio"] = forward / len(wires) if wires else None
+    directed = len(wires) - result["input_wires"]
+    result["forward_wire_ratio"] = forward / directed if directed else None
 
     primary = [w for w in wires if w["exec"] and w.get("primary")]
     straight = [w for w in primary if abs(w["points"][-1][1] - w["points"][0][1]) <= EPS and not w.get("knots")]
@@ -268,6 +316,11 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = 12.0) -> 
     result["wire_length_p95"] = _percentile(lengths, 0.95)
     result["wire_length_max"] = max(lengths, default=0.0)
     result["long_wires"] = sum(1 for length in lengths if length > long_wire_cells * cell)
+    result["input_wire_excess"] = sum(
+        max(0.0, math.dist(w["points"][0], w["points"][-1]) - INPUT_WIRE_SLACK_CELLS * cell)
+        for w, is_input in zip(wires, input_wires)
+        if is_input
+    )
     result["knots_total"] = sum(int(w.get("knots", 0)) for w in wires)
 
     if semantic:
@@ -290,6 +343,9 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = 12.0) -> 
         ax0, ay0, ax1, ay1 = _rect(a)
         for b in semantic[i + 1 :]:
             bx0, by0, bx1, by1 = _rect(b)
+            # Rule 6 packs stacked inputs a microgrid apart; only the gate's exemption is mirrored.
+            if _is_stacked_input(a) and _is_stacked_input(b):
+                continue
             if ay0 < by1 - EPS and by0 < ay1 - EPS:
                 gap = max(bx0 - ax1, ax0 - bx1)
                 tight_h += 1 if -EPS <= gap < cell - EPS else 0

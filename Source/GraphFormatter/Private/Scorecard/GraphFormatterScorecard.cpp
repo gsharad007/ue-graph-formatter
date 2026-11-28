@@ -3,6 +3,8 @@
  * Licensed under the MIT License. See LICENSE in the plugin root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+#include "Scorecard/GraphFormatterScorecard.h"
+
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "Benchmark/GraphFormatterBenchmarkMetrics.h"
@@ -14,6 +16,9 @@
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
 #include "Engine/Blueprint.h"
+#include "Engine/Level.h"
+#include "Engine/LevelScriptBlueprint.h"
+#include "Engine/World.h"
 #include "FormatterLog.h"
 #include "FormatterSettings.h"
 #include "GraphFormattingStyle.h"
@@ -21,7 +26,9 @@
 #include "HAL/IConsoleManager.h"
 #include "K2/GraphGeometrySnapshot.h"
 #include "K2/K2GraphFormatter.h"
+#include "K2/K2InputWire.h"
 #include "K2/K2RerouteRouter.h"
+#include "K2/TransientBlueprintCopy.h"
 #include "K2Node.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_Event.h"
@@ -30,6 +37,7 @@
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
+#include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "Containers/Ticker.h"
@@ -48,7 +56,11 @@
  * from saved NodeWidth/NodeHeight or the formatter's fallback, exactly as the corpus tests measure.
  *
  *   GraphFormatter.Scorecard Out=<dir> [Paths=/Game/A+/Game/B] [Assets=/Game/X.X+...]
+ *                            [AssetsFile=<file with one object path per line>]
  *                            [Rules=Rule=Value+Rule=Value] [Route=0|1] [Limit=N]
+ *
+ * Listed assets that are not Blueprints or worlds are skipped from the asset registry without
+ * loading; a world contributes its level script Blueprint.
  *
  * Lists use '+' because -ExecCmds splits on ',' and ';'; values must not contain spaces.
  */
@@ -284,6 +296,7 @@ TSharedRef<FJsonObject> CaptureState(const UEdGraph& Graph, const K2::FGraphGeom
 		Record->SetStringField(TEXT("class"), Node->GetClass()->GetName());
 		Record->SetStringField(TEXT("title"), Node->GetNodeTitle(ENodeTitleType::ListView).ToString());
 		Record->SetStringField(TEXT("kind"), Kind);
+		Record->SetBoolField(TEXT("stacked_input"), K2::IsStackedInputSource(*Node));
 		Record->SetBoolField(TEXT("generated"), bGenerated);
 		Record->SetNumberField(TEXT("x"), Node->NodePosX);
 		Record->SetNumberField(TEXT("y"), Node->NodePosY);
@@ -318,6 +331,7 @@ TSharedRef<FJsonObject> CaptureState(const UEdGraph& Graph, const K2::FGraphGeom
 					WireRecord->SetStringField(TEXT("from_pin"), Output->PinName.ToString());
 					WireRecord->SetStringField(TEXT("to_pin"), Path.Target->PinName.ToString());
 					WireRecord->SetBoolField(TEXT("exec"), bExecution);
+					WireRecord->SetBoolField(TEXT("input"), K2::IsInputWire(*Output, *Path.Target));
 					WireRecord->SetBoolField(
 						TEXT("primary"),
 						bExecution && IsPreferredExecutionPin(*Output) && IsPreferredExecutionPin(*Path.Target)
@@ -487,17 +501,22 @@ void RunScorecard(const TArray<FString>& Arguments)
 	FString OutDirectory;
 	FString PathsValue;
 	FString AssetsValue;
+	FString AssetsFile;
 	FString RulesValue;
 	FString GeometryValue = TEXT("detached");
+	FString ModeValue = TEXT("canonical");
 	int32 Limit = 0;
 	int32 RouteOverride = -1;
 	FParse::Value(*Line, TEXT("Out="), OutDirectory, false);
 	FParse::Value(*Line, TEXT("Paths="), PathsValue, false);
 	FParse::Value(*Line, TEXT("Assets="), AssetsValue, false);
+	FParse::Value(*Line, TEXT("AssetsFile="), AssetsFile, false);
 	FParse::Value(*Line, TEXT("Rules="), RulesValue, false);
 	FParse::Value(*Line, TEXT("Limit="), Limit);
 	FParse::Value(*Line, TEXT("Route="), RouteOverride);
 	FParse::Value(*Line, TEXT("Geometry="), GeometryValue);
+	FParse::Value(*Line, TEXT("Mode="), ModeValue);
+	const bool bPreserveMode = ModeValue == TEXT("preserve");
 	const bool bDetachedGeometry = GeometryValue != TEXT("persisted");
 	if (OutDirectory.IsEmpty())
 	{
@@ -508,10 +527,51 @@ void RunScorecard(const TArray<FString>& Arguments)
 	IFileManager::Get().MakeDirectory(*OutDirectory, true);
 	const FString Rules = RulesValue.Replace(TEXT("+"), TEXT("\n"));
 
-	TArray<FString> ObjectPaths = SplitList(AssetsValue);
+	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+	TArray<FString> Listed = SplitList(AssetsValue);
+	if (!AssetsFile.IsEmpty())
+	{
+		TArray<FString> FileLines;
+		if (!FFileHelper::LoadFileToStringArray(FileLines, *AssetsFile))
+		{
+			UE_LOG(LogGraphFormatter, Error, TEXT("GraphFormatter.Scorecard: could not read AssetsFile=%s"), *AssetsFile);
+			return;
+		}
+		for (FString& FileLine : FileLines)
+		{
+			FileLine.TrimStartAndEndInline();
+			if (!FileLine.IsEmpty()) { Listed.AddUnique(FileLine); }
+		}
+	}
+	TArray<FString> ObjectPaths;
+	TArray<FString> SkippedMissing;
+	int32 SkippedNotGraph = 0;
+	if (!Listed.IsEmpty())
+	{
+		TArray<FString> Files;
+		for (const FString& Path : Listed)
+		{
+			FString File;
+			const FString Package = FPackageName::ObjectPathToPackageName(Path);
+			if (FPackageName::DoesPackageExist(Package, &File)) { Files.Add(File); }
+		}
+		Registry.ScanFilesSynchronous(Files);
+		for (const FString& Path : Listed)
+		{
+			const FAssetData Data = Registry.GetAssetByObjectPath(FSoftObjectPath(Path));
+			if (!Data.IsValid()) { SkippedMissing.Add(Path); }
+			else if (Data.IsInstanceOf(UBlueprint::StaticClass()) || Data.IsInstanceOf(UWorld::StaticClass()))
+			{
+				ObjectPaths.AddUnique(Path);
+			}
+			else
+			{
+				++SkippedNotGraph;
+			}
+		}
+	}
 	if (!PathsValue.IsEmpty())
 	{
-		IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
 		TArray<FString> Paths = SplitList(PathsValue);
 		Registry.ScanPathsSynchronous(Paths, true);
 		FARFilter Filter;
@@ -537,9 +597,11 @@ void RunScorecard(const TArray<FString>& Arguments)
 	// Loading Blueprints can run garbage collection, so every object this loop reads is held strongly.
 	const TStrongObjectPtr<UFormatterSettings> Settings(NewObject<UFormatterSettings>(GetTransientPackage()));
 	Settings->bEnableK2Formatter = true;
-	Settings->bUseProjectFormattingStyle = true;
+	// As the corpus does: the project .graphformatter pins Canonical Reflow, so Preserve runs without it.
+	Settings->bUseProjectFormattingStyle = !bPreserveMode;
 	Settings->bEnableHybridGridSnap = true;
-	Settings->K2LayoutMode = EGraphFormatterK2LayoutMode::FullReflow;
+	Settings->K2LayoutMode = bPreserveMode ? EGraphFormatterK2LayoutMode::PreserveHumanLayout
+										   : EGraphFormatterK2LayoutMode::FullReflow;
 	Settings->K2LayoutCellSize = 128;
 	Settings->K2OrderingSweeps = 8;
 	Settings->K2RoutingPlanningWorkBudget = 1000000;
@@ -577,27 +639,31 @@ void RunScorecard(const TArray<FString>& Arguments)
 	};
 
 	TArray<TSharedPtr<FJsonValue>> Written;
+	TSet<FString> UsedFileNames;
 	int32 GraphCount = 0;
+	int32 LoadFailed = 0;
 	for (int32 AssetIndex = 0; AssetIndex < ObjectPaths.Num(); ++AssetIndex)
 	{
 		const FString& ObjectPath = ObjectPaths[AssetIndex];
 		if (AssetIndex > 0 && AssetIndex % 25 == 0) { CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS); }
-		const TStrongObjectPtr<UBlueprint> Source(LoadObject<UBlueprint>(nullptr, *ObjectPath));
+		UObject* Loaded = LoadObject<UObject>(nullptr, *ObjectPath);
+		UBlueprint* LoadedBlueprint = Cast<UBlueprint>(Loaded);
+		if (const UWorld* World = Cast<UWorld>(Loaded); World != nullptr && World->PersistentLevel != nullptr)
+		{
+			LoadedBlueprint = World->PersistentLevel->GetLevelScriptBlueprint(true);
+		}
+		const TStrongObjectPtr<UBlueprint> Source(LoadedBlueprint);
 		if (!Source.IsValid())
 		{
-			UE_LOG(LogGraphFormatter, Warning, TEXT("Scorecard: could not load %s"), *ObjectPath);
+			if (Cast<UWorld>(Loaded) == nullptr)
+			{
+				UE_LOG(LogGraphFormatter, Warning, TEXT("Scorecard: could not load %s"), *ObjectPath);
+				++LoadFailed;
+			}
 			continue;
 		}
-		const TStrongObjectPtr<UBlueprint> Working(
-			DuplicateObject<UBlueprint>(
-				Source.Get(),
-				GetTransientPackage(),
-				MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), *(TEXT("GFScore_") + Source->GetName()))
-			)
-		);
+		const TStrongObjectPtr<UBlueprint> Working(K2::DuplicateBlueprintKeepingName(*Source.Get(), TEXT("Scorecard")));
 		if (!Working.IsValid()) { continue; }
-		Working->ClearFlags(RF_Public | RF_Standalone);
-		Working->SetFlags(RF_Transient | RF_Transactional);
 
 		TArray<UEdGraph*> SourceGraphs;
 		Source->GetAllGraphs(SourceGraphs);
@@ -647,13 +713,7 @@ void RunScorecard(const TArray<FString>& Arguments)
 			if (bCandidateDiffers)
 			{
 				const TStrongObjectPtr<UBlueprint> CandidateCopy(
-					DuplicateObject<UBlueprint>(
-						Source.Get(),
-						GetTransientPackage(),
-						MakeUniqueObjectName(
-							GetTransientPackage(), UBlueprint::StaticClass(), *(TEXT("GFScoreCandidate_") + Source->GetName())
-						)
-					)
+					K2::DuplicateBlueprintKeepingName(*Source.Get(), TEXT("ScorecardCandidate"))
 				);
 				if (UEdGraph* CandidateGraph = CandidateCopy.IsValid() ? FindDuplicatedGraph(*CandidateCopy, *SourceGraph)
 																	   : nullptr)
@@ -683,10 +743,17 @@ void RunScorecard(const TArray<FString>& Arguments)
 				const K2::FK2FormatResult Second =
 					K2::FK2GraphFormatter::Format(*Graph, SecondGeometry, SecondScope, bRouteWires, *Settings);
 				Record->SetObjectField(TEXT("second_pass"), ResultToJson(Second));
+				const K2::FGraphGeometrySnapshot SecondStateGeometry = MeasureGraph(*Graph);
+				Record->SetObjectField(TEXT("second"), CaptureState(*Graph, &SecondStateGeometry));
 			}
 
-			const FString FileName = SanitizeFileName(Source->GetName() + TEXT("__") + SourceGraph->GetName())
-								   + TEXT(".json");
+			const FString Stem = SanitizeFileName(Source->GetName() + TEXT("__") + SourceGraph->GetName());
+			FString FileName = Stem + TEXT(".json");
+			for (int32 Suffix = 2; UsedFileNames.Contains(FileName); ++Suffix)
+			{
+				FileName = FString::Printf(TEXT("%s__%d.json"), *Stem, Suffix);
+			}
+			UsedFileNames.Add(FileName);
 			if (WriteJson(Record, FPaths::Combine(OutDirectory, FileName)))
 			{
 				Written.Add(MakeShared<FJsonValueString>(FileName));
@@ -702,6 +769,7 @@ void RunScorecard(const TArray<FString>& Arguments)
 	Manifest->SetStringField(TEXT("created"), FDateTime::UtcNow().ToIso8601());
 	Manifest->SetStringField(TEXT("rules"), Rules);
 	Manifest->SetBoolField(TEXT("route_wires"), bRouteWires);
+	Manifest->SetStringField(TEXT("mode"), bPreserveMode ? TEXT("preserve") : TEXT("canonical"));
 	Manifest->SetBoolField(TEXT("shift_subsections_for_data_flow"), ProjectStyle.bShiftSubsectionsForDataFlow);
 	Manifest->SetStringField(
 		TEXT("geometry"),
@@ -715,6 +783,15 @@ void RunScorecard(const TArray<FString>& Arguments)
 	Manifest->SetNumberField(TEXT("max_knots_setting"), Settings->K2MaxGeneratedKnots);
 	Manifest->SetStringField(TEXT("style"), ProjectStyle.SourcePath);
 	Manifest->SetNumberField(TEXT("assets"), ObjectPaths.Num());
+	Manifest->SetNumberField(TEXT("listed"), Listed.Num());
+	Manifest->SetNumberField(TEXT("skipped_not_graph"), SkippedNotGraph);
+	Manifest->SetNumberField(TEXT("load_failed"), LoadFailed);
+	TArray<TSharedPtr<FJsonValue>> Missing;
+	for (const FString& Path : SkippedMissing)
+	{
+		Missing.Add(MakeShared<FJsonValueString>(Path));
+	}
+	Manifest->SetArrayField(TEXT("skipped_missing"), Missing);
 	Manifest->SetArrayField(TEXT("graphs"), Written);
 	if (!WriteJson(Manifest, FPaths::Combine(OutDirectory, TEXT("manifest.json"))))
 	{
@@ -757,8 +834,16 @@ void ScheduleScorecard(const TArray<FString>& Arguments)
 FAutoConsoleCommand ScorecardCommand(
 	TEXT("GraphFormatter.Scorecard"),
 	TEXT("Format transient copies of Blueprint graphs and write before/after geometry and metrics as JSON. ")
-		TEXT("Out=<dir> [Paths=/Game/A+/Game/B] [Assets=/Game/X.X+...] [Rules=Rule=Value+...] [Route=0|1] [Limit=N]"),
+		TEXT("Out=<dir> [Paths=/Game/A+/Game/B] [Assets=/Game/X.X+...] [AssetsFile=<file>] [Rules=Rule=Value+...] ")
+			TEXT("[Route=0|1] [Limit=N]"),
 	FConsoleCommandWithArgsDelegate::CreateStatic(&ScheduleScorecard)
 );
 } // namespace
+
+TSharedRef<FJsonObject> ExportGraphState(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot* Geometry)
+{ return CaptureState(Graph, Geometry); }
+
+TSharedRef<FJsonObject> ExportFormatResult(const K2::FK2FormatResult& Result) { return ResultToJson(Result); }
+
+bool WriteGraphRecord(const TSharedRef<FJsonObject>& Record, const FString& Path) { return WriteJson(Record, Path); }
 } // namespace GraphFormatter::Scorecard

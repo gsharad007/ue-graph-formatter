@@ -222,7 +222,11 @@ struct FLayoutSettings
 	bool bOrderSubsectionsByLifecycle{ false };
 	/** Snap every subsection's complete bounds top-left to the layout cell; the first starts at (0, 0). */
 	bool bAlignSubsectionBoundsToCell{ false };
-	/** Stack pure inputs in one left-aligned column whose first row is level with the consumer top. */
+	/**
+	 * Stack pure inputs below their consumer, left-aligned with it, in pin order: grid rows starting
+	 * one grid line below the node, inputs a microgrid apart, and a column as wide as its widest
+	 * node or stack. Inputs of inputs stack below their own consumer.
+	 */
 	bool bStackInputsFromConsumerTop{ false };
 	/** When positive, each non-primary branch subtree gets its own slice at least this many cells below earlier siblings. */
 	int32 BranchSliceGapCells{ 0 };

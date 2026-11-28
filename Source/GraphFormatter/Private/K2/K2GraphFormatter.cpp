@@ -11,10 +11,14 @@
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
+#include "Editor.h"
+#include "Editor/Transactor.h"
 #include "FormatterSettings.h"
 #include "GraphFormattingStyle.h"
 #include "GraphEditor.h"
+#include "HAL/IConsoleManager.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/K2InputWire.h"
 #include "K2/K2LayoutCore.h"
 #include "K2/K2ReadabilityScore.h"
 #include "K2/K2RerouteRouter.h"
@@ -141,6 +145,12 @@ struct FCommentBoundsChange
 struct FReadabilityMetrics
 {
 	int32 OverlapPairCount = 0;
+	/**
+	 * Overlaps a reader sees: two semantic nodes, or a reroute whose drawn centre is inside the other
+	 * node. A 42x24 reroute box grazing a node edge is guarded as an overlap but is not a visible gain
+	 * worth paying crossings for.
+	 */
+	int32 VisibleOverlapPairCount = 0;
 	TSet<FString> OverlapPairs;
 	TSet<FString> InsufficientHorizontalNodeGaps;
 	int32 BackwardExecutionEdgeCount = 0;
@@ -168,6 +178,8 @@ struct FReadabilityMetrics
 	int32 ExecutionRootOrderInversionCount = 0;
 	int32 MeasuredNodeCount = 0;
 	int32 MeasuredWirePathCount = 0;
+	int32 LongWireCount = 0;
+	double InputWireExcessDistance = 0.0;
 	bool bWorkBudgetExhausted = false;
 };
 
@@ -198,6 +210,7 @@ struct FMeasuredWirePath
 	TArray<FVector2D> RenderedPoints;
 	FBox2D RenderedBounds = FBox2D(EForceInit::ForceInit);
 	bool bExecution = false;
+	bool bInputWire = false;
 };
 
 /** One rendered wire passing through an unrelated node, kept so a rejection can explain itself. */
@@ -590,12 +603,30 @@ void MeasureNodeReadability(
 			{
 				++OutMetrics.OverlapPairCount;
 				OutMetrics.OverlapPairs.Add(Nodes[FirstIndex].Key + TEXT("|") + Nodes[SecondIndex].Key);
+				const auto CentreInside = [](const FBox2D& Knot, const FBox2D& Other)
+				{
+					const FVector2D Centre = Knot.GetCenter();
+					return Centre.X > Other.Min.X + ReadabilityEpsilon && Centre.X < Other.Max.X - ReadabilityEpsilon
+						&& Centre.Y > Other.Min.Y + ReadabilityEpsilon && Centre.Y < Other.Max.Y - ReadabilityEpsilon;
+				};
+				const bool bFirstKnot = Nodes[FirstIndex].Node->IsA<UK2Node_Knot>();
+				const bool bSecondKnot = Nodes[SecondIndex].Node->IsA<UK2Node_Knot>();
+				OutMetrics.VisibleOverlapPairCount += (!bFirstKnot && !bSecondKnot)
+														   || (bFirstKnot && CentreInside(FirstBounds, SecondBounds))
+														   || (bSecondKnot && CentreInside(SecondBounds, FirstBounds))
+														? 1
+														: 0;
 				continue;
 			}
 			// A reroute is a wire control point, not a semantic node column. Requiring a complete
 			// major-grid gutter beside its 16-pixel body blocks the exact input/output-column
 			// alignment the reroute exists to express. Positive-area overlaps remain guarded above.
 			if (Nodes[FirstIndex].Node->IsA<UK2Node_Knot>() || Nodes[SecondIndex].Node->IsA<UK2Node_Knot>())
+			{
+				continue;
+			}
+			// Rule 6 packs stacked inputs into grid rows one microgrid apart.
+			if (IsStackedInputSource(*Nodes[FirstIndex].Node) && IsStackedInputSource(*Nodes[SecondIndex].Node))
 			{
 				continue;
 			}
@@ -922,6 +953,7 @@ FPhysicalWireNodeMetrics MeasurePhysicalWireNodeIntersections(
 						return Metrics;
 					}
 					++Metrics.MeasuredWirePathCount;
+					if (IsInputWire(*OutputPin, *InputPin)) { continue; }
 
 					for (UEdGraphNode* ObstacleNode : Nodes)
 					{
@@ -1027,6 +1059,7 @@ void MeasureWireReadability(
 		Path.OutputPin = Edge.OutputPin;
 		Path.InputPin = Edge.InputPin;
 		Path.bExecution = Edge.bExecution;
+		Path.bInputWire = IsInputWire(*Edge.OutputPin, *Edge.InputPin);
 		Path.RenderedPoints = FK2RerouteRouter::BuildRenderedPolyline(
 			LogicalPoints,
 			ShouldReverseKnotTangent(Path.OutputNode, PinRecords, Positions),
@@ -1037,9 +1070,23 @@ void MeasureWireReadability(
 			OutMetrics.bWorkBudgetExhausted = true;
 			return;
 		}
-		for (const FVector2D Point : Path.RenderedPoints)
+		double RenderedLength = 0.0;
+		for (int32 PointIndex = 0; PointIndex < Path.RenderedPoints.Num(); ++PointIndex)
 		{
-			Path.RenderedBounds += Point;
+			Path.RenderedBounds += Path.RenderedPoints[PointIndex];
+			if (PointIndex > 0)
+			{
+				RenderedLength += FVector2D::Distance(Path.RenderedPoints[PointIndex - 1], Path.RenderedPoints[PointIndex]);
+			}
+		}
+		// MinimumPreferredExecutionGap is the layout cell; every caller passes it.
+		const double Cell = FMath::Max(1.0, MinimumPreferredExecutionGap);
+		OutMetrics.LongWireCount += RenderedLength > ReadabilityWeights::LongWireCells * Cell ? 1 : 0;
+		if (Path.bInputWire)
+		{
+			OutMetrics.InputWireExcessDistance += FMath::Max(
+				0.0, FVector2D::Distance(OutputAnchor, InputAnchor) - ReadabilityWeights::InputWireSlackCells * Cell
+			);
 		}
 
 		const double BackwardDistance = FMath::Max(0.0, OutputAnchor.X - InputAnchor.X);
@@ -1069,7 +1116,7 @@ void MeasureWireReadability(
 				}
 			}
 		}
-		else
+		else if (!Path.bInputWire)
 		{
 			OutMetrics.BackwardDataDistance += BackwardDistance;
 			if (BackwardDistance > ReadabilityEpsilon)
@@ -1084,6 +1131,7 @@ void MeasureWireReadability(
 
 	for (const FMeasuredWirePath& Path : WirePaths)
 	{
+		if (Path.bInputWire) { continue; }
 		for (const FAdapterNodeRecord& Node : Nodes)
 		{
 			if (Node.Node == Path.OutputNode || Node.Node == Path.InputNode) { continue; }
@@ -1572,7 +1620,7 @@ FReadabilityScoreTerms MakeReadabilityScoreTerms(const FReadabilityMetrics& Metr
 	Terms.ExecutionExecutionCrossings = Metrics.ExecutionOnlyWireCrossingCount;
 	Terms.DataExecutionCrossings = Metrics.ExecutionWireCrossingCount - Metrics.ExecutionOnlyWireCrossingCount;
 	Terms.DataDataCrossings = Metrics.DataWireCrossingCount;
-	Terms.OverlapPairs = Metrics.OverlapPairs.Num();
+	Terms.OverlapPairs = Metrics.VisibleOverlapPairCount;
 	Terms.WiresThroughNodes = Metrics.WiresThroughNodes.Num();
 	Terms.BackwardExecutionEdges = Metrics.BackwardExecutionEdgeCount;
 	Terms.NonStraightPreferredExecutionEdges = Metrics.NonStraightPreferredExecutionEdgeCount;
@@ -1580,6 +1628,8 @@ FReadabilityScoreTerms MakeReadabilityScoreTerms(const FReadabilityMetrics& Metr
 						   + Metrics.InsufficientPreferredExecutionGaps.Num();
 	Terms.BackwardDataEdges = Metrics.BackwardDataEdgeCount;
 	Terms.BackwardDataDistance = Metrics.BackwardDataDistance;
+	Terms.LongWires = Metrics.LongWireCount;
+	Terms.InputWireExcessDistance = Metrics.InputWireExcessDistance;
 	return Terms;
 }
 
@@ -1618,13 +1668,41 @@ FString FindCrossingTradeoffRegression(
 			 : FString::Printf(TEXT("the candidate's crossings are not paid for: %s"), *Tradeoff.Describe());
 }
 
+/** Measurement only, off by default: lets an undecided policy be rendered before it is chosen. */
+TAutoConsoleVariable<float> CVarExperimentBackwardExecStepAllowanceCells(
+	TEXT("GraphFormatter.Experiment.BackwardExecStepAllowanceCells"),
+	0.0f,
+	TEXT(
+		"Experiment: a step may lengthen existing backward execution wires by up to this many layout cells when it "
+		"adds no backward wire and removes a sub-cell gap. 0 keeps the strict rule."
+	)
+);
+
+[[nodiscard]]
+bool IsAllowedBackwardExecGrowth(const FReadabilityMetrics& Accepted, const FReadabilityMetrics& Candidate, const double LayoutCellSize)
+{
+	const double AllowanceCells = CVarExperimentBackwardExecStepAllowanceCells.GetValueOnGameThread();
+	if (AllowanceCells <= 0.0 || Candidate.BackwardExecutionEdgeCount > Accepted.BackwardExecutionEdgeCount)
+	{
+		return false;
+	}
+	const int32 AcceptedGaps = Accepted.InsufficientHorizontalNodeGaps.Num()
+							 + Accepted.InsufficientPreferredExecutionGaps.Num();
+	const int32 CandidateGaps = Candidate.InsufficientHorizontalNodeGaps.Num()
+							  + Candidate.InsufficientPreferredExecutionGaps.Num();
+	return CandidateGaps < AcceptedGaps
+		&& Candidate.BackwardExecutionDistance
+			   <= Accepted.BackwardExecutionDistance + AllowanceCells * LayoutCellSize + ReadabilityEpsilon;
+}
+
 [[nodiscard]]
 FString FindMonotonicStepRegression(
 	const FReadabilityMetrics& Accepted, const FReadabilityMetrics& Candidate, const double LayoutCellSize
 )
 {
-	if (Candidate.BackwardExecutionEdgeCount > Accepted.BackwardExecutionEdgeCount
-		|| Candidate.BackwardExecutionDistance > Accepted.BackwardExecutionDistance + ReadabilityEpsilon)
+	if ((Candidate.BackwardExecutionEdgeCount > Accepted.BackwardExecutionEdgeCount
+		 || Candidate.BackwardExecutionDistance > Accepted.BackwardExecutionDistance + ReadabilityEpsilon)
+		&& !IsAllowedBackwardExecGrowth(Accepted, Candidate, LayoutCellSize))
 	{
 		return FString::Printf(
 			TEXT("the step would increase backward execution wiring (edges %d->%d, distance %.0f->%.0f)"),
@@ -2046,6 +2124,127 @@ FCandidateReadabilityEvaluation EvaluateReadabilityCandidate(
 		);
 	}
 	return Evaluation;
+}
+
+/**
+ * The conservative fallback interpolates between the authored and the primary layout. Its steps are
+ * measured against both, never against the previous step, so no number of accepted steps can carry
+ * an input away from its reader or widen the graph past either layout. Slack is added to the primary
+ * side only: the next format's authored layout is this one's result, so slack on the authored side
+ * would grow the limit by one slack per format and the result would never settle.
+ */
+struct FFallbackShapeLimits
+{
+	TMap<FString, double> MaximumInputWireLengths;
+	FVector2D MaximumExtent = FVector2D::ZeroVector;
+	double LayoutCellSize = 1.0;
+};
+
+/** Input wires may grow this much beyond the longer of their authored and primary length. */
+constexpr double FallbackInputWireSlackCells = 2.0;
+/** The layout may grow this much beyond the larger of its authored and primary extent. */
+constexpr double FallbackExtentSlackCells = 8.0;
+
+[[nodiscard]]
+TOptional<double> MeasureInputWireLength(
+	const FAdapterEdgeRecord& Edge,
+	const TMap<const UEdGraphPin*, FAdapterPinRecord>& PinRecords,
+	const TMap<UEdGraphNode*, FVector2D>& Positions
+)
+{
+	if (Edge.bExecution || Edge.OutputPin == nullptr || Edge.InputPin == nullptr
+		|| !IsInputWire(*Edge.OutputPin, *Edge.InputPin))
+	{
+		return {};
+	}
+	FVector2D OutputAnchor;
+	FVector2D InputAnchor;
+	if (!TryResolveEdgeAnchors(Edge, PinRecords, Positions, OutputAnchor, InputAnchor)) { return {}; }
+	return FVector2D::Distance(OutputAnchor, InputAnchor);
+}
+
+[[nodiscard]]
+TOptional<FVector2D> MeasureSemanticExtent(TConstArrayView<FAdapterNodeRecord> Nodes, const TMap<UEdGraphNode*, FVector2D>& Positions)
+{
+	FBox2D Bounds(EForceInit::ForceInit);
+	for (const FAdapterNodeRecord& Node : Nodes)
+	{
+		if (Node.Node == nullptr || Node.Node->IsA<UK2Node_Knot>()) { continue; }
+		if (const FVector2D* Position = Positions.Find(Node.Node)) { Bounds += MakeNodeBox(*Position, Node.Size); }
+	}
+	if (!Bounds.bIsValid) { return {}; }
+	return Bounds.GetSize();
+}
+
+[[nodiscard]]
+FFallbackShapeLimits BuildFallbackShapeLimits(
+	TConstArrayView<FAdapterNodeRecord> Nodes,
+	TConstArrayView<FAdapterEdgeRecord> Edges,
+	const TMap<const UEdGraphPin*, FAdapterPinRecord>& PinRecords,
+	const TMap<UEdGraphNode*, FVector2D>& AuthoredPositions,
+	const TMap<UEdGraphNode*, FVector2D>& PrimaryPositions,
+	const double LayoutCellSize
+)
+{
+	FFallbackShapeLimits Limits;
+	Limits.LayoutCellSize = FMath::Max(1.0, LayoutCellSize);
+	for (const FAdapterEdgeRecord& Edge : Edges)
+	{
+		const TOptional<double> Authored = MeasureInputWireLength(Edge, PinRecords, AuthoredPositions);
+		const TOptional<double> Primary = MeasureInputWireLength(Edge, PinRecords, PrimaryPositions);
+		if (!Authored.IsSet() && !Primary.IsSet()) { continue; }
+		Limits.MaximumInputWireLengths.Add(
+			Edge.Key, FMath::Max(Authored.Get(0.0), Primary.Get(0.0) + FallbackInputWireSlackCells * Limits.LayoutCellSize)
+		);
+	}
+	const FVector2D AuthoredExtent = MeasureSemanticExtent(Nodes, AuthoredPositions).Get(FVector2D::ZeroVector);
+	const FVector2D PrimaryExtent = MeasureSemanticExtent(Nodes, PrimaryPositions).Get(FVector2D::ZeroVector);
+	Limits.MaximumExtent =
+		FVector2D::Max(AuthoredExtent, PrimaryExtent + FVector2D(FallbackExtentSlackCells * Limits.LayoutCellSize));
+	return Limits;
+}
+
+[[nodiscard]]
+FString FindFallbackShapeRegression(
+	const FFallbackShapeLimits& Limits,
+	TConstArrayView<FAdapterNodeRecord> Nodes,
+	TConstArrayView<FAdapterEdgeRecord> Edges,
+	const TMap<const UEdGraphPin*, FAdapterPinRecord>& PinRecords,
+	const TMap<UEdGraphNode*, FVector2D>& Positions
+)
+{
+	for (const FAdapterEdgeRecord& Edge : Edges)
+	{
+		const double* MaximumLength = Limits.MaximumInputWireLengths.Find(Edge.Key);
+		const TOptional<double> Length = MaximumLength != nullptr ? MeasureInputWireLength(Edge, PinRecords, Positions)
+																  : TOptional<double>();
+		if (Length.IsSet() && Length.GetValue() > *MaximumLength + ReadabilityEpsilon)
+		{
+			return FString::Printf(
+				TEXT(
+					"the input wire %s would be %.0f units long, more than the %.0f its authored and formatted "
+					"layouts allow"
+				),
+				*DescribeEdge(Edge),
+				Length.GetValue(),
+				*MaximumLength
+			);
+		}
+	}
+	if (const TOptional<FVector2D> Extent = MeasureSemanticExtent(Nodes, Positions);
+		Extent.IsSet()
+		&& (Extent->X > Limits.MaximumExtent.X + ReadabilityEpsilon
+			|| Extent->Y > Limits.MaximumExtent.Y + ReadabilityEpsilon))
+	{
+		return FString::Printf(
+			TEXT("the layout would grow to %.0f x %.0f, past the %.0f x %.0f its authored and formatted layouts allow"),
+			Extent->X,
+			Extent->Y,
+			Limits.MaximumExtent.X,
+			Limits.MaximumExtent.Y
+		);
+	}
+	return FString();
 }
 
 struct FConservativeFallbackResult
@@ -2833,17 +3032,18 @@ FConservativeFallbackResult BuildConservativeFallback(
 		);
 		return false;
 	};
-	const auto TryRightSideColumnShift =
-		[&ReadabilityContext,
-		 &Result,
-		 &Current,
-		 &LastRejectedMoves,
-		 &LastRejectedCoherentMove,
-		 &ConnectedNodes,
-		 &LockedNodes,
-		 &FindMetricGatedRegression,
-		 &IsOneCellForwardHorizontalExpansion,
-		 &ImprovingRightSideRejectionDiagnosticCount](UEdGraphNode& Target, const double RequiredTargetX)
+	const auto TryRightSideColumnShift = [&ReadabilityContext,
+										  &Result,
+										  &Current,
+										  &LastRejectedMoves,
+										  &LastRejectedCoherentMove,
+										  &ConnectedNodes,
+										  &LockedNodes,
+										  &FindMetricGatedRegression,
+										  &IsOneCellForwardHorizontalExpansion,
+										  &ImprovingRightSideRejectionDiagnosticCount](
+											 UEdGraphNode& Target, const UEdGraphNode& Anchor, const double RequiredTargetX
+										 )
 	{
 		if (LockedNodes.Contains(&Target)) { return false; }
 		const FVector2D* TargetPosition = Result.Positions.Find(&Target);
@@ -2860,6 +3060,17 @@ FConservativeFallbackResult BuildConservativeFallback(
 			{
 				Pending.Append(*Neighbours);
 			}
+		}
+		// A shift that carries the node the gap is measured from cannot open the gap. Accepting it
+		// anyway changes no metric, so the passes below would repeat it without end.
+		if (const FVector2D* AnchorPosition = Result.Positions.Find(&Anchor);
+			AnchorPosition != nullptr && Component.Contains(&Anchor) && !LockedNodes.Contains(&Anchor)
+			&& (Anchor.IsA<UK2Node_Knot>() ? AnchorPosition->X
+										   : FMath::GridSnap(AnchorPosition->X, ReadabilityContext.LayoutCellSize))
+					   + ReadabilityEpsilon
+				   >= ThresholdColumnX)
+		{
+			return false;
 		}
 
 		const double ColumnDeltaX = RequiredTargetX - ThresholdColumnX;
@@ -3042,7 +3253,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 			{
 				bMovedTarget = TryPosition(*Target, FVector2D(RequiredTargetX, TargetPosition->Y))
 							|| TryForwardExecutionShift(*Source, *Target, RequiredTargetX)
-							|| TryRightSideColumnShift(*Target, RequiredTargetX);
+							|| TryRightSideColumnShift(*Target, *Source, RequiredTargetX);
 			}
 			if (bMovedTarget)
 			{
@@ -3364,6 +3575,104 @@ FConservativeFallbackResult BuildConservativeFallback(
 		if (bChanged) { TryImprovingPositions(Group, FixedPointPositions); }
 	}
 
+	// Stacked inputs follow their reader. A reader that kept its authored position would otherwise
+	// leave its inputs either authored (often overlapping) or at their primary positions, beside a
+	// reader that is not there. Each input tree takes the primary layout's offsets from its reader's
+	// accepted position, as one step; if that is unsafe, each input is tried on its own. Canonical
+	// only: Preserve rebuilds its preferred layout from the accepted positions on every format, so the
+	// offsets would differ between formats and the result would not settle.
+	if (!ReadabilityContext.bPreserveHumanLayout)
+	{
+		const auto NodeKey = [&NodesByObject](const UEdGraphNode* Node)
+		{
+			const FAdapterNodeRecord* const* Record = NodesByObject.Find(Node);
+			return Record != nullptr ? (*Record)->Key : Node->GetName();
+		};
+		TMap<UEdGraphNode*, UEdGraphNode*> ReaderByInput;
+		for (const FAdapterEdgeRecord& Edge : LayoutEdges)
+		{
+			if (Edge.bExecution || Edge.OutputPin == nullptr || Edge.InputPin == nullptr
+				|| !IsInputWire(*Edge.OutputPin, *Edge.InputPin))
+			{
+				continue;
+			}
+			UEdGraphNode* Input = Edge.OutputPin->GetOwningNodeUnchecked();
+			UEdGraphNode* Reader = Edge.InputPin->GetOwningNodeUnchecked();
+			const FVector2D* InputPreferred = PreferredPositions.Find(Input);
+			const FVector2D* ReaderPreferred = PreferredPositions.Find(Reader);
+			if (Input == Reader || Reader->IsA<UK2Node_Knot>() || InputPreferred == nullptr
+				|| ReaderPreferred == nullptr || !NodesByObject.Contains(Input) || !NodesByObject.Contains(Reader))
+			{
+				continue;
+			}
+			// The reader an input is stacked under is the one the primary layout put it nearest.
+			UEdGraphNode*& Chosen = ReaderByInput.FindOrAdd(Input, Reader);
+			if (Chosen == Reader) { continue; }
+			const double ChosenDistance = FVector2D::DistSquared(*InputPreferred, PreferredPositions.FindChecked(Chosen));
+			const double Distance = FVector2D::DistSquared(*InputPreferred, *ReaderPreferred);
+			if (Distance < ChosenDistance || (Distance == ChosenDistance && NodeKey(Reader) < NodeKey(Chosen)))
+			{
+				Chosen = Reader;
+			}
+		}
+
+		const auto ResolveRoot = [&ReaderByInput](UEdGraphNode* Input)
+		{
+			UEdGraphNode* Current = Input;
+			TSet<UEdGraphNode*> Seen;
+			while (UEdGraphNode* const* Reader = ReaderByInput.Find(Current))
+			{
+				if (Seen.Contains(Current)) { return static_cast<UEdGraphNode*>(nullptr); }
+				Seen.Add(Current);
+				Current = *Reader;
+			}
+			return Current;
+		};
+		const auto ResolveTarget = [&ReaderByInput, &PreferredPositions, &Result](UEdGraphNode* Input)
+		{
+			FVector2D Offset = FVector2D::ZeroVector;
+			UEdGraphNode* Current = Input;
+			for (int32 Depth = 0; Depth < ReaderByInput.Num() + 1; ++Depth)
+			{
+				UEdGraphNode* const* Reader = ReaderByInput.Find(Current);
+				if (Reader == nullptr) { return Result.Positions.FindChecked(Current) + Offset; }
+				Offset += PreferredPositions.FindChecked(Current) - PreferredPositions.FindChecked(*Reader);
+				Current = *Reader;
+			}
+			return Result.Positions.FindChecked(Input);
+		};
+
+		TMap<UEdGraphNode*, TArray<UEdGraphNode*>> InputsByRoot;
+		for (const TPair<UEdGraphNode*, UEdGraphNode*>& Pair : ReaderByInput)
+		{
+			UEdGraphNode* Root = ResolveRoot(Pair.Key);
+			if (Root != nullptr && Result.Positions.Contains(Root) && Result.Positions.Contains(Pair.Key))
+			{
+				InputsByRoot.FindOrAdd(Root).Add(Pair.Key);
+			}
+		}
+		TArray<UEdGraphNode*> Roots;
+		InputsByRoot.GetKeys(Roots);
+		Roots.Sort([&NodeKey](const UEdGraphNode& Left, const UEdGraphNode& Right)
+				   { return NodeKey(&Left) < NodeKey(&Right); });
+		for (UEdGraphNode* Root : Roots)
+		{
+			TArray<UEdGraphNode*>& Inputs = InputsByRoot.FindChecked(Root);
+			Inputs.Sort([&NodeKey](const UEdGraphNode& Left, const UEdGraphNode& Right)
+						{ return NodeKey(&Left) < NodeKey(&Right); });
+			TMap<UEdGraphNode*, FVector2D> Targets;
+			for (UEdGraphNode* Input : Inputs)
+			{
+				Targets.Add(Input, ResolveTarget(Input));
+			}
+			if (TryPositions(Inputs, Targets)) { continue; }
+			for (UEdGraphNode* Input : Inputs)
+			{
+				TryPosition(*Input, ResolveTarget(Input));
+			}
+		}
+	}
+
 	// Semantic snapping/gutter changes can make a reroute alignment safe, while anchoring a reroute
 	// can in turn make a previously rejected semantic snap or gutter safe. Solve both layers as one
 	// bounded fixed point so those dependent corrections do not leak into a second formatter click.
@@ -3433,7 +3742,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 												  )
 												* ReadabilityContext.LayoutCellSize;
 					if (RightPosition->X + ReadabilityEpsilon >= RequiredRightX) { continue; }
-					bMovedInPass |= TryRightSideColumnShift(*Right->Node, RequiredRightX)
+					bMovedInPass |= TryRightSideColumnShift(*Right->Node, *Left->Node, RequiredRightX)
 								 || TryPosition(*Right->Node, FVector2D(RequiredRightX, RightPosition->Y));
 				}
 			}
@@ -3494,7 +3803,7 @@ FConservativeFallbackResult BuildConservativeFallback(
 				{
 					bMovedTarget = TryPosition(*Target, FVector2D(RequiredTargetX, TargetPosition->Y))
 								|| TryForwardExecutionShift(*Source, *Target, RequiredTargetX)
-								|| TryRightSideColumnShift(*Target, RequiredTargetX);
+								|| TryRightSideColumnShift(*Target, *Source, RequiredTargetX);
 				}
 				bMovedInPass |= bMovedTarget;
 			}
@@ -5318,7 +5627,9 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			RerouteEdge.bReverseInputTangent =
 				ShouldReverseKnotTangent(InputNode, PinRecords, CandidateReadabilityPositions);
 			RerouteEdge.bExistingGeneratedRoute = Edge.bExistingGeneratedRoute;
-			RerouteEdge.bReservationOnly = !Scope.Contains(OutputNode) || !Scope.Contains(InputNode);
+			// Input wires may cross nodes, so they get no new reroutes; their paths still reserve space.
+			RerouteEdge.bReservationOnly = !Scope.Contains(OutputNode) || !Scope.Contains(InputNode)
+										|| (!Edge.bExistingGeneratedRoute && IsInputWire(*Edge.OutputPin, *Edge.InputPin));
 			if (Edge.bExistingGeneratedRoute)
 			{
 				RerouteEdge.PreferredWaypoints = !Edge.PlannedRouteWaypoints.IsEmpty() ? Edge.PlannedRouteWaypoints
@@ -5553,9 +5864,150 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			}
 			return true;
 		};
-		const auto FindFallbackPhysicalRegression =
-			[&Graph, &Geometry, &OriginalPhysicalWireNodes, &Settings](const TMap<UEdGraphNode*, FVector2D>& Positions)
+		const FFallbackShapeLimits FallbackShapeLimits = BuildFallbackShapeLimits(
+			NodeRecords, EdgeRecords, PinRecords, OriginalNodePositions, CandidateReadabilityPositions, LayoutCellSize
+		);
+		// The comment guard below the fallback judges only its final layout and refuses the whole
+		// format when a comment would capture a node. Judge every fallback step by the same rule, so a
+		// step that would trip it is skipped instead of discarding every other accepted step.
+		struct FFallbackComment
 		{
+			const UEdGraphNode_Comment* Comment = nullptr;
+			FBox2D OriginalBounds = FBox2D(EForceInit::ForceInit);
+			TSet<const UEdGraphNode*> Members;
+		};
+		TArray<FFallbackComment> FallbackComments;
+		TMap<const UEdGraphNode*, FVector2D> FallbackNodeSizes;
+		for (const FAdapterNodeRecord& Node : NodeRecords)
+		{
+			FallbackNodeSizes.Add(Node.Node, Node.Size);
+		}
+		for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+		{
+			const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Pointer.Get());
+			if (Comment == nullptr) { continue; }
+			FFallbackComment& Record = FallbackComments.AddDefaulted_GetRef();
+			Record.Comment = Comment;
+			Record.OriginalBounds = ResolveCurrentNodeBounds(*Comment, Geometry);
+			for (const TObjectPtr<UEdGraphNode>& CandidatePointer : Graph.Nodes)
+			{
+				const UEdGraphNode* Candidate = CandidatePointer.Get();
+				if (Candidate != nullptr && !ValidatedGeneratedKnots.Contains(Candidate)
+					&& IsOriginalCommentMember(Graph, Geometry, *Comment, *Candidate))
+				{
+					Record.Members.Add(Candidate);
+				}
+			}
+		}
+		// Inner comments first: an outer comment's bounds include its nested comments' bounds.
+		FallbackComments.Sort(
+			[](const FFallbackComment& Left, const FFallbackComment& Right)
+			{
+				const double LeftArea = Left.OriginalBounds.GetArea();
+				const double RightArea = Right.OriginalBounds.GetArea();
+				return LeftArea != RightArea ? LeftArea < RightArea : Left.Comment->GetName() < Right.Comment->GetName();
+			}
+		);
+		const auto FindCommentViolation =
+			[&Graph, &Geometry, &Settings, &ValidatedGeneratedKnots, &FallbackComments, &FallbackNodeSizes, GridSize](
+				const TMap<UEdGraphNode*, FVector2D>& Positions, const TSet<FString>& Ignored, TSet<FString>* OutAll
+			)
+		{
+			const auto Report = [&Ignored, OutAll](const FString& Violation)
+			{
+				if (OutAll != nullptr) { OutAll->Add(Violation); }
+				return OutAll == nullptr && !Ignored.Contains(Violation);
+			};
+			const auto NodeBounds = [&Positions, &FallbackNodeSizes, &Geometry](const UEdGraphNode& Node)
+			{
+				const FVector2D* Position = Positions.Find(const_cast<UEdGraphNode*>(&Node));
+				const FVector2D* Size = FallbackNodeSizes.Find(&Node);
+				return Position != nullptr && Size != nullptr ? MakeNodeBox(*Position, *Size)
+															  : ResolveCurrentNodeBounds(Node, Geometry);
+			};
+			TMap<const UEdGraphNode*, FBox2D> PlannedCommentBounds;
+			for (const FFallbackComment& Record : FallbackComments)
+			{
+				FBox2D Content(EForceInit::ForceInit);
+				for (const UEdGraphNode* Member : Record.Members)
+				{
+					const FBox2D* Nested = PlannedCommentBounds.Find(Member);
+					Content += Nested != nullptr ? *Nested : NodeBounds(*Member);
+				}
+				FBox2D Planned = Content.bIsValid ? InflateBox(Content, static_cast<double>(Settings.K2CommentPadding))
+												  : Record.OriginalBounds;
+				Planned.Min.X = FMath::FloorToDouble(Planned.Min.X / GridSize) * GridSize;
+				Planned.Min.Y = FMath::FloorToDouble(Planned.Min.Y / GridSize) * GridSize;
+				Planned.Max.X = FMath::CeilToDouble(Planned.Max.X / GridSize) * GridSize;
+				Planned.Max.Y = FMath::CeilToDouble(Planned.Max.Y / GridSize) * GridSize;
+				PlannedCommentBounds.Add(Record.Comment, Planned);
+			}
+			for (const FFallbackComment& Record : FallbackComments)
+			{
+				const FBox2D& Planned = PlannedCommentBounds.FindChecked(Record.Comment);
+				for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+				{
+					const UEdGraphNode* Candidate = Pointer.Get();
+					if (Candidate == nullptr || Candidate == Record.Comment || Record.Members.Contains(Candidate)
+						|| ValidatedGeneratedKnots.Contains(Candidate))
+					{
+						continue;
+					}
+					const FBox2D* CandidateComment = PlannedCommentBounds.Find(Candidate);
+					const FBox2D CandidateBounds = CandidateComment != nullptr ? *CandidateComment
+																			   : NodeBounds(*Candidate);
+					const FBox2D OriginalCandidateBounds = ResolveCurrentNodeBounds(*Candidate, Geometry);
+					if (StrictlyContains(Planned, CandidateBounds)
+						&& !StrictlyContains(Record.OriginalBounds, OriginalCandidateBounds))
+					{
+						const FString Violation = FString::Printf(
+							TEXT("comment '%s' would capture unrelated node '%s'"),
+							*Record.Comment->GetName(),
+							*Candidate->GetName()
+						);
+						if (Report(Violation)) { return Violation; }
+					}
+					if (CandidateComment == nullptr) { continue; }
+					const bool bNested = StrictlyContains(Planned, CandidateBounds)
+									  || StrictlyContains(CandidateBounds, Planned);
+					if (Planned.Intersect(CandidateBounds) && !bNested
+						&& !Record.OriginalBounds.Intersect(OriginalCandidateBounds))
+					{
+						const FString Violation = FString::Printf(
+							TEXT("comment '%s' would overlap comment '%s'"), *Record.Comment->GetName(), *Candidate->GetName()
+						);
+						if (Report(Violation)) { return Violation; }
+					}
+				}
+			}
+			return FString();
+		};
+		// Only violations the authored layout does not already have count against a step.
+		TSet<FString> AuthoredCommentViolations;
+		(void)FindCommentViolation(OriginalNodePositions, TSet<FString>(), &AuthoredCommentViolations);
+		const auto FindFallbackCommentRegression =
+			[&FindCommentViolation, &AuthoredCommentViolations](const TMap<UEdGraphNode*, FVector2D>& Positions)
+		{ return FindCommentViolation(Positions, AuthoredCommentViolations, nullptr); };
+		const auto FindFallbackPhysicalRegression = [&Graph,
+													 &Geometry,
+													 &OriginalPhysicalWireNodes,
+													 &Settings,
+													 &FallbackShapeLimits,
+													 &FindFallbackCommentRegression,
+													 &NodeRecords,
+													 &EdgeRecords,
+													 &PinRecords](const TMap<UEdGraphNode*, FVector2D>& Positions)
+		{
+			if (FString ShapeRegression =
+					FindFallbackShapeRegression(FallbackShapeLimits, NodeRecords, EdgeRecords, PinRecords, Positions);
+				!ShapeRegression.IsEmpty())
+			{
+				return ShapeRegression;
+			}
+			if (FString CommentRegression = FindFallbackCommentRegression(Positions); !CommentRegression.IsEmpty())
+			{
+				return CommentRegression;
+			}
 			return FindPhysicalWireNodeRegression(
 				OriginalPhysicalWireNodes,
 				MeasurePhysicalWireNodeIntersections(Graph, Geometry, Positions, Settings.K2RoutingPlanningWorkBudget)
@@ -5972,7 +6424,11 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 					: LOCTEXT("FormatK2GraphTransaction", "Format Blueprint Graph");
 	UPackage* const GraphPackage = Graph.GetOutermost();
 	const bool bPackageWasDirty = GraphPackage != nullptr && GraphPackage->IsDirty();
-	FScopedTransaction Transaction(TransactionDescription);
+	// Rolling back is only safe when this is the outermost transaction; applying a nested one
+	// would also revert the caller's earlier edits.
+	const bool bOwnsOutermostTransaction = GEditor != nullptr && !GEditor->IsTransactionActive();
+	TOptional<FScopedTransaction> Transaction;
+	Transaction.Emplace(TransactionDescription);
 	Graph.Modify(false);
 	for (const FNodePositionChange& Change : NodeChanges)
 	{
@@ -6001,11 +6457,34 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		Result.Diagnostics.Append(RerouteResult.Diagnostics);
 	}
 
+	if (RerouteResult.HasFatalError() && bOwnsOutermostTransaction && Transaction->IsOutstanding())
+	{
+		// H3 (Docs/FORMATTING_STYLES.md): apply the recorded transaction in reverse and drop it, so
+		// the pre-format graph is back before this command returns and no Redo entry remains.
+		Transaction.Reset();
+		const bool bRolledBack = GEditor->Trans != nullptr && GEditor->Trans->Undo(false);
+		if (GraphPackage != nullptr && !bPackageWasDirty) { GraphPackage->SetDirtyFlag(false); }
+		Graph.NotifyGraphChanged();
+		if (GraphEditor != nullptr) { RestoreSelection(*GraphEditor, OriginalSelection); }
+		Result.Status = EK2FormatStatus::LayoutFailed;
+		Result.RoutedWireCount = 0;
+		Result.CreatedKnotCount = 0;
+		Result.Message =
+			bRolledBack
+				? TEXT("A reroute boundary failed and its original direct link could not be restored; the whole format was rolled back.")
+				: TEXT(
+					  "A reroute boundary failed and its original direct link could not be restored, and automatic "
+					  "rollback failed. "
+					  "Use Undo now."
+				  );
+		return Result;
+	}
+
 	Result.MovedNodeCount = NodeChanges.Num();
 	Result.ResizedCommentCount = CommentChanges.Num();
 	if (!Result.WasModified() && !RerouteResult.HasFatalError())
 	{
-		Transaction.Cancel();
+		Transaction->Cancel();
 		if (GraphPackage != nullptr && !bPackageWasDirty) { GraphPackage->SetDirtyFlag(false); }
 		Result.Status = EK2FormatStatus::NoChanges;
 		Result.bSafetyRejected = bPrimaryLayoutRejected;
@@ -6034,12 +6513,12 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	if (GraphEditor != nullptr) { RestoreSelection(*GraphEditor, OriginalSelection); }
 	if (RerouteResult.HasFatalError())
 	{
-		// Keep the outer transaction: if Unreal ever rejects both schema restoration and the
-		// verified low-level restoration fallback, the user still has one atomic Undo path.
+		// Nested inside a caller's transaction (or no transaction system): rolling back here would
+		// revert the caller's work too, so the caller's single Undo remains the recovery path.
 		Result.Status = EK2FormatStatus::LayoutFailed;
 		Result.Message = TEXT(
 			"A reroute boundary failed and its original direct link could not be restored. "
-			"The operation was retained as one transaction; undo it immediately."
+			"The format ran inside another transaction and was not rolled back; undo it immediately."
 		);
 		return Result;
 	}

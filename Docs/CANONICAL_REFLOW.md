@@ -1,5 +1,8 @@
 # Canonical Reflow contract
 
+> To be superseded by [FORMATTING_STYLES.md](FORMATTING_STYLES.md) (PROPOSED, 2026-11-28):
+> one constraint ruleset with a Document and a Tidy style, no comparison gate or fallback.
+
 This document is the source-of-truth behavioral contract for Blueprint/K2
 formatting in Labrador. The checked-in [`Labrador/.graphformatter`](../../../../.graphformatter)
 file selects the project policy in the same way that `.clang-format` selects a

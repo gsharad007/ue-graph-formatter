@@ -16,6 +16,7 @@
 #include "Framework/Application/SlateApplication.h"
 #include "GraphEditor.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/TransientBlueprintCopy.h"
 #include "K2Node.h"
 #include "Misc/AutomationTest.h"
 #include "SGraphPanel.h"
@@ -402,13 +403,8 @@ bool FLoomLiftCatWalkLiveSlateRegressionTest::RunTest(const FString& Parameters)
 	UPackage* SourcePackage = SourceBlueprint->GetOutermost();
 	const bool bSourcePackageWasDirty = SourcePackage != nullptr && SourcePackage->IsDirty();
 
-	const FName WorkingBlueprintName =
-		MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("GF_LiveSlate_BP_LoomLiftCatWalk"));
-	UBlueprint* WorkingBlueprint =
-		DuplicateObject<UBlueprint>(SourceBlueprint, GetTransientPackage(), WorkingBlueprintName);
+	UBlueprint* WorkingBlueprint = DuplicateBlueprintKeepingName(*SourceBlueprint, TEXT("LiveSlate"));
 	if (!TestNotNull(TEXT("creates a transient BP_LoomLiftCatWalk copy"), WorkingBlueprint)) { return false; }
-	WorkingBlueprint->ClearFlags(RF_Public | RF_Standalone);
-	WorkingBlueprint->SetFlags(RF_Transient | RF_Transactional);
 	UEdGraph* WorkingGraph = LiveSlateRegressionPrivate::FindGraph(*WorkingBlueprint, TEXT("EventGraph"));
 	if (!TestNotNull(TEXT("finds the transient EventGraph"), WorkingGraph)) { return false; }
 

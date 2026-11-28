@@ -18,6 +18,7 @@
 namespace GraphFormatter::K2Layout::DocumentRulesTests
 {
 inline constexpr double Cell = 128.0;
+inline constexpr double Microgrid = 16.0;
 inline constexpr double Tolerance = 0.001;
 
 struct FBounds
@@ -277,10 +278,24 @@ inline double PortY(const FNodeSnapshot& Node, const TCHAR* Port)
 	return Found != nullptr ? Found->Offset.Y : 0.0;
 }
 
+[[nodiscard]]
+inline bool IsPureProvider(const FGraphSnapshot& Snapshot, const FString& Key)
+{
+	const FNodeSnapshot* Node = FindSnapshot(Snapshot, Key);
+	return Node != nullptr && Node->bIsPure;
+}
+
+/** First grid line at least one microgrid below Bottom, measured from a grid-aligned origin. */
+[[nodiscard]]
+inline double NextGridLineBelow(const double Bottom)
+{ return FMath::CeilToDouble((Bottom + Microgrid) / Cell) * Cell; }
+
 /**
  * Every pin-aligned (horizontal) wire whose straight run passes through the interior of an
  * unrelated node. This is the dominant wire-under-node pattern the adapter's physical gate
  * rejects, measured on plan geometry: a straight Kismet wire renders as its straight segment.
+ * Input wires from pure providers are exempt, as in the gate: rule 6 stacks inputs below their
+ * consumer, so their wires cross nodes by design.
  */
 [[nodiscard]]
 inline TArray<FString> StraightWiresThroughNodes(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan)
@@ -319,6 +334,7 @@ inline TArray<FString> StraightWiresThroughNodes(const FGraphSnapshot& Snapshot,
 	}
 	for (const FDataEdgeSnapshot& Edge : Snapshot.DataEdges)
 	{
+		if (IsPureProvider(Snapshot, Edge.Source.Node.Value)) { continue; }
 		CheckWire(Edge.Key.Value, Edge.Source, Edge.Target);
 	}
 	return Hits;
@@ -400,10 +416,41 @@ inline FGraphSnapshot MakeInputStackScenario()
 }
 
 /**
- /**
-  * R6 shared input: Shared feeds Early's second input and Late's first input. A provider placed by
-  * pin order alone sits beside Late, making its wire to the earlier column run backward.
-  */
+ * R6 row packing: Call (256 wide) reads four 64-wide inputs. Three fit one row a microgrid apart;
+ * the fourth does not fit the rest of the row and starts the next grid line.
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeRowPackingScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Call"), FVector2D{ 500.0, 0.0 }, FVector2D{ 256.0, 160.0 }, 1, 4));
+	const TCHAR* const Inputs[] = { TEXT("P0"), TEXT("P1"), TEXT("P2"), TEXT("P3") };
+	for (int32 Index = 0; Index < 4; ++Index)
+	{
+		Snapshot.Nodes.Add(MakeProvider(Inputs[Index], FVector2D{ 300.0, 400.0 - 100.0 * Index }, FVector2D{ 64.0, 48.0 }));
+		AddData(Snapshot, Inputs[Index], TEXT("Call"), Index);
+	}
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Call"));
+	return Snapshot;
+}
+
+/** R6 slice width: Call's only input is wider than Call, so the next column must clear the input. */
+[[nodiscard]]
+inline FGraphSnapshot MakeWideInputScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Call"), FVector2D{ 400.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Next"), FVector2D{ 800.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("Wide"), FVector2D{ 200.0, 300.0 }, FVector2D{ 400.0, 64.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Call"));
+	AddExec(Snapshot, TEXT("Call"), 0, TEXT("Next"));
+	AddData(Snapshot, TEXT("Wide"), TEXT("Call"), 0);
+	return Snapshot;
+}
+
+/** R6 shared input: Shared feeds Early's second input and Late's first input. */
 [[nodiscard]]
 inline FGraphSnapshot MakeSharedInputScenario()
 {

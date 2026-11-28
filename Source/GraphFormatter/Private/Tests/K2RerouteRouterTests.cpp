@@ -10,12 +10,19 @@
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphSchema_K2.h"
+#include "Editor.h"
+#include "Editor/Transactor.h"
 #include "Engine/Blueprint.h"
+#include "Engine/BlueprintGeneratedClass.h"
+#include "GameFramework/Actor.h"
 #include "K2Node_DeadClass.h"
 #include "K2Node_Knot.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/AutomationTest.h"
+#include "ScopedTransaction.h"
 #include "UObject/MetaData.h"
 #include "UObject/Package.h"
+#include "UObject/StrongObjectPtr.h"
 #include "UObject/UObjectGlobals.h"
 
 namespace GraphFormatter::K2::Tests
@@ -430,6 +437,68 @@ bool FK2ReroutePlanApplySeparationTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("applying the plan routes one wire"), Result.RoutedWires, 1);
 	TestTrue(TEXT("applying the plan creates reroute nodes"), Result.CreatedKnots > 0);
 	TestFalse(TEXT("applying the plan removes the direct link"), HasDirectLink(*Fixture.Source, *Fixture.Destination));
+	return true;
+}
+
+// H3 (Docs/FORMATTING_STYLES.md): the formatter's fatal path rolls back by applying its own outermost
+// transaction with Undo(false). This checks that installed knots and relinked pins are recorded in
+// that transaction, which the end-to-end atomic test cannot show while no fixture installs a route.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2RerouteTransactionRollbackTest,
+	"Project.Unit Tests.GraphFormatter.K2Routing.AppliedRouteRollsBackWithItsTransaction",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2RerouteTransactionRollbackTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	if (GEditor == nullptr || GEditor->Trans == nullptr || GEditor->IsTransactionActive())
+	{
+		AddError(TEXT("An idle editor transaction buffer is required."));
+		return false;
+	}
+	// Unreal's Blueprint undo handler needs a real generated class, which MakeGraph's bare Blueprint lacks.
+	UPackage* Package = CreatePackage(
+		*FString::Printf(TEXT("/Temp/GraphFormatterRoutingTests/R_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits))
+	);
+	Package->SetFlags(RF_Transient);
+	const TStrongObjectPtr<UBlueprint> Blueprint(
+		FKismetEditorUtilities::CreateBlueprint(
+			AActor::StaticClass(),
+			Package,
+			TEXT("BP_RouteRollback"),
+			BPTYPE_Normal,
+			UBlueprint::StaticClass(),
+			UBlueprintGeneratedClass::StaticClass()
+		)
+	);
+	FRouteFixture Fixture;
+	Fixture.Graph = Blueprint->UbergraphPages[0];
+	Fixture.Source = AddKnot(*Fixture.Graph, FVector2D(400.0, 100.0));
+	Fixture.Destination = AddKnot(*Fixture.Graph, FVector2D(100.0, 100.0));
+	Connect(*Fixture.Graph, *Fixture.Source, *Fixture.Destination);
+	const FRerouteEdge Edge = MakeEdge(Fixture, TEXT("Rollback.LogicalEdge"));
+	const TSet<UEdGraphNode*> Scope = { Fixture.Source, Fixture.Destination };
+	const int32 OriginalNodeCount = Fixture.Graph->Nodes.Num();
+	const int32 QueueBefore = GEditor->Trans->GetQueueLength();
+	const FReroutePlan Plan = FK2RerouteRouter::Plan(
+		MakeArrayView(&Edge, 1), TConstArrayView<FRerouteObstacle>(), Scope, FRerouteSettings(), 16.0
+	);
+	{
+		const FScopedTransaction Transaction(FText::FromString(TEXT("GraphFormatter rollback test")));
+		Fixture.Graph->Modify(false);
+		const FRerouteResult Result = FK2RerouteRouter::ApplyPlan(*Fixture.Graph, Plan);
+		TestEqual(TEXT("precondition: one wire is routed"), Result.RoutedWires, 1);
+		TestTrue(TEXT("precondition: reroute nodes are created"), Result.CreatedKnots > 0);
+		TestFalse(TEXT("precondition: the direct link is replaced"), HasDirectLink(*Fixture.Source, *Fixture.Destination));
+	}
+
+	TestTrue(TEXT("the transaction applies in reverse"), GEditor->Trans->Undo(false));
+	TestEqual(TEXT("no Undo entry remains"), GEditor->Trans->GetQueueLength(), QueueBefore);
+	TestEqual(TEXT("every created reroute node is gone"), Fixture.Graph->Nodes.Num(), OriginalNodeCount);
+	TestTrue(TEXT("the direct link is back"), HasDirectLink(*Fixture.Source, *Fixture.Destination));
+	TestEqual(TEXT("the source has exactly its original link"), Fixture.Source->GetOutputPin()->LinkedTo.Num(), 1);
+	TestEqual(TEXT("the destination has exactly its original link"), Fixture.Destination->GetInputPin()->LinkedTo.Num(), 1);
 	return true;
 }
 

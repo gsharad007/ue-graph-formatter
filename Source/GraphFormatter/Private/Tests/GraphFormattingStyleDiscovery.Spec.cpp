@@ -219,7 +219,7 @@ void FGraphFormattingStyleDiscoverySpec::Define()
 				   Write(
 					   TEXT(""),
 					   TEXT("Version = 1\nSubsectionOrder = Lifecycle\nAlignSubsectionBounds = true\nDocumentOrigin = GraphOrigin\n")
-						   TEXT("InputLayout = StackFromConsumerTop\nBranchSliceGapCells = 4\nColumnReroutes = true\n")
+						   TEXT("InputLayout = StackBelowConsumer\nBranchSliceGapCells = 4\nColumnReroutes = true\n")
 							   TEXT("MaxRerouteKnotsPerWire = 16\nSubsectionDataFlow = ShiftRight\n")
 				   );
 				   const FGraphFormattingStyle Style = LoadAt(TEXT(""));
@@ -232,6 +232,15 @@ void FGraphFormattingStyleDiscoverySpec::Define()
 				   TestTrue(TEXT("column reroutes"), Style.bColumnReroutes);
 				   TestEqual(TEXT("knot cap"), Style.MaxRerouteKnotsPerWire, 16);
 				   TestTrue(TEXT("data flow shift"), Style.bShiftSubsectionsForDataFlow);
+			   });
+
+			It(TEXT("Given the earlier input layout name when loaded then inputs still stack"),
+			   [this]()
+			   {
+				   Write(TEXT(""), TEXT("Version = 1\nInputLayout = StackFromConsumerTop\n"));
+				   const FGraphFormattingStyle Style = LoadAt(TEXT(""));
+				   TestTrue(TEXT("valid"), Style.bIsValid);
+				   TestTrue(TEXT("stacked inputs"), Style.bStackInputsFromConsumerTop);
 			   });
 
 			It(TEXT("Given legacy values when loaded then the switches are off"),

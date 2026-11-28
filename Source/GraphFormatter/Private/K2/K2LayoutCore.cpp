@@ -99,6 +99,13 @@ struct FNodeState
 	int32 Vertex{ INDEX_NONE };
 	/** The consumer a pure provider was placed against; providers move with their consumer's slice. */
 	int32 ProviderAnchor{ INDEX_NONE };
+	/** R6: the consumer this input stacks below, its stacked inputs in pin order, and their block. */
+	int32 StackOwner{ INDEX_NONE };
+	TArray<int32> StackChildren;
+	/** Top-left relative to StackOwner's top-left. */
+	FVector2D StackOffset{ FVector2D::ZeroVector };
+	/** This node plus everything stacked below it. */
+	FVector2D StackBlock{ FVector2D::ZeroVector };
 	/** Branch-slice path from the subsection root: one child index per branching ancestor. */
 	TArray<int32> SliceKey;
 	bool bPlaced{ false };
@@ -238,8 +245,10 @@ private:
 	void BuildExecutionVertices();
 	void BuildBranchConstraints();
 	void OrderExecutionLayers();
+	void BuildInputStacks();
 	void PlaceExecutionLayers();
 	void PlacePureDataNodes();
+	void PlaceStackedInputs();
 	void PlaceDataNodesAndSlices();
 	void BuildSliceKeys();
 	void SeparateBranchSlices();
@@ -300,9 +309,14 @@ private:
 		const FNodeState& Node, double X, double DesiredY, EProviderSide ProviderSide, const TArray<FRect>& Obstacles
 	) const;
 	[[nodiscard]]
-	double FindStackedProviderY(const FNodeState& Node, double X, double OriginY, const TArray<FRect>& Obstacles) const;
+	FVector2D LayoutStackNaturally(int32 NodeIndex);
 	[[nodiscard]]
-	double MeasureStackedInputCorridor(const FComponentState& Component, int32 Rank) const;
+	FVector2D PackStackChildren(int32 NodeIndex, double RowWidth);
+	void PlaceStackChildren(int32 NodeIndex);
+	[[nodiscard]]
+	bool UsesInputStacks() const;
+	[[nodiscard]]
+	double StackMicrogrid() const;
 	[[nodiscard]]
 	TArray<int32> ForwardExecutionChildren(int32 NodeIndex) const;
 	[[nodiscard]]
@@ -392,6 +406,10 @@ bool FLayoutBuilder::IsPreserveMode() const
 bool FLayoutBuilder::UsesDocumentRule(const bool bRule) const { return bRule && !IsPreserveMode(); }
 
 bool FLayoutBuilder::UsesBranchSlices() const { return UsesDocumentRule(Settings.BranchSliceGapCells > 0); }
+
+bool FLayoutBuilder::UsesInputStacks() const { return UsesDocumentRule(Settings.bStackInputsFromConsumerTop); }
+
+double FLayoutBuilder::StackMicrogrid() const { return FMath::Max(1.0, Settings.GridSize.X); }
 
 double FLayoutBuilder::LayoutCell() const { return Settings.LayoutCellSize; }
 
@@ -2031,43 +2049,189 @@ double FLayoutBuilder::MeasurePureInputCorridor(const int32 NodeIndex, TSet<int3
 	return Width;
 }
 
-double FLayoutBuilder::MeasureStackedInputCorridor(const FComponentState& Component, const int32 Rank) const
+void FLayoutBuilder::BuildInputStacks()
 {
-	// Providers are placed one column per provider depth, each as wide as its widest member and
-	// snapped down to the cell grid. Rounding every depth up to whole cells keeps the left-most
-	// column at least the configured gap clear of the previous execution column.
-	const double ProviderGap = FMath::Max(Settings.PureNodeHorizontalSpacing, LayoutCell());
-	TArray<int32> Level;
-	for (const int32 VertexIndex : Component.Layers[Rank])
+	if (!UsesInputStacks()) { return; }
+	const auto IsStackedInput = [this](const FNodeState& Node)
+	{ return Node.Snapshot.bIsPure && !IsExecutionParticipant(Node); };
+	const auto EarlierExecution = [this](const int32 A, const int32 B)
 	{
-		if (!Vertices[VertexIndex].bVirtual) { Level.Add(Vertices[VertexIndex].Node); }
-	}
-	TSet<int32> Visited;
-	double Corridor = 0.0;
-	while (!Level.IsEmpty())
+		const auto OrderOf = [this](const FNodeState& Node)
+		{ return Node.Vertex != INDEX_NONE ? Vertices[Node.Vertex].Order : MAX_int32; };
+		if (Nodes[A].Rank != Nodes[B].Rank) { return Nodes[A].Rank < Nodes[B].Rank; }
+		if (OrderOf(Nodes[A]) != OrderOf(Nodes[B])) { return OrderOf(Nodes[A]) < OrderOf(Nodes[B]); }
+		return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
+	};
+	const auto PortOrderInto = [this](const int32 Source, const int32 Target)
 	{
-		TArray<int32> Next;
-		double Widest = 0.0;
-		for (const int32 Consumer : Level)
+		int32 Order = MAX_int32;
+		for (const int32 EdgeIndex : Nodes[Source].DataOut)
 		{
-			for (const int32 EdgeIndex : Nodes[Consumer].DataIn)
+			const FDataEdgeState& Edge = DataEdges[EdgeIndex];
+			if (Edge.TargetNode == Target)
 			{
-				const int32 ProviderIndex = DataEdges[EdgeIndex].SourceNode;
-				const FNodeState& Provider = Nodes[ProviderIndex];
-				if (Provider.Component != Nodes[Consumer].Component || IsExecutionParticipant(Provider)
-					|| Visited.Contains(ProviderIndex))
-				{
-					continue;
-				}
-				Visited.Add(ProviderIndex);
-				Next.Add(ProviderIndex);
-				Widest = FMath::Max(Widest, Provider.Snapshot.Size.X);
+				Order = FMath::Min(Order, GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.SemanticOrder);
 			}
 		}
-		if (!Next.IsEmpty()) { Corridor += SnapUp(Widest + ProviderGap, LayoutCell()); }
-		Level = MoveTemp(Next);
+		return Order;
+	};
+
+	// An input stacks below its earliest execution consumer, so a shared value reads from the start
+	// of its first use. Inputs that only feed other inputs stack below one of them.
+	TArray<int32> PureOnly;
+	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
+	{
+		FNodeState& Node = Nodes[NodeIndex];
+		Node.StackOwner = INDEX_NONE;
+		Node.StackChildren.Reset();
+		if (!IsStackedInput(Node)) { continue; }
+		int32 Best = INDEX_NONE;
+		for (const int32 EdgeIndex : Node.DataOut)
+		{
+			const int32 Target = DataEdges[EdgeIndex].TargetNode;
+			if (Target == NodeIndex || Nodes[Target].Component != Node.Component || !IsExecutionParticipant(Nodes[Target]))
+			{
+				continue;
+			}
+			if (Best == INDEX_NONE || EarlierExecution(Target, Best)) { Best = Target; }
+		}
+		if (Best != INDEX_NONE) { Node.StackOwner = Best; }
+		else
+		{
+			PureOnly.Add(NodeIndex);
+		}
 	}
-	return Corridor;
+	PureOnly.Sort([this](const int32 A, const int32 B)
+				  { return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value); });
+	for (const int32 NodeIndex : PureOnly)
+	{
+		FNodeState& Node = Nodes[NodeIndex];
+		int32 Best = INDEX_NONE;
+		for (const int32 EdgeIndex : Node.DataOut)
+		{
+			const int32 Target = DataEdges[EdgeIndex].TargetNode;
+			if (Target == NodeIndex || Nodes[Target].Component != Node.Component || !IsStackedInput(Nodes[Target]))
+			{
+				continue;
+			}
+			bool bCycle = false;
+			for (int32 Step = 0, Current = Target; Current != INDEX_NONE && Step < Nodes.Num(); ++Step)
+			{
+				bCycle |= Current == NodeIndex;
+				Current = Nodes[Current].StackOwner;
+			}
+			if (bCycle) { continue; }
+			if (Best == INDEX_NONE || StableLess(Nodes[Target].Snapshot.Key.Value, Nodes[Best].Snapshot.Key.Value))
+			{
+				Best = Target;
+			}
+		}
+		Node.StackOwner = Best;
+	}
+	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
+	{
+		if (Nodes[NodeIndex].StackOwner != INDEX_NONE)
+		{
+			Nodes[Nodes[NodeIndex].StackOwner].StackChildren.Add(NodeIndex);
+		}
+	}
+	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
+	{
+		Nodes[NodeIndex].StackChildren.Sort(
+			[this, NodeIndex, &PortOrderInto](const int32 A, const int32 B)
+			{
+				const int32 Left = PortOrderInto(A, NodeIndex);
+				const int32 Right = PortOrderInto(B, NodeIndex);
+				return Left != Right ? Left < Right : StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
+			}
+		);
+	}
+
+	// Every stack is laid out below its own node first. A column is as wide as its widest node or
+	// input stack, and an execution node's stacks may use that whole width before wrapping.
+	for (FComponentState& Component : Components)
+	{
+		for (const TArray<int32>& Layer : Component.Layers)
+		{
+			double ColumnWidth = 0.0;
+			for (const int32 VertexIndex : Layer)
+			{
+				const FVertexState& Vertex = Vertices[VertexIndex];
+				ColumnWidth = FMath::Max(ColumnWidth, Vertex.Size.X);
+				if (Vertex.bVirtual) { continue; }
+				for (const int32 Child : Nodes[Vertex.Node].StackChildren)
+				{
+					ColumnWidth = FMath::Max(ColumnWidth, LayoutStackNaturally(Child).X);
+				}
+			}
+			for (const int32 VertexIndex : Layer)
+			{
+				FVertexState& Vertex = Vertices[VertexIndex];
+				if (Vertex.bVirtual || Nodes[Vertex.Node].StackChildren.IsEmpty()) { continue; }
+				Nodes[Vertex.Node].StackBlock = PackStackChildren(Vertex.Node, ColumnWidth);
+				Vertex.Size = Nodes[Vertex.Node].StackBlock;
+			}
+		}
+	}
+	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
+	{
+		if (IsStackedInput(Nodes[NodeIndex]) && Nodes[NodeIndex].StackOwner == INDEX_NONE)
+		{
+			(void)LayoutStackNaturally(NodeIndex);
+		}
+	}
+}
+
+FVector2D FLayoutBuilder::LayoutStackNaturally(const int32 NodeIndex)
+{
+	double RowWidth = Nodes[NodeIndex].Snapshot.Size.X;
+	for (const int32 Child : Nodes[NodeIndex].StackChildren)
+	{
+		RowWidth = FMath::Max(RowWidth, LayoutStackNaturally(Child).X);
+	}
+	Nodes[NodeIndex].StackBlock = PackStackChildren(NodeIndex, RowWidth);
+	return Nodes[NodeIndex].StackBlock;
+}
+
+FVector2D FLayoutBuilder::PackStackChildren(const int32 NodeIndex, const double RowWidth)
+{
+	// Rows start on the first grid line at least one microgrid below what is above them and are
+	// measured from the node's top-left; inputs in a row are one microgrid apart on the microgrid.
+	const double Microgrid = StackMicrogrid();
+	const auto NextGridLine = [this, Microgrid](const double Bottom) { return SnapUp(Bottom + Microgrid, LayoutCell()); };
+	FNodeState& Node = Nodes[NodeIndex];
+	FVector2D Block = Node.Snapshot.Size;
+	double RowTop = NextGridLine(Node.Snapshot.Size.Y);
+	double RowBottom = RowTop;
+	double X = 0.0;
+	for (const int32 Child : Node.StackChildren)
+	{
+		const FVector2D ChildBlock = Nodes[Child].StackBlock;
+		if (X > 0.0 && X + ChildBlock.X > RowWidth + UE_DOUBLE_KINDA_SMALL_NUMBER)
+		{
+			RowTop = NextGridLine(RowBottom);
+			RowBottom = RowTop;
+			X = 0.0;
+		}
+		Nodes[Child].StackOffset = FVector2D{ X, RowTop };
+		RowBottom = FMath::Max(RowBottom, RowTop + ChildBlock.Y);
+		Block.X = FMath::Max(Block.X, X + ChildBlock.X);
+		Block.Y = FMath::Max(Block.Y, RowBottom);
+		X = SnapUp(X + ChildBlock.X + Microgrid, Microgrid);
+	}
+	return Block;
+}
+
+void FLayoutBuilder::PlaceStackChildren(const int32 NodeIndex)
+{
+	for (const int32 Child : Nodes[NodeIndex].StackChildren)
+	{
+		FNodeState& Input = Nodes[Child];
+		Input.Position = Nodes[NodeIndex].Position + Input.StackOffset;
+		Input.ProviderAnchor = NodeIndex;
+		Input.bPlaced = true;
+		PlaceStackChildren(Child);
+	}
 }
 
 void FLayoutBuilder::PositionRankColumns(FComponentState& Component)
@@ -2097,10 +2261,6 @@ void FLayoutBuilder::PositionRankColumns(FComponentState& Component)
 					AuthoredRankPositions[Rank].Add(Vertex.OriginalPosition.X);
 				}
 			}
-		}
-		if (UsesDocumentRule(Settings.bStackInputsFromConsumerTop))
-		{
-			RankInputCorridors[Rank] = MeasureStackedInputCorridor(Component, Rank);
 		}
 	}
 	double X = 0.0;
@@ -2349,25 +2509,6 @@ double FLayoutBuilder::FindCollisionFreeProviderY(
 	return IsGridEnabled() ? (bAbove ? SnapDown(Extreme, PlacementGrid) : SnapUp(Extreme, PlacementGrid)) : Extreme;
 }
 
-double FLayoutBuilder::FindStackedProviderY(
-	const FNodeState& Node, const double X, const double OriginY, const TArray<FRect>& Obstacles
-) const
-{
-	// Rows are whole cells below the consumer's top, so every input in a stack shares the
-	// consumer's vertical rhythm even when execution-pin alignment leaves the consumer off-grid.
-	// Each collision moves the candidate strictly past one obstacle, so this terminates.
-	double Y = OriginY;
-	for (int32 Attempt = 0; Attempt <= Obstacles.Num(); ++Attempt)
-	{
-		const FRect Candidate{ X, Y, X + Node.Snapshot.Size.X, Y + Node.Snapshot.Size.Y };
-		const FRect* Blocking = Obstacles.FindByPredicate([&Candidate](const FRect& Obstacle)
-														  { return RectsOverlap(Candidate, Obstacle); });
-		if (Blocking == nullptr) { return Y; }
-		Y = OriginY + SnapUp(Blocking->Bottom - OriginY, LayoutCell());
-	}
-	return Y;
-}
-
 void FLayoutBuilder::PlacePureNode(
 	const int32 NodeIndex,
 	const TArray<int32>& PlacedTargets,
@@ -2416,50 +2557,14 @@ void FLayoutBuilder::PlacePureNode(
 		if (bHasMinimumX) { DesiredX = SnapUp(FMath::Max(DesiredX, MinimumX), LayoutCell()); }
 	}
 	double DesiredY = Median(MoveTemp(DesiredPinYs));
-	const bool bStackFromTop = UsesDocumentRule(Settings.bStackInputsFromConsumerTop) && PrimaryTarget != INDEX_NONE;
 	if (PrimaryTarget != INDEX_NONE)
 	{
 		const FNodeState& Target = Nodes[PrimaryTarget];
 		const double VerticalGap = FMath::Max(Settings.PureNodeVerticalSpacing, LayoutCell());
-		if (bStackFromTop)
-		{
-			// Every wire entering an execution node crosses this provider column at its pin row, so
-			// the stack begins on the first whole cell below the node's lowest wired input pin.
-			// Nested providers feed a pure node, whose rows only their own wires use.
-			double WiredBandBottom = 0.0;
-			bool bHasWiredPin = false;
-			if (IsExecutionParticipant(Target))
-			{
-				const auto Consider = [this, &Target, &WiredBandBottom, &bHasWiredPin](const int32 PortIndex)
-				{
-					const double PinY = Target.Ports[PortIndex].Snapshot.Offset.Y;
-					WiredBandBottom = bHasWiredPin ? FMath::Max(WiredBandBottom, PinY) : PinY;
-					bHasWiredPin = true;
-				};
-				for (const int32 EdgeIndex : Target.ExecutionIn)
-				{
-					Consider(ExecutionEdges[EdgeIndex].TargetPort);
-				}
-				for (const int32 EdgeIndex : Target.DataIn)
-				{
-					Consider(DataEdges[EdgeIndex].TargetPort);
-				}
-			}
-			DesiredY = Target.Position.Y
-					 + (bHasWiredPin ? SnapUp(WiredBandBottom + FMath::Max(GridY(), 1.0), LayoutCell()) : 0.0);
-		}
-		else if (ProviderSide == EProviderSide::Above)
-		{
-			DesiredY = Target.Position.Y - VerticalGap - Node.Snapshot.Size.Y;
-		}
-		else
-		{
-			DesiredY = Target.Position.Y + Target.Snapshot.Size.Y + VerticalGap;
-		}
+		DesiredY = ProviderSide == EProviderSide::Above ? Target.Position.Y - VerticalGap - Node.Snapshot.Size.Y
+														: Target.Position.Y + Target.Snapshot.Size.Y + VerticalGap;
 	}
-	const double PositionY = bStackFromTop
-							   ? FindStackedProviderY(Node, DesiredX, DesiredY, Obstacles)
-							   : FindCollisionFreeProviderY(Node, DesiredX, DesiredY, ProviderSide, Obstacles);
+	const double PositionY = FindCollisionFreeProviderY(Node, DesiredX, DesiredY, ProviderSide, Obstacles);
 	Node.Position = FVector2D{ DesiredX, PositionY };
 	Node.ProviderAnchor = PrimaryTarget;
 	Node.bPlaced = true;
@@ -2491,22 +2596,9 @@ void FLayoutBuilder::PlacePureWave(FComponentState& Component, TArray<int32>& Re
 			{
 				Candidate.Targets.AddUnique(Edge.TargetNode);
 				const int32 PortOrder = GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.SemanticOrder;
-				// A shared input sits before its leftmost consumer so none of its wires run backward.
-				const bool bLeftmostFirst =
-					UsesDocumentRule(Settings.bStackInputsFromConsumerTop) && Candidate.PrimaryTarget != INDEX_NONE
-					&& !FMath::IsNearlyEqual(Nodes[Edge.TargetNode].Position.X, Nodes[Candidate.PrimaryTarget].Position.X);
-				if (bLeftmostFirst)
-				{
-					if (Nodes[Edge.TargetNode].Position.X < Nodes[Candidate.PrimaryTarget].Position.X)
-					{
-						Candidate.PrimaryTarget = Edge.TargetNode;
-						Candidate.TargetPortOrder = PortOrder;
-					}
-				}
-				else if (
-					Candidate.PrimaryTarget == INDEX_NONE || PortOrder < Candidate.TargetPortOrder
-					|| (PortOrder == Candidate.TargetPortOrder && AuthoredNodeLess(Edge.TargetNode, Candidate.PrimaryTarget))
-				)
+				if (Candidate.PrimaryTarget == INDEX_NONE || PortOrder < Candidate.TargetPortOrder
+					|| (PortOrder == Candidate.TargetPortOrder
+						&& AuthoredNodeLess(Edge.TargetNode, Candidate.PrimaryTarget)))
 				{
 					Candidate.PrimaryTarget = Edge.TargetNode;
 					Candidate.TargetPortOrder = PortOrder;
@@ -2529,10 +2621,6 @@ void FLayoutBuilder::PlacePureWave(FComponentState& Component, TArray<int32>& Re
 				const double ProviderCenter = Provider.Snapshot.OriginalPosition.Y + Provider.Snapshot.Size.Y * 0.5;
 				const double TargetCenter = PrimaryTarget.Snapshot.OriginalPosition.Y + PrimaryTarget.Snapshot.Size.Y * 0.5;
 				Candidate.ProviderSide = ProviderCenter <= TargetCenter ? EProviderSide::Above : EProviderSide::Below;
-			}
-			else if (UsesDocumentRule(Settings.bStackInputsFromConsumerTop))
-			{
-				Candidate.ProviderSide = EProviderSide::Below;
 			}
 			else
 			{
@@ -2662,8 +2750,55 @@ void FLayoutBuilder::PlaceDataOnlyAnchors(FComponentState& Component, TArray<int
 	RemainingPureNodes.RemoveAll([&Anchors](const int32 NodeIndex) { return Anchors.Contains(NodeIndex); });
 }
 
+void FLayoutBuilder::PlaceStackedInputs()
+{
+	for (FComponentState& Component : Components)
+	{
+		TArray<int32> Unowned;
+		bool bHasPlacedNode = false;
+		for (const int32 NodeIndex : Component.Nodes)
+		{
+			const FNodeState& Node = Nodes[NodeIndex];
+			bHasPlacedNode |= Node.bPlaced;
+			if (Node.Snapshot.bIsPure && !IsExecutionParticipant(Node) && Node.StackOwner == INDEX_NONE)
+			{
+				Unowned.Add(NodeIndex);
+			}
+		}
+		Unowned.Sort([this](const int32 A, const int32 B)
+					 { return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value); });
+		if (!bHasPlacedNode) { PlaceDataOnlyAnchors(Component, Unowned); }
+		for (const int32 NodeIndex : Component.Nodes)
+		{
+			if (Nodes[NodeIndex].bPlaced && Nodes[NodeIndex].StackOwner == INDEX_NONE)
+			{
+				PlaceStackChildren(NodeIndex);
+			}
+		}
+		// An input with no consumer in its subsection, or in a pure-data cycle, has no node to hang below.
+		for (const int32 NodeIndex : Unowned)
+		{
+			if (Nodes[NodeIndex].bPlaced) { continue; }
+			TArray<int32> Fallback{ NodeIndex };
+			PlaceDataOnlyAnchors(Component, Fallback);
+			PlaceStackChildren(NodeIndex);
+			AddDiagnostic(
+				EDiagnosticSeverity::Warning,
+				EDiagnosticCode::PureDataCycleFallback,
+				Nodes[NodeIndex].Snapshot.Key.Value,
+				TEXT("A pure-data cycle could not reach a placed consumer; a stable fallback anchor was used.")
+			);
+		}
+	}
+}
+
 void FLayoutBuilder::PlacePureDataNodes()
 {
+	if (UsesInputStacks())
+	{
+		PlaceStackedInputs();
+		return;
+	}
 	for (FComponentState& Component : Components)
 	{
 		TArray<int32> RemainingPureNodes;
@@ -3271,6 +3406,7 @@ FLayoutPlan FLayoutBuilder::Build()
 	BuildBranchConstraints();
 	BuildSliceKeys();
 	OrderExecutionLayers();
+	BuildInputStacks();
 	PlaceExecutionLayers();
 	PlaceDataNodesAndSlices();
 	PackComponents();

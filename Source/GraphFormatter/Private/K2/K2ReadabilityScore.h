@@ -27,6 +27,10 @@ struct FReadabilityScoreTerms
 	int32 InsufficientGaps = 0;
 	int32 BackwardDataEdges = 0;
 	double BackwardDataDistance = 0.0;
+	/** Rendered wires longer than ReadabilityWeights::LongWireCells. Penalty only, not a trade-off term. */
+	int32 LongWires = 0;
+	/** Sum over input wires of their pin distance beyond InputWireSlackCells. Penalty only. */
+	double InputWireExcessDistance = 0.0;
 };
 
 /** Weights in "one backward data wire = 1.5" units. Untuned; see Docs/READABILITY_SCORE.md. */
@@ -46,9 +50,19 @@ inline constexpr double NonStraightPreferredExecutionEdge = 2.0;
 inline constexpr double InsufficientGap = 2.0;
 inline constexpr double BackwardDataEdge = 1.5;
 inline constexpr double BackwardDataDistancePerCell = 0.25;
+/** A wire is long when its rendered length exceeds this many layout cells (the scorecard's threshold). */
+inline constexpr double LongWireCells = 12.0;
+inline constexpr double LongWire = 1.0;
+/** A stacked input may sit this far from its reader's pin before it costs anything. */
+inline constexpr double InputWireSlackCells = 4.0;
+inline constexpr double InputWireExcessPerCell = 0.25;
 } // namespace ReadabilityWeights
 
-/** Lower is better. Linear, so it ranks layouts; the gate uses EvaluateCrossingTradeoff. */
+/**
+ * Lower is better. Linear, so it ranks layouts; the gate uses EvaluateCrossingTradeoff. Long wires
+ * and input distance count here but are not crossing trade-off terms: a wider canonical layout must
+ * not need to pay for its length with fewer crossings.
+ */
 [[nodiscard]]
 double ComputeReadabilityPenalty(const FReadabilityScoreTerms& Terms, double LayoutCellSize);
 

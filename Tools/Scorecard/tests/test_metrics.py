@@ -12,8 +12,8 @@ def node(ident, x, y, w=160, h=80, kind="exec", entry=None):
     return {"id": ident, "name": ident, "title": ident, "x": x, "y": y, "w": w, "h": h, "kind": kind, "entry": entry}
 
 
-def wire(source, target, points, exec_=True, primary=False, knots=0):
-    return {
+def wire(source, target, points, exec_=True, primary=False, knots=0, input_=None):
+    record = {
         "from": source,
         "to": target,
         "exec": exec_,
@@ -21,6 +21,9 @@ def wire(source, target, points, exec_=True, primary=False, knots=0):
         "points": [list(p) for p in points],
         "knots": knots,
     }
+    if input_ is not None:
+        record["input"] = input_
+    return record
 
 
 def state(nodes, wires):
@@ -41,10 +44,50 @@ class TestOverlapsAndWiresThroughNodes:
         s = state(nodes, [wire("A", "B", [(160, 40), (600, 40)])])
         assert m.measure(s)["wire_through_node"] == 1
 
+    def test_given_a_reroute_centred_inside_a_node_then_one_buried_knot(self):
+        s = state([node("A", 0, 0), node("K", 60, 30, 42, 24, kind="knot"), node("K2", 150, 30, 42, 24, kind="knot")], [])
+        r = m.measure(s)
+        assert r["buried_knots"] == 1
+        assert r["readability_penalty"] == pytest.approx(m.WEIGHTS["buried_knots"])
+
     def test_given_a_wire_above_the_node_then_no_hit(self):
         nodes = [node("A", 0, 0), node("Mid", 300, 200), node("B", 600, 0)]
         s = state(nodes, [wire("A", "B", [(160, 40), (600, 40)])])
         assert m.measure(s)["wire_through_node"] == 0
+
+
+class TestInputWires:
+    """Rule 6 stacks inputs below their consumer, so their wires run backward and over nodes by design."""
+
+    def test_given_an_input_wire_through_a_node_then_no_hit(self):
+        nodes = [node("P", 0, 0, kind="pure"), node("Mid", 300, 0), node("B", 600, 0)]
+        s = state(nodes, [wire("P", "B", [(160, 40), (600, 40)], exec_=False, input_=True)])
+        assert m.measure(s)["wire_through_node"] == 0
+
+    def test_given_a_backward_input_wire_then_not_backward(self):
+        s = state([], [wire("P", "B", [(500, 200), (200, 0)], exec_=False, input_=True)])
+        r = m.measure(s)
+        assert (r["backward_data"], r["backward_data_distance"]) == (0, 0.0)
+
+    def test_given_an_old_dump_without_the_flag_then_a_pure_source_marks_an_input_wire(self):
+        nodes = [node("P", 400, 200, kind="pure"), node("B", 0, 0)]
+        s = state(nodes, [wire("P", "B", [(560, 240), (0, 40)], exec_=False)])
+        assert m.measure(s)["backward_data"] == 0
+
+    def test_given_two_stacked_inputs_a_microgrid_apart_then_no_tight_gap(self):
+        nodes = [node("P0", 0, 0, 64, 48, kind="pure"), node("P1", 80, 0, 64, 48, kind="pure")]
+        nodes[0]["stacked_input"] = nodes[1]["stacked_input"] = True
+        assert m.measure(state(nodes, []), cell=128)["tight_gaps"] == 0
+
+    def test_given_a_stacked_input_next_to_a_statement_then_tight_gap_still_counts(self):
+        nodes = [node("P0", 0, 0, 64, 48, kind="pure"), node("S", 80, 0)]
+        nodes[0]["stacked_input"] = True
+        assert m.measure(state(nodes, []), cell=128)["tight_gaps"] == 1
+
+    def test_given_an_impure_data_source_then_backward_still_counts(self):
+        nodes = [node("I", 400, 0), node("B", 0, 0)]
+        s = state(nodes, [wire("I", "B", [(560, 40), (0, 40)], exec_=False, input_=False)])
+        assert m.measure(s)["backward_data"] == 1
 
 
 class TestCrossings:
@@ -194,6 +237,30 @@ class TestReadabilityPenalty:
 
     def test_given_a_wider_layout_then_penalty_ignores_area(self):
         assert m.readability_penalty(terms(bbox_area=1e9)) == m.readability_penalty(terms())
+
+    def test_given_a_long_wire_then_penalty_is_higher_by_its_weight(self):
+        assert m.readability_penalty(terms(long_wires=1)) == pytest.approx(m.readability_penalty(terms()) + 1.0)
+
+    def test_given_a_far_input_then_penalty_grows_with_its_excess_distance(self):
+        far = m.readability_penalty(terms(input_wire_excess=8 * 128.0))
+        assert far == pytest.approx(m.readability_penalty(terms()) + 8 * 0.25)
+
+    def test_given_long_wires_and_far_inputs_then_the_crossing_tradeoff_ignores_them(self):
+        after = terms(crossings_exec_data=4, long_wires=0, input_wire_excess=0.0)
+        before = terms(long_wires=10, input_wire_excess=100 * 128.0)
+        assert not m.crossing_tradeoff(before, after)["accepted"]
+
+    def test_given_an_input_within_slack_then_it_costs_nothing(self):
+        nodes = [node("I", 0, 200, kind="pure"), node("R", 0, 0)]
+        near = wire("I", "R", [(160, 230), (0, 30)], exec_=False, input_=True)
+        assert m.measure(state(nodes, [near]))["input_wire_excess"] == 0.0
+
+    def test_given_an_input_far_below_its_reader_then_the_excess_is_measured(self):
+        nodes = [node("I", 0, 5000, kind="pure"), node("R", 0, 0)]
+        far = wire("I", "R", [(0, 5030), (0, 30)], exec_=False, input_=True)
+        r = m.measure(state(nodes, [far]))
+        assert r["input_wire_excess"] == pytest.approx(5000 - 4 * 128.0)
+        assert r["long_wires"] == 1
 
     def test_given_measured_state_then_penalties_are_reported(self):
         wires = [

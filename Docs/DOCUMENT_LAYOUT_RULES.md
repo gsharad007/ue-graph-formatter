@@ -1,7 +1,8 @@
 # Document layout rules (plan and status)
 
 Owner request (2026-11-26): eight Blueprint layout rules that refine
-[Canonical Reflow](CANONICAL_REFLOW.md). This file records the interpretation of
+[Canonical Reflow](CANONICAL_REFLOW.md). Restated as constraints, with the Document and Tidy
+styles, in [FORMATTING_STYLES.md](FORMATTING_STYLES.md) (PROPOSED, 2026-11-28). This file records the interpretation of
 each rule, the `.graphformatter` rule that turns it on, and what the tests prove.
 
 ## Rules
@@ -12,8 +13,8 @@ each rule, the `.graphformatter` rule that turns it on, and what the tests prove
 | R2 | Order subsections Begin -> Tick -> Events -> End | Root priority from `EntryOrder` regex bands; ties keep authored order. | `SubsectionOrder = Lifecycle`, `EntryOrder` |
 | R3 | Subsections own whole slices, >= 4 cells apart, top-left on the major grid | Complete bounds (providers included) snapped to the cell, shared left edge. Optional data-flow shift: a subsection that reads a value from another moves right until the reader starts a cell after the source; in a loop between subsections only wires pointing up the page may stay backward. | `AlignSubsectionBounds`, `SubsectionGapCells`, `SubsectionDataFlow = ShiftRight` (off in the project; see status) |
 | R4 | First node top-left at origin | Whole-graph formats start at (0, 0); partial selections keep their authored anchor. | `DocumentOrigin = GraphOrigin` |
-| R5 | At least one grid cell between nodes | Every node pair is one cell apart on some axis. | existing gaps |
-| R6 | Inputs left-aligned, self on top, others below | One provider column; self/target first, then pin order, on whole-cell rows. For execution consumers the stack starts on the first whole cell below the lowest wired input pin, so no straight input wire passes through a provider. Nested providers stay level with their consumer. A shared input anchors to its leftmost consumer. | `InputLayout = StackFromConsumerTop` |
+| R5 | At least one grid cell between nodes | Every node pair is one cell apart on some axis, except inside one R6 input stack, where one microgrid (16) is the minimum. | existing gaps |
+| R6 | Inputs below their node, left-aligned with it | Inputs go below the node that reads them, at its left edge, in pin order (self/target first). The first starts on the first grid line at least one microgrid below the node; rows are measured from the node's top. Small inputs share a row one microgrid apart; one that does not fit the rest of the row starts the next grid line. Inputs of inputs stack below their own reader. A column is as wide as its widest node or input stack, and the next node in the column clears the whole stack. A shared input stacks below its earliest execution reader. Input wires (pure, exec-free source) are never counted as backward or wire-under-node and get no new reroutes. | `InputLayout = StackBelowConsumer` (old name `StackFromConsumerTop` still accepted) |
 | R7 | Branches and sequences follow the subsection slice rules | Each non-primary branch subtree gets its own slice, four cells below earlier siblings. | `BranchSliceGapCells = 4` |
 | R8 | Reroutes start at the next node's input, one at each spanned node's output | Routed wires get a knot at the input and output edge of every spanned column, on one lane; drops sit beside the pins. Backward wires visit the same edges right to left on a lane off the endpoints' rows, preferring the gutters beside their subsections. Spans come from both endpoint subsections. | `ColumnReroutes`, `MaxRerouteKnotsPerWire` |
 
@@ -25,6 +26,13 @@ of the next one up; otherwise it replaces its parents. `DisableFormat = true` tu
 formatting off for that folder and its subfolders (all graph types). `EntryOrder` lines
 are case-insensitive regexes over `Kind:Name` (`Function`, `Event`, `CustomEvent`,
 `Other`); `*` is the unmatched band; a file with its own lines replaces inherited ones.
+
+## Status (2026-11-27, seventh pass)
+
+- Corpus and scorecard measure true 1:1 sizes. Whole project: 2,434 of 2,802 graphs better,
+  0 worse, penalty −49%, sub-cell gaps −79%, long wires ×5 ([READABILITY_SCORE.md](READABILITY_SCORE.md)).
+- Fixed: reroute pin anchors (half-knot offset) and crossings paid for by invisible knot grazes.
+- Suite 171/175; the four failures and why are listed in READABILITY_SCORE.md.
 
 ## Status (2026-11-27, sixth pass)
 
@@ -52,6 +60,25 @@ are case-insensitive regexes over `Kind:Name` (`Function`, `Event`, `CustomEvent
 - R4 conflict observed on real graphs: the first subsection moves right in
   `BP_LookAtPlayer.CheckOcclusion` (1536) and `ABP_LogbookArmature.AnimGraph` (384).
 - The core now reports every shift (`SubsectionShiftedForDataFlow` diagnostic).
+
+## Status (2026-11-28, fifth pass)
+
+- R6 replaced: inputs stack below their node (rule above). Specs: 10 R6 cases, R5 narrowed.
+  TESTED-PASS (66/66 `K2Layout`). Written before the code but not run red in between.
+- Input wires exempt from backward and wire-under-node in the gate, the corpus oracle, the
+  benchmark metrics and the scorecard (`input` wire flag, `stacked_input` node flag).
+  Stacked-input pairs are exempt from the sub-cell horizontal gap rule and the corpus
+  major-grid X check (they must sit on the microgrid instead).
+- Full suite 158/161. Canonical corpus all pass; WidgetHandling takes the full layout,
+  wire-under-node 1->0, backward data 1->0, second pass unchanged
+  (`Docs/images/r6_widget_handling.png`).
+- Still failing: PlannedPinReconstruction (pre-existing); Preserve DrinkMe
+  BindBrewButtonEvent (second pass moves 5) and Preserve ResourceCarrier
+  UpdateItemPlacement (second pass moves 52). R6 is a document rule and does not apply in
+  Preserve; UpdateItemPlacement's non-convergence appeared once input wires stopped
+  blocking the second pass (INFERRED). Cause of both: UNKNOWN.
+- Not tested: live editor formatting, Slate sizes against the stacked rows, the
+  whole-project scorecard.
 
 ## Status (2026-11-27, fourth pass)
 

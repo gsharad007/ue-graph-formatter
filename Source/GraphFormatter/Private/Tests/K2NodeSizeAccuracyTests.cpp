@@ -18,6 +18,7 @@
 #include "GraphEditor.h"
 #include "HAL/FileManager.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/TransientBlueprintCopy.h"
 #include "K2Node.h"
 #include "K2Node_Knot.h"
 #include "Misc/AutomationTest.h"
@@ -396,13 +397,8 @@ private:
 	[[nodiscard]]
 	UEdGraph* DuplicateWorkingGraph(const TCHAR* Suffix)
 	{
-		const FName Name = MakeUniqueObjectName(
-			GetTransientPackage(), UBlueprint::StaticClass(), *FString::Printf(TEXT("GF_SizeProbe_%s"), Suffix)
-		);
-		UBlueprint* Copy = DuplicateObject<UBlueprint>(Working.Get(), GetTransientPackage(), Name);
+		UBlueprint* Copy = DuplicateBlueprintKeepingName(*Working.Get(), *FString::Printf(TEXT("SizeProbe_%s"), Suffix));
 		if (Copy == nullptr) { return nullptr; }
-		Copy->ClearFlags(RF_Public | RF_Standalone);
-		Copy->SetFlags(RF_Transient | RF_Transactional);
 		Copies.Emplace(Copy);
 		return FindGraph(*Copy, Graph->GetFName());
 	}
@@ -725,11 +721,8 @@ bool StartProbe(FAutomationTestBase& Test, const TCHAR* AssetPath, const FName G
 {
 	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, AssetPath);
 	if (!Test.TestNotNull(TEXT("loads the probe Blueprint"), Source)) { return false; }
-	const FName WorkingName = MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("GF_SizeProbe"));
-	UBlueprint* Working = DuplicateObject<UBlueprint>(Source, GetTransientPackage(), WorkingName);
+	UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, TEXT("SizeProbe"));
 	if (!Test.TestNotNull(TEXT("creates a transient copy"), Working)) { return false; }
-	Working->ClearFlags(RF_Public | RF_Standalone);
-	Working->SetFlags(RF_Transient | RF_Transactional);
 	UEdGraph* Graph = FindGraph(*Working, GraphName);
 	if (!Test.TestNotNull(TEXT("finds the probe graph"), Graph)) { return false; }
 	UFormatterSettings* Settings = NewObject<UFormatterSettings>(GetTransientPackage());
@@ -743,6 +736,69 @@ bool StartProbe(FAutomationTestBase& Test, const TCHAR* AssetPath, const FName G
 	return true;
 }
 } // namespace NodeSizeAccuracyPrivate
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2NodeSizeAccuracyDuplicateTest,
+	"Project.Unit Tests.GraphFormatter.K2.NodeSizeAccuracy.GivenATransientCopyThenNodesMeasureAsInTheSource",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+)
+
+bool FK2NodeSizeAccuracyDuplicateTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	UBlueprint* Source =
+		LoadObject<UBlueprint>(nullptr, TEXT("/Game/Player/HeldObject/BPC_ResourceCarrier.BPC_ResourceCarrier"));
+	if (!TestNotNull(TEXT("loads BPC_ResourceCarrier"), Source)) { return false; }
+	UPackage* SourcePackage = Source->GetOutermost();
+	const bool bWasDirty = SourcePackage != nullptr && SourcePackage->IsDirty();
+	UEdGraph* SourceGraph = NodeSizeAccuracyPrivate::FindGraph(*Source, TEXT("DetachActor"));
+	if (!TestNotNull(TEXT("finds DetachActor"), SourceGraph)) { return false; }
+	const TStrongObjectPtr<UBlueprint> Copy(DuplicateBlueprintKeepingName(*Source, TEXT("SizeCopy")));
+	UEdGraph* CopyGraph = Copy.IsValid() ? NodeSizeAccuracyPrivate::FindGraph(*Copy, TEXT("DetachActor")) : nullptr;
+	if (!TestNotNull(TEXT("finds the copy's DetachActor"), CopyGraph)) { return false; }
+
+	const FGraphGeometrySnapshot SourceSizes = FGraphGeometrySnapshot::CaptureDetached(*SourceGraph);
+	const FGraphGeometrySnapshot CopySizes = FGraphGeometrySnapshot::CaptureDetached(*CopyGraph);
+	TMap<FName, FVector2D> SourceByName;
+	TMap<FName, FString> SourceTitles;
+	for (const TObjectPtr<UEdGraphNode>& Node : SourceGraph->Nodes)
+	{
+		if (Node != nullptr)
+		{
+			SourceTitles.Add(Node->GetFName(), Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
+		}
+	}
+	for (const TPair<const UEdGraphNode*, FGraphNodeGeometrySnapshot>& Pair : SourceSizes.Nodes)
+	{
+		if (Pair.Value.Bounds.IsSet())
+		{
+			SourceByName.Add(Pair.Key->GetFName(), NodeSizeAccuracyPrivate::BoundsSize(*Pair.Value.Bounds));
+		}
+	}
+	int32 Different = 0;
+	for (const TPair<const UEdGraphNode*, FGraphNodeGeometrySnapshot>& Pair : CopySizes.Nodes)
+	{
+		const FVector2D* InSource = SourceByName.Find(Pair.Key->GetFName());
+		if (InSource == nullptr || !Pair.Value.Bounds.IsSet()) { continue; }
+		const FVector2D InCopy = NodeSizeAccuracyPrivate::BoundsSize(*Pair.Value.Bounds);
+		AddInfo(
+			FString::Printf(
+				TEXT("%s source title [%s] copy title [%s]: source %.0fx%.0f, copy %.0fx%.0f"),
+				*Pair.Key->GetName(),
+				*SourceTitles.FindRef(Pair.Key->GetFName()).Replace(TEXT("\n"), TEXT(" / ")),
+				*Pair.Key->GetNodeTitle(ENodeTitleType::FullTitle).ToString().Replace(TEXT("\n"), TEXT(" / ")),
+				InSource->X,
+				InSource->Y,
+				InCopy.X,
+				InCopy.Y
+			)
+		);
+		Different += InSource->Equals(InCopy, 1.0) ? 0 : 1;
+	}
+	TestEqual(TEXT("given a transient copy when measured then every node has its source size"), Different, 0);
+	TestEqual(TEXT("measuring the source leaves its package dirty state alone"), SourcePackage->IsDirty(), bWasDirty);
+	return true;
+}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2NodeSizeAccuracyLoomLiftCatWalkTest,

@@ -46,6 +46,10 @@ node/branch spacing, and 256-unit base component spacing. Canonical runs load th
 checked-in `.graphformatter` policy, which promotes the subsection gutter to four
 major cells.
 
+Geometry is `FGraphGeometrySnapshot::CaptureDetached`: every node is measured from a panel-free widget at
+1:1, recaptured before each pass. Before 2026-11-27 the corpus used saved sizes or 160×80, which were wrong
+for 89% of nodes ([READABILITY_SCORE.md](READABILITY_SCORE.md)).
+
 For **Format Graph**, the corpus requires:
 
 - identical node count and exact physical pin-link topology;
@@ -59,7 +63,7 @@ For **Format Graph**, the corpus requires:
 
 The `EventGraph` in `BP_LoomCradle` and `BP_LoomSlotDriver` must produce a genuinely formatted result with useful node movement. These deliberately messy LLM-generated graphs are cleanup targets, so a readability-gate no-op is a failure rather than an acceptable “safe” result.
 
-`BPC_ResourceCarrier.DropHeldActor` and `BPC_ResourceCarrier.DetachActor` have the same useful-movement requirement. `DetachActor` must leave at least one complete visible major-grid cell between consecutive straight execution nodes. Its authored data-bus reroutes must also retain their horizontal channel while aligning the receiver-side reroute to the receiving input-pin column and each source/intermediate reroute to the corresponding output-pin column.
+`BPC_ResourceCarrier.DropHeldActor` and `BPC_ResourceCarrier.DetachActor` have the same useful-movement requirement. `DetachActor` must leave at least one complete visible major-grid cell between consecutive straight execution nodes. Its authored data-bus reroutes must also retain their horizontal channel while aligning the receiver-side reroute to the receiving input-pin column and each source/intermediate reroute to the corresponding output-pin column, measured at the real pin anchor, unless the formatter reports it kept the column because aligning would put a wire under a node or create an overlap.
 
 For **Format + Route Wires**, generated Graph Formatter knots are collapsed while topology is compared. The real endpoint topology and every authored node must remain identical; overlaps, sub-cell horizontal semantic-node gaps, and wire-under-node counts cannot increase; crossings must be paid for; backward data flow cannot materially regress; and a second pass may not move nodes, create more knots, or grow the graph.
 

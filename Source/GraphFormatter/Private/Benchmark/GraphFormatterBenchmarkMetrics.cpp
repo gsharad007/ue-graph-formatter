@@ -11,6 +11,7 @@
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/K2InputWire.h"
 #include "K2/K2RerouteRouter.h"
 #include "K2Node_Knot.h"
 
@@ -314,7 +315,9 @@ void MeasureWireMetrics(
 		Metrics.BendCount += Wire.BendCount;
 		Metrics.TotalRenderedWireLength += MeasureWireLength(Wire);
 		if (Wire.bExecution && Wire.End.X < Wire.Start.X - GeometryEpsilon) { ++Metrics.BackwardExecutionEdgeCount; }
-		if (!Wire.bExecution)
+		const bool bInputWire = Wire.OutputPin != nullptr && Wire.InputPin != nullptr
+							 && K2::IsInputWire(*Wire.OutputPin, *Wire.InputPin);
+		if (!Wire.bExecution && !bInputWire)
 		{
 			const double BackwardDistance = FMath::Max(0.0, Wire.Start.X - Wire.End.X);
 			Metrics.BackwardDataDistance += BackwardDistance;
@@ -334,7 +337,7 @@ void MeasureWireMetrics(
 		}
 		for (const UEdGraphNode* Node : Nodes)
 		{
-			if (Node == Wire.Source || Node == Wire.Target) { continue; }
+			if (bInputWire || Node == Wire.Source || Node == Wire.Target) { continue; }
 			for (int32 Index = 1; Index < Wire.RenderedPoints.Num(); ++Index)
 			{
 				if (SegmentPassesThroughNode(Wire.RenderedPoints[Index - 1], Wire.RenderedPoints[Index], *Node, Geometry))

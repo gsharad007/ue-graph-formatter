@@ -47,7 +47,9 @@ double ComputeReadabilityPenalty(const FReadabilityScoreTerms& Terms, const doub
 			   Terms.InsufficientGaps,
 			   Terms.BackwardDataEdges,
 			   Terms.BackwardDataDistance / Cell
-		 );
+		 )
+		 + Terms.LongWires * ReadabilityWeights::LongWire
+		 + Terms.InputWireExcessDistance / Cell * ReadabilityWeights::InputWireExcessPerCell;
 }
 
 FString FCrossingTradeoff::Describe() const

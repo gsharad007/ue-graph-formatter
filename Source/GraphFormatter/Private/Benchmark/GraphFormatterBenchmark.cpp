@@ -23,6 +23,7 @@
 #include "HAL/FileManager.h"
 #include "K2/K2GraphFormatter.h"
 #include "K2/K2RerouteRouter.h"
+#include "K2/TransientBlueprintCopy.h"
 #include "K2Node.h"
 #include "K2Node_Knot.h"
 #include "Misc/FileHelper.h"
@@ -852,22 +853,13 @@ bool InitializeCandidateCopy(
 	FString& OutError
 )
 {
-	const FName DuplicateName = MakeUniqueObjectName(
-		GetTransientPackage(), SourceBlueprint.GetClass(), *FString::Printf(TEXT("GF_Bakeoff_%s"), *ObjectSuffix)
-	);
-	{
-		// UE's Blueprint merge tool uses this guard for read-only transient copies. It suppresses
-		// compilation while preserving a valid Blueprint context for self-typed nodes.
-		FGuardValue_Bitfield(SourceBlueprint.bDuplicatingReadOnly, true);
-		Candidate.Blueprint = DuplicateObject<UBlueprint>(&SourceBlueprint, GetTransientPackage(), DuplicateName);
-	}
+	Candidate.Blueprint =
+		K2::DuplicateBlueprintKeepingName(SourceBlueprint, *FString::Printf(TEXT("Bakeoff_%s"), *ObjectSuffix));
 	if (Candidate.Blueprint == nullptr)
 	{
 		OutError = FString::Printf(TEXT("Could not duplicate the Blueprint for %s."), *ObjectSuffix);
 		return false;
 	}
-	Candidate.Blueprint->ClearFlags(RF_Public | RF_Standalone);
-	Candidate.Blueprint->SetFlags(RF_Transient | RF_Transactional);
 	Candidate.Graph = FindMatchingGraph(*Candidate.Blueprint, SourceGraph);
 	if (Candidate.Graph == nullptr)
 	{

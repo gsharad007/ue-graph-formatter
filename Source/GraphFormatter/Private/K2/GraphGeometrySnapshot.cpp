@@ -10,6 +10,7 @@
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphNode_Comment.h"
 #include "Framework/Application/SlateApplication.h"
+#include "K2Node_Knot.h"
 #include "NodeFactory.h"
 #include "SGraphNode.h"
 #include "SGraphPanel.h"
@@ -134,6 +135,9 @@ TOptional<FDetachedNodeMeasure> MeasureDetachedNode(UEdGraphNode& Node)
 	FDetachedNodeMeasure Measure;
 	Measure.Size = ToVector2D(Widget->GetDesiredSize());
 	if (!IsUsableSize(Measure.Size)) { return {}; }
+	// Both knot pins overlay at the knot centre, which is the formatter's knot wire model; edge
+	// anchors of those overlaid pin widgets would misplace every aligned reroute by half a knot.
+	if (Node.IsA<UK2Node_Knot>()) { return Measure; }
 
 	TSet<TSharedRef<SWidget>> PinWidgets;
 	TMap<TSharedRef<SWidget>, const UEdGraphPin*> PinsByWidget;

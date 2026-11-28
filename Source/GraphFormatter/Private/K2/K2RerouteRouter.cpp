@@ -9,6 +9,7 @@
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphSchema_K2.h"
 #include "GraphEditorSettings.h"
+#include "HAL/IConsoleManager.h"
 #include "K2Node_Knot.h"
 #include "Misc/Crc.h"
 #include "UObject/MetaData.h"
@@ -1625,6 +1626,29 @@ FReroutePlan FK2RerouteRouter::Plan(
 	return Result;
 }
 
+#if WITH_DEV_AUTOMATION_TESTS
+namespace
+{
+/**
+ * Test-only fault injection for the atomic-apply contract (Docs/FORMATTING_STYLES.md, H3): once N
+ * routes are installed, report a fatal restoration failure as InstallRoute does when it cannot
+ * restore a link. -1 disables it. The graph itself is not damaged.
+ */
+TAutoConsoleVariable<int32> CVarInjectRestorationFailureAfterRoutes(
+	TEXT("GraphFormatter.Test.InjectRerouteRestorationFailureAfterRoutes"),
+	-1,
+	TEXT("Test only: report a fatal reroute restoration failure after this many installed routes (-1 = off).")
+);
+
+[[nodiscard]]
+bool ShouldInjectRestorationFailure(const FRerouteResult& Result)
+{
+	const int32 After = CVarInjectRestorationFailureAfterRoutes.GetValueOnGameThread();
+	return After >= 0 && Result.RoutedWires >= After;
+}
+} // namespace
+#endif
+
 FRerouteResult FK2RerouteRouter::ApplyPlan(UEdGraph& Graph, const FReroutePlan& Plan)
 {
 	FRerouteResult Result;
@@ -1641,6 +1665,9 @@ FRerouteResult FK2RerouteRouter::ApplyPlan(UEdGraph& Graph, const FReroutePlan& 
 
 	for (const FPlannedReroute& PlannedRoute : Plan.Routes)
 	{
+#if WITH_DEV_AUTOMATION_TESTS
+		if (ShouldInjectRestorationFailure(Result)) { break; }
+#endif
 		TArray<UK2Node_Knot*> Knots;
 		FString Failure;
 		bool bTopologyRestorationFailed = false;
@@ -1656,6 +1683,13 @@ FRerouteResult FK2RerouteRouter::ApplyPlan(UEdGraph& Graph, const FReroutePlan& 
 		Result.Diagnostics.Add(FString::Printf(TEXT("%s: %s"), *PlannedRoute.Edge.StableKey, *Failure));
 		if (bTopologyRestorationFailed) { break; }
 	}
+#if WITH_DEV_AUTOMATION_TESTS
+	if (!Result.bTopologyRestorationFailed && ShouldInjectRestorationFailure(Result))
+	{
+		Result.bTopologyRestorationFailed = true;
+		Result.Diagnostics.Add(TEXT("Injected fatal reroute restoration failure (test only)."));
+	}
+#endif
 	return Result;
 }
 

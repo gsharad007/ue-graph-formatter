@@ -5,6 +5,7 @@
     python scorecard.py find    <run> shifted|first-root-shift [--assets-out f]
                                                        subsections the data-flow shift moved
     python scorecard.py render  <run> <graph> [--other <runB>] [--left S] [--right S] --out file.png
+    python scorecard.py render-all <run> [--out dir] [--jobs N]  before|after PNG per graph + index.csv/html
 
 States are before, candidate (the full layout the safety gate judged, present only when it was
 rejected or trimmed) and after. render defaults to before|after, or after|after with --other.
@@ -17,7 +18,11 @@ formatter's own safety gate.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import csv
+import html
 import json
+import os
 import pathlib
 import re
 import sys
@@ -31,8 +36,12 @@ SUMMED = sorted(
 
 
 def load_run(run: pathlib.Path) -> dict[str, dict]:
-    manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
-    return {name: json.loads((run / name).read_text(encoding="utf-8")) for name in manifest["graphs"]}
+    manifest_path = run / "manifest.json"
+    if manifest_path.exists():
+        names = json.loads(manifest_path.read_text(encoding="utf-8"))["graphs"]
+    else:
+        names = sorted(path.name for path in run.glob("*.json"))
+    return {name: json.loads((run / name).read_text(encoding="utf-8")) for name in names}
 
 
 def graph_metrics(record: dict, state: str = "after") -> dict:
@@ -205,6 +214,89 @@ def command_render(args) -> int:
     return 0
 
 
+INDEX_COLUMNS = (
+    "readability_penalty",
+    "overlaps",
+    "wire_through_node",
+    "crossings_total",
+    "backward_data",
+    "backward_exec",
+    "long_wires",
+    "tight_gaps",
+    "knots_total",
+    "bbox_area",
+)
+
+
+def _render_one(job: tuple[str, str, str]) -> dict:
+    record_path, out_path, name = job
+    import scorecard_render
+
+    record = json.loads(pathlib.Path(record_path).read_text(encoding="utf-8"))
+    cell = float(record.get("cell") or 128)
+    before, after = graph_metrics(record, "before"), graph_metrics(record)
+    scorecard_render.render_comparison(
+        (record["before"], f"before: {name}"), (record["after"], f"after: {name}"), pathlib.Path(out_path), cell=cell
+    )
+    row = {"graph": name, "asset": record["asset"], "status": after["status"], "image": pathlib.Path(out_path).name}
+    row["second_pass_moved"] = after["second_pass_moved"]
+    row["message"] = record["result"].get("message", "") if after["status"] not in ("Formatted", "NoChanges") else ""
+    for key in INDEX_COLUMNS:
+        row[f"{key}_before"], row[f"{key}_after"] = before.get(key), after.get(key)
+    return row
+
+
+def command_render_all(args) -> int:
+    names = json.loads((args.run / "manifest.json").read_text(encoding="utf-8"))["graphs"]
+    out = (args.out or args.run / "renders").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    jobs = [(str(args.run / name), str(out / (pathlib.Path(name).stem + ".png")), name) for name in names]
+    rows, failures = [], []
+    with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs or os.cpu_count()) as pool:
+        futures = {pool.submit(_render_one, job): job[2] for job in jobs}
+        for done, future in enumerate(concurrent.futures.as_completed(futures), 1):
+            try:
+                rows.append(future.result())
+            except Exception as error:  # noqa: BLE001
+                failures.append(f"{futures[future]}: {error!r}")
+            if done % 250 == 0:
+                print(f"{done}/{len(jobs)}", flush=True)
+    rows.sort(key=lambda r: (r["readability_penalty_after"] or 0) - (r["readability_penalty_before"] or 0))
+    with (out / "index.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]) if rows else ["graph"])
+        writer.writeheader()
+        writer.writerows(rows)
+    cells = "".join(f"<th>{html.escape(k)}</th>" for k in ("graph", "status", *INDEX_COLUMNS))
+    lines = [
+        "<!doctype html><meta charset=utf-8><title>GraphFormatter scorecard</title>",
+        "<style>body{background:#222;color:#ddd;font:13px sans-serif}td,th{padding:2px 6px;border-bottom:1px solid #333}"
+        "a{color:#8cf}img{max-width:100%;display:none}tr.open img{display:block}</style>",
+        f"<p>{len(rows)} graphs from {html.escape(str(args.run))}; sorted by readability change, best first. "
+        "Values are before \u2192 after. Click a row to show its image.</p>",
+        f"<table><tr>{cells}</tr>",
+    ]
+    for row in rows:
+        values = "".join(
+            f"<td>{_fmt(row[f'{k}_before'])} \u2192 {_fmt(row[f'{k}_after'])}</td>" for k in INDEX_COLUMNS
+        )
+        image = html.escape(row["image"])
+        lines.append(
+            f"<tr onclick=\"this.nextSibling.classList.toggle('open')\"><td><a href='{image}'>{html.escape(row['graph'])}</a>"
+            f"</td><td title='{html.escape(row['message'])}'>{row['status']}</td>{values}</tr>"
+            f"<tr><td colspan={2 + len(INDEX_COLUMNS)}><img loading=lazy src='{image}'></td></tr>"
+        )
+    lines.append("</table>")
+    (out / "index.html").write_text("\n".join(lines), encoding="utf-8")
+    print(f"rendered {len(rows)}/{len(jobs)} to {out}")
+    for failure in failures:
+        print("FAILED", failure)
+    return 1 if failures else 0
+
+
+def _fmt(value) -> str:
+    return f"{value:.0f}" if isinstance(value, float) else str(value)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -225,10 +317,15 @@ def main() -> int:
     p.add_argument("run", type=pathlib.Path)
     p.add_argument("graph")
     p.add_argument("--other", type=pathlib.Path)
-    p.add_argument("--left", choices=["before", "candidate", "after"])
-    p.add_argument("--right", choices=["before", "candidate", "after"])
+    p.add_argument("--left", choices=["before", "candidate", "after", "second"])
+    p.add_argument("--right", choices=["before", "candidate", "after", "second"])
     p.add_argument("--out", type=pathlib.Path, required=True)
     p.set_defaults(func=command_render)
+    p = sub.add_parser("render-all")
+    p.add_argument("run", type=pathlib.Path)
+    p.add_argument("--out", type=pathlib.Path, help="default <run>/renders")
+    p.add_argument("--jobs", type=int, default=0)
+    p.set_defaults(func=command_render_all)
     args = parser.parse_args()
     return args.func(args)
 

@@ -144,6 +144,42 @@ void FK2ReadabilityScoreSpec::Define()
 		   TestTrue(TEXT("the change is accepted"), Tradeoff.IsAccepted());
 	   });
 
+	It(TEXT("Given a long wire then the penalty is higher by its weight"),
+	   [this]()
+	   {
+		   FReadabilityScoreTerms Candidate = Original;
+		   Candidate.LongWires = 1;
+		   TestEqual(
+			   TEXT("one long wire costs one unit"),
+			   ComputeReadabilityPenalty(Candidate, Cell),
+			   ComputeReadabilityPenalty(Original, Cell) + ReadabilityWeights::LongWire
+		   );
+	   });
+
+	It(TEXT("Given an input far from its reader then the penalty grows with the excess distance"),
+	   [this]()
+	   {
+		   FReadabilityScoreTerms Candidate = Original;
+		   Candidate.InputWireExcessDistance = 8.0 * Cell;
+		   TestEqual(
+			   TEXT("eight excess cells cost eight times the per-cell weight"),
+			   ComputeReadabilityPenalty(Candidate, Cell),
+			   ComputeReadabilityPenalty(Original, Cell) + 8.0 * ReadabilityWeights::InputWireExcessPerCell
+		   );
+	   });
+
+	It(TEXT("Given shorter wires and closer inputs then they do not pay for an added crossing"),
+	   [this]()
+	   {
+		   Original.LongWires = 10;
+		   Original.InputWireExcessDistance = 100.0 * Cell;
+		   FReadabilityScoreTerms Candidate = Original;
+		   Candidate.DataExecutionCrossings += 1;
+		   Candidate.LongWires = 0;
+		   Candidate.InputWireExcessDistance = 0.0;
+		   TestFalse(TEXT("length is a penalty term, not a crossing tradeoff term"), Compare(Candidate, 1).IsAccepted());
+	   });
+
 	It(TEXT("Given a rejected tradeoff then the reason names the counts"),
 	   [this]()
 	   {

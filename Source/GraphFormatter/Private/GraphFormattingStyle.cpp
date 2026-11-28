@@ -122,8 +122,10 @@ void ParseRule(FGraphFormattingStyle& Style, FFileParseState& File, const int32 
 	}
 	else if (Is(TEXT("InputLayout")))
 	{
+		// StackFromConsumerTop is the earlier name of StackBelowConsumer and is still accepted.
 		bParsed =
-			ParseChoice(Value, TEXT("StackFromConsumerTop"), TEXT("AboveAndBelow"), Style.bStackInputsFromConsumerTop);
+			ParseChoice(Value, TEXT("StackBelowConsumer"), TEXT("AboveAndBelow"), Style.bStackInputsFromConsumerTop)
+			|| ParseChoice(Value, TEXT("StackFromConsumerTop"), TEXT("AboveAndBelow"), Style.bStackInputsFromConsumerTop);
 	}
 	else if (Is(TEXT("BranchSliceGapCells"))) { bParsed = ParseCellCount(Value, 0, Style.BranchSliceGapCells); }
 	else if (Is(TEXT("ColumnReroutes"))) { bParsed = ParseBoolean(Value, Style.bColumnReroutes); }
