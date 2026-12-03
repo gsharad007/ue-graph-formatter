@@ -6,6 +6,7 @@
 #include "K2/K2GraphFormatter.h"
 
 #include "Algo/AllOf.h"
+#include "Algo/NoneOf.h"
 #include "Algo/Sort.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
@@ -1690,6 +1691,12 @@ TAutoConsoleVariable<int32> CVarExperimentTerminalStaircase(
 	TEXT("A node whose three or more exec outputs each end at a terminal node puts each terminal on its pin row, stepping right where they would overlap. 0 turns it off.")
 );
 
+TAutoConsoleVariable<int32> CVarExperimentRerouteStaysInComment(
+	TEXT("GraphFormatter.Experiment.RerouteStaysInComment"),
+	1,
+	TEXT("Document: an authored reroute whose wire ends are all in one comment stays in that comment's rows and out of the comments nested in it that hold none of the ends. 0 turns it off.")
+);
+
 TAutoConsoleVariable<int32> CVarExperimentTidyFromDocument(
 	TEXT("GraphFormatter.Experiment.TidyFromDocument"),
 	1,
@@ -2305,26 +2312,44 @@ struct FRerouteLane
 	double Right = 0.0;
 };
 
-/** The rows a comment's member nodes span; reroutes whose wire ends are all members stay in them. */
+/**
+ * The rows a comment's member nodes span, widened to just under the comment split gap; reroutes whose
+ * wire ends are all members stay in them.
+ */
 struct FKnotNetBand
 {
 	TSet<const UEdGraphNode*> Members;
 	double Top = 0.0;
 	double Bottom = 0.0;
-	/** The members' box grown by the comment padding: a knot centre inside it lands in the comment. */
-	FBox2D Box = FBox2D(EForceInit::ForceInit);
+	/** Member node boxes. */
+	TArray<FBox2D> MemberBoxes;
+	/**
+	 * One box per vertical slice of the members (cut where rows are two cells apart, as the comment split
+	 * cuts), grown by the comment padding: a knot centre inside one lands in the comment.
+	 */
+	TArray<FBox2D> Boxes;
 };
 
-/** Boxes of the comments that do not hold every one of Ends; reroutes of those ends stay out of them. */
+/**
+ * Boxes of the comments nested in Home (every member is Home's) that hold none of Ends; reroutes of
+ * those ends stay out of them. Comments outside Home are kept apart by the frame pass.
+ */
 [[nodiscard]]
-TArray<FBox2D> ForeignCommentBoxes(const TConstArrayView<FKnotNetBand> Bands, const TConstArrayView<const UEdGraphNode*> Ends)
+TArray<FBox2D> ForeignCommentBoxes(
+	const TConstArrayView<FKnotNetBand> Bands, const TConstArrayView<const UEdGraphNode*> Ends, const FKnotNetBand& Home
+)
 {
 	TArray<FBox2D> Boxes;
 	for (const FKnotNetBand& Band : Bands)
 	{
-		if (!Algo::AllOf(Ends, [&Band](const UEdGraphNode* End) { return Band.Members.Contains(End); }))
+		if (&Band == &Home
+			|| !Algo::AllOf(Band.Members, [&Home](const UEdGraphNode* Member) { return Home.Members.Contains(Member); }))
 		{
-			Boxes.Add(Band.Box);
+			continue;
+		}
+		if (Algo::NoneOf(Ends, [&Band](const UEdGraphNode* End) { return Band.Members.Contains(End); }))
+		{
+			Boxes.Append(Band.Boxes);
 		}
 	}
 	return Boxes;
@@ -2650,7 +2675,7 @@ TMap<UEdGraphNode*, FVector2D> PlaceAuthoredLaneChains(
 		if (const FKnotNetBand* Band = FindKnotNetBand(Bands, Ends))
 		{
 			Request.Rows = FVector2D(Band->Top, Band->Bottom);
-			Request.ForeignBoxes = ForeignCommentBoxes(Bands, Ends);
+			Request.ForeignBoxes = ForeignCommentBoxes(Bands, Ends, *Band);
 		}
 		bool bClear = false;
 		const TArray<FVector2D> Chosen =
@@ -3123,11 +3148,14 @@ TMap<UEdGraphNode*, FVector2D> PlaceAuthoredKnotNets(
 		const double StartY = bAbove ? FMath::FloorToDouble(Net.PinTop / Cell) * Cell
 									 : FMath::CeilToDouble(Net.PinBottom / Cell) * Cell;
 		// Owner rule: a reroute sits in the comment box of its wire's ends. When every end is a member of one
-		// comment, the knots stay in that comment's rows and out of every comment that does not hold the
-		// ends, and where they are now does not count (so a second format decides the same).
+		// comment, the knots stay in that comment's rows and out of the comments nested in it that hold none
+		// of the ends.
 		const FKnotNetBand* Band = FindKnotNetBand(Bands, Net.Ends);
-		const TArray<FBox2D> ForeignBoxes = Band != nullptr ? ForeignCommentBoxes(Bands, Net.Ends) : TArray<FBox2D>();
-		// A lane is taken when it is no worse than where the knots are; the first defect-free lane wins.
+		const TArray<FBox2D> ForeignBoxes = Band != nullptr ? ForeignCommentBoxes(Bands, Net.Ends, *Band)
+															: TArray<FBox2D>();
+		// A lane is taken when it is no worse than where the knots are; the first defect-free lane wins. With a
+		// band the lane is chosen without the current spot, which is compared once at the end (stable on a
+		// second format: the current spot is then the chosen lane).
 		int32 BestDefects = bIgnoreCurrent || Band != nullptr ? TNumericLimits<int32>::Max()
 															  : CountDefects(Net, NetWires, FPlacement()) + 1;
 		TOptional<double> BestY;
@@ -3207,7 +3235,19 @@ TMap<UEdGraphNode*, FVector2D> PlaceAuthoredKnotNets(
 				}
 				return false;
 			};
-			if (!BestY.IsSet() || *BestY < Band->Top || *BestY > Band->Bottom || InForeignBox(Best))
+			const auto LeavesBand = [&](const FPlacement& Placement)
+			{
+				for (const TPair<UEdGraphNode*, FVector2D>& Knot : Placement)
+				{
+					const double CentreY = Knot.Value.Y + RerouteKnotHeight * 0.5;
+					if (CentreY < Band->Top - ReadabilityEpsilon || CentreY > Band->Bottom + ReadabilityEpsilon)
+					{
+						return true;
+					}
+				}
+				return InForeignBox(Placement);
+			};
+			if (!BestY.IsSet() || LeavesBand(Best))
 			{
 				const double Middle = 0.5 * (Net.PinTop + Net.PinBottom);
 				TOptional<double> BandY;
@@ -3242,6 +3282,19 @@ TMap<UEdGraphNode*, FVector2D> PlaceAuthoredKnotNets(
 				}
 				BestY = BandY;
 				Best = MoveTemp(BandBest);
+			}
+			// The knots stay where they are when that is inside the band and no worse.
+			if (!bIgnoreCurrent)
+			{
+				FPlacement Current;
+				for (UEdGraphNode* Knot : Net.Knots)
+				{
+					Current.Add(Knot, Positions.FindChecked(Knot));
+				}
+				if (!LeavesBand(Current) && CountDefects(Net, NetWires, Current) <= CountDefects(Net, NetWires, Best))
+				{
+					BestY.Reset();
+				}
 			}
 		}
 		if (!BestY.IsSet()) { continue; }
@@ -6759,17 +6812,37 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			FinalNodePositions.FindChecked(Alignment.Key) = Alignment.Value;
 		}
 	}
-	// Per comment: the rows its planned member nodes (not reroutes) span.
+	// Per comment reading group (a split piece joins its source, so a second format sees the same groups):
+	// the rows its planned member nodes (not reroutes) span.
 	const auto BuildCommentBands = [&]()
 	{
-		TArray<FKnotNetBand> Bands;
+		if (CVarExperimentRerouteStaysInComment.GetValueOnAnyThread() == 0) { return TArray<FKnotNetBand>(); }
+		TArray<const UEdGraphNode_Comment*> BandComments;
+		TSet<FString> BandGuids;
 		for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
 		{
-			const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Pointer.Get());
-			if (Comment == nullptr) { continue; }
-			FKnotNetBand Band;
-			Band.Top = TNumericLimits<double>::Max();
-			Band.Bottom = TNumericLimits<double>::Lowest();
+			if (const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Pointer.Get()))
+			{
+				BandComments.Add(Comment);
+				BandGuids.Add(Comment->NodeGuid.ToString(EGuidFormats::Digits));
+			}
+		}
+		BandComments.Sort([&Graph](const UEdGraphNode_Comment& Left, const UEdGraphNode_Comment& Right)
+						  { return MakeStableNodeKey(Graph, Left) < MakeStableNodeKey(Graph, Right); });
+		TArray<FKnotNetBand> Bands;
+		TMap<FString, int32> BandIndices;
+		for (const UEdGraphNode_Comment* Comment : BandComments)
+		{
+			const FString Key = ResolveCommentGroupKey(*Comment, BandGuids);
+			const int32* Existing = BandIndices.Find(Key);
+			const int32 Index = Existing != nullptr ? *Existing : Bands.AddDefaulted();
+			if (Existing == nullptr)
+			{
+				BandIndices.Add(Key, Index);
+				Bands[Index].Top = TNumericLimits<double>::Max();
+				Bands[Index].Bottom = TNumericLimits<double>::Lowest();
+			}
+			FKnotNetBand& Band = Bands[Index];
 			for (const TPair<UEdGraphNode*, FVector2D>& Planned : FinalNodePositions)
 			{
 				const FVector2D* Size = PlannedNodeSizes.Find(Planned.Key);
@@ -6781,11 +6854,33 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 				Band.Members.Add(Planned.Key);
 				Band.Top = FMath::Min(Band.Top, Planned.Value.Y);
 				Band.Bottom = FMath::Max(Band.Bottom, Planned.Value.Y + Size->Y);
-				Band.Box += MakeNodeBox(Planned.Value, *Size);
+				Band.MemberBoxes.Add(MakeNodeBox(Planned.Value, *Size));
 			}
-			if (Band.Members.IsEmpty()) { continue; }
-			Band.Box = Band.Box.ExpandBy(static_cast<double>(Settings.K2CommentPadding));
-			Bands.Add(MoveTemp(Band));
+		}
+		Bands.RemoveAll([](const FKnotNetBand& Band) { return Band.Members.IsEmpty(); });
+		const double SliceGap = 2.0 * LayoutCellSize;
+		for (FKnotNetBand& Band : Bands)
+		{
+			// A knot less than the split gap from the members stays in their comment piece.
+			const double Reach = SliceGap + RerouteKnotHeight * 0.5 - 1.0;
+			Band.Top -= Reach;
+			Band.Bottom += Reach;
+			Band.MemberBoxes.Sort([](const FBox2D& Left, const FBox2D& Right) { return Left.Min.Y < Right.Min.Y; });
+			for (const FBox2D& Member : Band.MemberBoxes)
+			{
+				if (Band.Boxes.IsEmpty() || Member.Min.Y - Band.Boxes.Last().Max.Y >= SliceGap)
+				{
+					Band.Boxes.Add(Member);
+				}
+				else
+				{
+					Band.Boxes.Last() += Member;
+				}
+			}
+			for (FBox2D& Slice : Band.Boxes)
+			{
+				Slice = Slice.ExpandBy(static_cast<double>(Settings.K2CommentPadding));
+			}
 		}
 		return Bands;
 	};

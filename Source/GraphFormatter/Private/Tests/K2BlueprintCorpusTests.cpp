@@ -23,6 +23,8 @@
 #include "Dom/JsonObject.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "Algo/AnyOf.h"
 #include "Scorecard/GraphFormatterScorecard.h"
 #include "K2Node.h"
 #include "K2Node_IfThenElse.h"
@@ -2328,6 +2330,152 @@ bool FK2CorpusElseIfChainStaysStraightTest::RunTest(const FString& Parameters)
 		}
 	}
 	TestTrue(TEXT("the graph has Branch-to-Branch spine links"), ChainLinks >= 4);
+	return true;
+}
+
+// Owner rule (2026-12-02, option 1): a reroute sits in the comment box of its wire's ends. In
+// BP_TheLight a three-reroute net feeding Target pins found its first free lane 2,300 units above its
+// section, and the comment split then boxed the reroutes alone (Docs/FORMATTING_STYLES.md).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusRerouteStaysInCommentTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.RerouteStaysInComment.TheLight",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusRerouteStaysInCommentTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	IConsoleVariable* Rule =
+		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.RerouteStaysInComment"));
+	if (!TestNotNull(TEXT("the rule switch exists"), Rule)) { return false; }
+	const int32 Previous = Rule->GetInt();
+	ON_SCOPE_EXIT { Rule->Set(Previous, ECVF_SetByCode); };
+
+	const TCHAR* ObjectPath = TEXT("/Game/Blueprints/CommandChair/BP_TheLight.BP_TheLight");
+	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, ObjectPath);
+	if (Source == nullptr)
+	{
+		AddError(FString::Printf(TEXT("Could not load '%s'."), ObjectPath));
+		return false;
+	}
+	UEdGraph* SourceGraph = nullptr;
+	for (UEdGraph* Graph : Source->UbergraphPages)
+	{
+		if (Graph != nullptr && Graph->GetName() == TEXT("EventGraph")) { SourceGraph = Graph; }
+	}
+	if (!TestNotNull(TEXT("the EventGraph exists"), SourceGraph)) { return false; }
+
+	// Reroutes whose centre is inside a comment box that holds none of their net's end nodes.
+	const auto CountForeign = [](const UEdGraph& Graph, const FGraphGeometrySnapshot& Geometry)
+	{
+		const auto BoxOf = [&Geometry](const UEdGraphNode& Node)
+		{
+			const FGraphNodeGeometrySnapshot* Measured = Geometry.FindNode(&Node);
+			const FVector2D Size = Measured != nullptr && Measured->HasBounds() ? FVector2D(Measured->Bounds->GetSize())
+																				: FVector2D(42.0, 24.0);
+			const FVector2D Min(Node.NodePosX, Node.NodePosY);
+			return FBox2D(Min, Min + Size);
+		};
+		TArray<FBox2D> Comments;
+		for (const TObjectPtr<UEdGraphNode>& Node : Graph.Nodes)
+		{
+			if (const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Node.Get()))
+			{
+				const FVector2D Min(Comment->NodePosX, Comment->NodePosY);
+				Comments.Add(FBox2D(Min, Min + FVector2D(Comment->NodeWidth, Comment->NodeHeight)));
+			}
+		}
+		int32 Foreign = 0;
+		TSet<const UEdGraphNode*> Seen;
+		for (const TObjectPtr<UEdGraphNode>& Node : Graph.Nodes)
+		{
+			if (Node == nullptr || !Node->IsA<UK2Node_Knot>() || Seen.Contains(Node.Get())) { continue; }
+			TArray<const UEdGraphNode*> Stack{ Node.Get() };
+			TArray<const UEdGraphNode*> Knots;
+			TSet<const UEdGraphNode*> Ends;
+			Seen.Add(Node.Get());
+			while (!Stack.IsEmpty())
+			{
+				const UEdGraphNode* Current = Stack.Pop(EAllowShrinking::No);
+				Knots.Add(Current);
+				for (const UEdGraphPin* Pin : Current->Pins)
+				{
+					for (const UEdGraphPin* Linked : Pin != nullptr ? Pin->LinkedTo : TArray<UEdGraphPin*>())
+					{
+						const UEdGraphNode* Other = Linked != nullptr ? Linked->GetOwningNode() : nullptr;
+						if (Other == nullptr) { continue; }
+						if (!Other->IsA<UK2Node_Knot>()) { Ends.Add(Other); }
+						else if (!Seen.Contains(Other))
+						{
+							Seen.Add(Other);
+							Stack.Add(Other);
+						}
+					}
+				}
+			}
+			for (const UEdGraphNode* Knot : Knots)
+			{
+				const FVector2D Centre = BoxOf(*Knot).GetCenter();
+				for (const FBox2D& Comment : Comments)
+				{
+					const bool bHoldsEnd =
+						Algo::AnyOf(Ends, [&](const UEdGraphNode* End) { return Comment.IsInside(BoxOf(*End)); });
+					Foreign += Comment.IsInside(Centre) && !bHoldsEnd ? 1 : 0;
+				}
+			}
+		}
+		return Foreign;
+	};
+
+	const auto FormatCopy = [&](const int32 RuleValue, const TCHAR* Label, int32& OutForeign, bool& bOutStable)
+	{
+		Rule->Set(RuleValue, ECVF_SetByCode);
+		UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, Label);
+		UEdGraph* Graph = Working != nullptr ? FindDuplicatedGraph(*Working, *SourceGraph) : nullptr;
+		TSet<UEdGraphNode*> Scope;
+		int32 RealNodeCount = 0;
+		if (Graph == nullptr || !BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
+		UFormatterSettings* Settings = MakeCorpusSettings(true);
+		const FK2FormatResult First =
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
+		if (First.Status != EK2FormatStatus::Formatted) { return false; }
+		OutForeign = CountForeign(*Graph, MeasureCorpusGeometry(*Graph));
+		TMap<FString, FIntPoint> Positions;
+		for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
+		{
+			if (Node != nullptr) { Positions.Add(Node->GetName(), FIntPoint(Node->NodePosX, Node->NodePosY)); }
+		}
+		Scope.Reset();
+		if (!BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
+		const FK2FormatResult Second =
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
+		bOutStable = Second.Status == EK2FormatStatus::Formatted || Second.Status == EK2FormatStatus::NoChanges;
+		for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
+		{
+			const FIntPoint* Before = Node != nullptr ? Positions.Find(Node->GetName()) : nullptr;
+			bOutStable &= Before != nullptr && *Before == FIntPoint(Node->NodePosX, Node->NodePosY);
+		}
+		return true;
+	};
+
+	int32 ForeignOff = 0;
+	int32 ForeignOn = 0;
+	bool bStableOff = false;
+	bool bStableOn = false;
+	if (!TestTrue(TEXT("the graph formats with the rule off"), FormatCopy(0, TEXT("RerouteRuleOff"), ForeignOff, bStableOff)))
+	{
+		return false;
+	}
+	if (!TestTrue(TEXT("the graph formats with the rule on"), FormatCopy(1, TEXT("RerouteRuleOn"), ForeignOn, bStableOn)))
+	{
+		return false;
+	}
+	AddInfo(
+		FString::Printf(TEXT("reroutes in a box holding none of their ends: rule off %d, rule on %d"), ForeignOff, ForeignOn)
+	);
+	TestTrue(TEXT("with the rule off the defect reproduces"), ForeignOff > 0);
+	TestEqual(TEXT("with the rule on no reroute sits in a box holding none of its ends"), ForeignOn, 0);
+	TestTrue(TEXT("with the rule on press two changes nothing"), bStableOn);
 	return true;
 }
 } // namespace GraphFormatter::K2::Tests

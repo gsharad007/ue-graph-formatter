@@ -260,6 +260,25 @@ GUID), then pin order. Never by authored position in Document.
   the macros share a column with the `Select` nodes they feed (accepted by the owner, render
   `tmp_renders/actorhover_ah2.png`). TESTED-PASS: `ExeclessMacroIsInput` (fails with the old
   condition). Suite 242 of 251 pass, the same 9 fail.
+- Reroutes stay in their comment (Document, 2026-12-02, owner chose option 1). Defect: the authored
+  reroute placers (`PlaceAuthoredKnotNets`, `PlanRerouteLane`) walk rows until one is a cell clear of
+  every node across the wire's width; in a dense section that row is past the section, and the comment
+  split then boxed the reroute alone (`BP_TheLight`: 3 reroutes 2,300 units above their readers). (8)
+  When every wire end is a member of one comment group (split pieces count as one), the lane must lie
+  in that group's rows, widened to just under the split gap, and out of the comments nested in it that
+  hold none of the ends; otherwise the in-band row with the fewest defects (then nearest the ends) is
+  taken. Where the reroutes are now is compared once, at the end, so press two decides the same
+  (`GraphFormatter.Experiment.RerouteStaysInComment`, default 1). Not covered: a wire end in no
+  comment (both `BPC_StarrySkyZoom` graphs, `BP_GYM_AnalogicInteractions_Character`,
+  `VM_Ship_Data.GetPilotingCheckResult`) and `VM_Ship_Data.VisitFeature` (1 reroute 63 units below
+  its ends, still boxed alone; cause not traced). run63 against run52 (OBSERVED, 2,471 graphs): reroutes in a box holding none of their ends
+  11 -> 7; outside the box holding all their ends 4 -> 0 (`tmp_renders/outside_home.py`); crossings
+  18,865 -> 18,829; wires under nodes 1,055 -> 1,047; bent main 361, backward exec 77, press two 0.
+  Tidy (`tidy_v2x_default`): identical to `tidy_v2u_default`. Dropped on the way: a band of the
+  members' rows only, or one cell wider, moved lanes that were already in the box
+  (`DS_HoveredActor.SetNewHoveredObject`, Tidy bent +5). TESTED-PASS:
+  `K2Corpus.RerouteStaysInComment.TheLight` (3 with the switch off, 0 on, press two stable). Suite
+  255 pass, the same 9 fail.
 - `run27` stopped at asset 411 of 986: the editor ran out of memory (page file full; two `clangd`
   processes held 55 GB). run28 is the rerun of that build.
 
@@ -581,7 +600,8 @@ Scorecard, 392 graphs / 60 assets (`touched_3mo/assets_tidy.txt`), OBSERVED:
   it removes more overlaps plus bent main wires than it adds (`VerifyReadabilityDoesNotRegress`,
   `bPaidTrade`; logged as an info line). `Preserve.DrinkMeStation` passes under it: unrouted under
   nodes 4 -> 5, overlaps 1 -> 0, bent main wires 7 -> 5; routed under nodes 4 -> 1.
-- Tests with the switch on (2026-12-02, TESTED): 254 pass, 9 fail, the 9 known failures (7
+- Tests with the switch on (2026-12-02, TESTED): 254 pass, 9 fail (255 pass after the reroute-in-comment
+  test was added), the 9 known failures (7
   `Canonical.*` corpus tests, `Preserve.ResourceCarrier.CurrentFormattingRepro`,
   `K2Routing.PlannedPinReconstructionResolvesLiveEndpoints`). A stricter keep check (no defect kind
   worse) was tried and rejected: under -4 but bent +27, backward +4, crossings +6.
