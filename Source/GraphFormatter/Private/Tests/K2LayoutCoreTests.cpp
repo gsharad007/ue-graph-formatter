@@ -1165,35 +1165,40 @@ bool FK2LayoutCanonicalReflowSubsectionsTest::RunTest(const FString& Parameters)
 		Plan.Statistics.ComponentCount,
 		3
 	);
-	TestTrue(TEXT("first execution root is local origin"), NearlyEqual(UpperRootPlan->Position, FVector2D::ZeroVector));
+	// Which subsection reads first is decided without authored positions (Docs/FORMATTING_STYLES.md),
+	// so this test checks the stacking rules for whichever order the plan chose.
+	const bool bUpperFirst = UpperRootPlan->Position.Y < LowerRootPlan->Position.Y;
+	const FPlannedNodePosition* FirstRootPlan = bUpperFirst ? UpperRootPlan : LowerRootPlan;
+	const FPlannedNodePosition* SecondRootPlan = bUpperFirst ? LowerRootPlan : UpperRootPlan;
+	TestTrue(TEXT("first execution root is local origin"), NearlyEqual(FirstRootPlan->Position, FVector2D::ZeroVector));
 	TestTrue(
 		TEXT("execution roots share one document column"),
 		FMath::IsNearlyEqual(UpperRootPlan->Position.X, LowerRootPlan->Position.X, PositionTolerance)
 	);
-	TestTrue(TEXT("later execution roots use the four-cell cadence"), IsOnGrid(LowerRootPlan->Position.Y, 200.0));
+	TestTrue(TEXT("later execution roots use the four-cell cadence"), IsOnGrid(SecondRootPlan->Position.Y, 200.0));
 	TestTrue(
 		TEXT("a loose data-only island authored above the document is packed after execution subsections"),
-		LoosePurePlan->Position.Y > LowerRootPlan->Position.Y
+		LoosePurePlan->Position.Y > SecondRootPlan->Position.Y
 	);
 
-	double UpperBoundsBottom = -DBL_MAX;
-	double LowerBoundsTop = DBL_MAX;
+	double FirstBoundsBottom = -DBL_MAX;
+	double SecondBoundsTop = DBL_MAX;
 	for (const FPlannedNodePosition& Node : Plan.Nodes)
 	{
 		const FNodeSnapshot* SnapshotNode = FindSnapshotNode(Snapshot, *Node.Node.Value);
 		if (SnapshotNode == nullptr) { continue; }
-		if (Node.ComponentIndex == UpperRootPlan->ComponentIndex)
+		if (Node.ComponentIndex == FirstRootPlan->ComponentIndex)
 		{
-			UpperBoundsBottom = FMath::Max(UpperBoundsBottom, Node.Position.Y + SnapshotNode->Size.Y);
+			FirstBoundsBottom = FMath::Max(FirstBoundsBottom, Node.Position.Y + SnapshotNode->Size.Y);
 		}
-		if (Node.ComponentIndex == LowerRootPlan->ComponentIndex)
+		if (Node.ComponentIndex == SecondRootPlan->ComponentIndex)
 		{
-			LowerBoundsTop = FMath::Min(LowerBoundsTop, Node.Position.Y);
+			SecondBoundsTop = FMath::Min(SecondBoundsTop, Node.Position.Y);
 		}
 	}
 	TestTrue(
 		TEXT("complete subsection bounds retain a four-cell vertical gutter"),
-		LowerBoundsTop + PositionTolerance >= UpperBoundsBottom + 200.0
+		SecondBoundsTop + PositionTolerance >= FirstBoundsBottom + 200.0
 	);
 	TestTrue(TEXT("execution columns use the major grid"), IsOnGrid(UpperTailPlan->Position.X, 50.0));
 	TestTrue(TEXT("provider columns use the major grid"), IsOnGrid(UpperProviderPlan->Position.X, 50.0));
@@ -1213,6 +1218,121 @@ bool FK2LayoutCanonicalReflowSubsectionsTest::RunTest(const FString& Parameters)
 
 	const FGraphSnapshot FixedPointSnapshot = UsePlanAsAuthoredSnapshot(Snapshot, Plan);
 	PlansMatch(*this, TEXT("canonical reflow fixed point"), Plan, BuildLayout(FixedPointSnapshot, Settings), false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutCommentGroupOrderTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.CanonicalReflow.CommentGroupsReadConsecutively",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutCommentGroupOrderTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	// Entry subsections A, B, C (read in that order by name), an unreachable chain E whose root has an
+	// unconnected execution input, and a loose pure island D.
+	const auto MakeGraph = [](const int32 CPriority, const TArray<TArray<const TCHAR*>>& Groups)
+	{
+		FGraphSnapshot Snapshot;
+		for (const TCHAR* Name : { TEXT("A"), TEXT("B"), TEXT("C") })
+		{
+			const FString Root = FString(Name) + TEXT("Root");
+			const FString Tail = FString(Name) + TEXT("Tail");
+			FNodeSnapshot RootNode = MakeNode(*Root, false, FVector2D{ 128.0, 80.0 });
+			RootNode.Ports.Add(MakePort(TEXT("ExecOut"), EPortDirection::Output, EPortKind::Execution, 32.0, 0, true));
+			if (FCString::Strcmp(Name, TEXT("C")) == 0) { RootNode.SubsectionPriority = CPriority; }
+			Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(RootNode), FVector2D{ 0.0, 0.0 }));
+			Snapshot.Nodes.Add(WithOriginalPosition(MakeExecutionNode(*Tail), FVector2D{ 300.0, 0.0 }));
+			Snapshot.ExecutionEdges.Add(
+				MakeExecutionEdge(*(FString(Name) + TEXT(".Exec")), *Root, TEXT("ExecOut"), *Tail, TEXT("ExecIn"))
+			);
+		}
+		Snapshot.Nodes.Add(WithOriginalPosition(MakeExecutionNode(TEXT("EDead")), FVector2D{ 0.0, 0.0 }));
+		Snapshot.Nodes.Add(WithOriginalPosition(MakeExecutionNode(TEXT("EDeadTail")), FVector2D{ 300.0, 0.0 }));
+		Snapshot.ExecutionEdges.Add(
+			MakeExecutionEdge(TEXT("E.Exec"), TEXT("EDead"), TEXT("ExecOut"), TEXT("EDeadTail"), TEXT("ExecIn"))
+		);
+		Snapshot.Nodes.Add(WithOriginalPosition(MakePureProvider(TEXT("DLoose")), FVector2D{ 0.0, 0.0 }));
+		for (const TArray<const TCHAR*>& Members : Groups)
+		{
+			FCommentGroupSnapshot& Group = Snapshot.CommentGroups.AddDefaulted_GetRef();
+			for (const TCHAR* Member : Members)
+			{
+				Group.Members.Add(FNodeKey(Member));
+			}
+		}
+		return Snapshot;
+	};
+	FLayoutSettings Settings = MakeCanonicalReflowSettings();
+	Settings.bOrderSubsectionsByLifecycle = true;
+	const auto ReadingOrder = [this, &Settings](const FGraphSnapshot& Snapshot)
+	{
+		const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
+		TestFalse(TEXT("plan is valid"), Plan.HasErrors());
+		TArray<TPair<double, FString>> Tops;
+		for (const TCHAR* Name : { TEXT("ARoot"), TEXT("BRoot"), TEXT("CRoot"), TEXT("DLoose"), TEXT("EDead") })
+		{
+			if (const FPlannedNodePosition* Node = FindPlannedNode(Plan, Name))
+			{
+				Tops.Emplace(Node->Position.Y, FString(Name).Left(1));
+			}
+		}
+		Tops.Sort([](const TPair<double, FString>& L, const TPair<double, FString>& R) { return L.Key < R.Key; });
+		FString Order;
+		for (const TPair<double, FString>& Top : Tops)
+		{
+			Order += Top.Value;
+		}
+		return Order;
+	};
+	struct FCase
+	{
+		const TCHAR* Label;
+		int32 CPriority;
+		TArray<TArray<const TCHAR*>> Groups;
+		const TCHAR* Expected;
+	};
+	const int32 Event = EntryPointPriority::Event;
+	const int32 Tick = EntryPointPriority::Tick;
+	TArray<FCase> Cases;
+	Cases.Add({ TEXT("no comment: name order, unreachable then data-only last"), Event, {}, TEXT("ABCED") });
+	Cases.Add(
+		{ TEXT("a comment over A and C reads C right after A"), Event, { { TEXT("ATail"), TEXT("CRoot") } }, TEXT("ACBED") }
+	);
+	Cases.Add(
+		{
+			TEXT("two comments group independently"),
+			Event,
+			{ { TEXT("BRoot"), TEXT("DLoose") }, { TEXT("ARoot"), TEXT("CTail") } },
+			TEXT("ACBDE")
+    }
+	);
+	Cases.Add(
+		{ TEXT("a data-only island follows its comment's subsection"), Event, { { TEXT("ARoot"), TEXT("DLoose") } }, TEXT("ADBCE") }
+	);
+	Cases.Add(
+		{ TEXT("lifecycle bands win: a comment never moves an entry across a band"),
+		  Tick,
+		  { { TEXT("ARoot"), TEXT("CRoot") } },
+		  TEXT("CABED") }
+	);
+	Cases.Add(
+		{ TEXT("an unreachable chain has no band and follows its comment's entry"),
+		  Tick,
+		  { { TEXT("CTail"), TEXT("EDeadTail") } },
+		  TEXT("CEABD") }
+	);
+	Cases.Add(
+		{ TEXT("an unreachable chain follows its comment's entry, ahead of later entries"),
+		  Event,
+		  { { TEXT("EDead"), TEXT("BRoot") } },
+		  TEXT("ABECD") }
+	);
+	for (const FCase& Case : Cases)
+	{
+		TestEqual(Case.Label, ReadingOrder(MakeGraph(Case.CPriority, Case.Groups)), FString(Case.Expected));
+	}
 	return true;
 }
 

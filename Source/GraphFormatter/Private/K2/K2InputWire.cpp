@@ -33,4 +33,7 @@ bool IsInputWire(const UEdGraphPin& OutputPin, const UEdGraphPin& InputPin)
 	const UEdGraphNode* Source = OutputPin.GetOwningNodeUnchecked();
 	return Source != nullptr && IsStackedInputSource(*Source);
 }
+
+bool IsTargetInputWire(const UEdGraphPin& OutputPin, const UEdGraphPin& InputPin)
+{ return InputPin.PinName == UEdGraphSchema_K2::PN_Self && IsInputWire(OutputPin, InputPin); }
 } // namespace GraphFormatter::K2

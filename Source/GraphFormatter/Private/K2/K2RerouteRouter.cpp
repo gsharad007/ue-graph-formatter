@@ -62,6 +62,8 @@ struct FRouteGeometry
 	TArray<FVector2D> RenderedPoints;
 	TArray<FBox2D> KnotBounds;
 	FBox2D RenderedBounds = FBox2D(EForceInit::ForceInit);
+	/** Rendered points plus every knot box. */
+	FBox2D InteractionBounds = FBox2D(EForceInit::ForceInit);
 	double RenderedLength = 0.0;
 };
 
@@ -73,6 +75,8 @@ struct FReservedRoute
 	TArray<FVector2D> Points;
 	TArray<FBox2D> KnotBounds;
 	FBox2D Bounds = FBox2D(EForceInit::ForceInit);
+	/** Rendered points plus every knot box. */
+	FBox2D InteractionBounds = FBox2D(EForceInit::ForceInit);
 	bool bExecution = false;
 	bool bExistingGeneratedRoute = false;
 };
@@ -199,6 +203,17 @@ bool BoxesOverlapWithPositiveArea(const FBox2D& First, const FBox2D& Second)
 {
 	return First.bIsValid && Second.bIsValid && First.Min.X < Second.Max.X && Second.Min.X < First.Max.X
 		&& First.Min.Y < Second.Max.Y && Second.Min.Y < First.Max.Y;
+}
+
+/**
+ * Conservative broad-phase test: false only when the boxes are more than Margin apart on one axis.
+ * Callers skip a pairwise loop on false, so it must never reject a pair the loop could detect.
+ */
+bool BoxesWithinDistance(const FBox2D& First, const FBox2D& Second, const double Margin)
+{
+	if (!First.bIsValid || !Second.bIsValid) { return true; }
+	return First.Min.X - Margin <= Second.Max.X && Second.Min.X - Margin <= First.Max.X
+		&& First.Min.Y - Margin <= Second.Max.Y && Second.Min.Y - Margin <= First.Max.Y;
 }
 
 double Cross2D(const FVector2D& Left, const FVector2D& Right) { return Left.X * Right.Y - Left.Y * Right.X; }
@@ -334,9 +349,11 @@ FRouteGeometry MakeRouteGeometry(
 	{
 		Geometry.RenderedBounds += Point;
 	}
+	Geometry.InteractionBounds = Geometry.RenderedBounds;
 	for (int32 Index = 1; Index + 1 < LogicalPoints.Num(); ++Index)
 	{
 		Geometry.KnotBounds.Add(MakeKnotBounds(LogicalPoints[Index]));
+		Geometry.InteractionBounds += Geometry.KnotBounds.Last();
 	}
 	return Geometry;
 }
@@ -352,6 +369,12 @@ double RouteInteractionCost(
 
 	for (const FReservedRoute& Reserved : ReservedRoutes)
 	{
+		// Every term below needs the two routes within ChannelSpacing: knots are inflated by half of
+		// it each, and parallel crowding costs nothing at a separation of ChannelSpacing or more.
+		if (!BoxesWithinDistance(Candidate.InteractionBounds, Reserved.InteractionBounds, ChannelSpacing + 1.0))
+		{
+			continue;
+		}
 		for (const FBox2D& CandidateKnot : Candidate.KnotBounds)
 		{
 			const FBox2D SpacedCandidate = Inflate(CandidateKnot, ChannelSpacing * 0.5);
@@ -440,6 +463,7 @@ FReservedRoute MakeReservation(const FRerouteEdge& Edge, TConstArrayView<FVector
 	Reservation.Points = MoveTemp(Geometry.RenderedPoints);
 	Reservation.KnotBounds = MoveTemp(Geometry.KnotBounds);
 	Reservation.Bounds = Geometry.RenderedBounds;
+	Reservation.InteractionBounds = Geometry.InteractionBounds;
 	return Reservation;
 }
 
@@ -462,14 +486,28 @@ bool CandidateKnotBoundsCollide(
 		}
 	}
 
+	if (Candidate.KnotBounds.IsEmpty()) { return false; }
+	FBox2D KnotUnion(EForceInit::ForceInit);
 	for (const FBox2D& CandidateKnot : Candidate.KnotBounds)
 	{
-		for (const FRerouteObstacle& Obstacle : Obstacles)
+		KnotUnion += CandidateKnot;
+	}
+	for (const FRerouteObstacle& Obstacle : Obstacles)
+	{
+		if (!BoxesWithinDistance(KnotUnion, Obstacle.Bounds, 0.0)) { continue; }
+		for (const FBox2D& CandidateKnot : Candidate.KnotBounds)
 		{
 			if (!Budget.TryConsume()) { return false; }
 			if (BoxesOverlapWithPositiveArea(CandidateKnot, Obstacle.Bounds)) { return true; }
 		}
-		for (const FReservedRoute& Reserved : ReservedRoutes)
+	}
+	for (const FReservedRoute& Reserved : ReservedRoutes)
+	{
+		if (Reserved.KnotBounds.IsEmpty() || !BoxesWithinDistance(KnotUnion, Reserved.InteractionBounds, 0.0))
+		{
+			continue;
+		}
+		for (const FBox2D& CandidateKnot : Candidate.KnotBounds)
 		{
 			for (const FBox2D& ReservedKnot : Reserved.KnotBounds)
 			{
@@ -493,11 +531,16 @@ bool RenderedPolylineIntersectsAnyObstacle(
 	FRoutePlanningBudget& Budget
 )
 {
-	for (int32 PointIndex = 1; PointIndex < Geometry.RenderedPoints.Num(); ++PointIndex)
+	for (const FRerouteObstacle& Obstacle : Obstacles)
 	{
-		for (const FRerouteObstacle& Obstacle : Obstacles)
+		if (!Obstacle.Bounds.bIsValid) { continue; }
+		// Every segment lies inside RenderedBounds, and the effective box never exceeds the inflated one.
+		if (!BoxesWithinDistance(Geometry.RenderedBounds, Obstacle.Bounds, Clearance + SplineFlatteningTolerance))
 		{
-			if (!Obstacle.Bounds.bIsValid) { continue; }
+			continue;
+		}
+		for (int32 PointIndex = 1; PointIndex < Geometry.RenderedPoints.Num(); ++PointIndex)
+		{
 			if (!Budget.TryConsume()) { return false; }
 			FBox2D EffectiveBounds = Inflate(Obstacle.Bounds, Clearance + SplineFlatteningTolerance);
 			if (Obstacle.Node == OutputNode)
@@ -761,6 +804,7 @@ bool BaselineHasBlockingInteraction(
 			// the later key routes around it. Later reservations still participate in candidate scoring.
 			if (Edge.bExecution == Reserved.bExecution && Edge.StableKey < Reserved.StableKey) { continue; }
 		}
+		if (!BoxesWithinDistance(Baseline.RenderedBounds, Reserved.InteractionBounds, 0.0)) { continue; }
 
 		for (const FBox2D& ReservedKnot : Reserved.KnotBounds)
 		{
@@ -1585,6 +1629,7 @@ FReroutePlan FK2RerouteRouter::Plan(
 			Edge, Obstacles, ReservedRoutes, Settings, GridSize, PlanningBudget, bRouteRequired, PlanningFailure
 		);
 		if (bRouteRequired) { Result.RequiredRouteKeys.Add(Edge.StableKey); }
+
 		if (PlanningBudget.bExhausted)
 		{
 			// The current baseline was removed only for planning. Restore it and continue with the

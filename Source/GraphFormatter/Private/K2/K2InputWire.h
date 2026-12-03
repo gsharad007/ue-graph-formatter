@@ -26,4 +26,13 @@ bool IsStackedInputSource(const UEdGraphNode& Node);
  */
 [[nodiscard]]
 bool IsInputWire(const UEdGraphPin& OutputPin, const UEdGraphPin& InputPin);
+
+/**
+ * An input wire into the consumer's Target (`self`) pin. Rule 6 stacks that input above the
+ * consumer, so the wire crosses the other wires entering the consumer below the Target pin.
+ * Readability measurement does not count a crossing between this wire and another wire into the
+ * same consumer.
+ */
+[[nodiscard]]
+bool IsTargetInputWire(const UEdGraphPin& OutputPin, const UEdGraphPin& InputPin);
 } // namespace GraphFormatter::K2

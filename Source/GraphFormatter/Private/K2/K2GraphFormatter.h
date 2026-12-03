@@ -30,6 +30,8 @@ struct FK2FormatResult
 	EK2FormatStatus Status = EK2FormatStatus::NoChanges;
 	int32 MovedNodeCount = 0;
 	int32 ResizedCommentCount = 0;
+	/** Comments added by splitting one whose members ended up in separate slices (Document). */
+	int32 CreatedCommentCount = 0;
 	int32 RoutedWireCount = 0;
 	int32 CreatedKnotCount = 0;
 	int32 SkippedRerouteWireCount = 0;
@@ -44,7 +46,7 @@ struct FK2FormatResult
 
 	[[nodiscard]]
 	bool WasModified() const noexcept
-	{ return MovedNodeCount > 0 || ResizedCommentCount > 0 || CreatedKnotCount > 0; }
+	{ return MovedNodeCount > 0 || ResizedCommentCount > 0 || CreatedCommentCount > 0 || CreatedKnotCount > 0; }
 };
 
 /** Bridges measured Blueprint graph state to the deterministic, engine-independent K2 layout core. */
@@ -79,6 +81,9 @@ public:
 	);
 
 private:
+	/** Nodes a comment grows around during planning, by comment; read as members on a re-plan. */
+	using FAbsorbedCommentMembers = TMap<const UEdGraphNode*, TSet<const UEdGraphNode*>>;
+
 	[[nodiscard]]
 	static FK2FormatResult FormatInternal(
 		SGraphEditor* GraphEditor,
@@ -86,7 +91,10 @@ private:
 		const FGraphGeometrySnapshot& Geometry,
 		const TSet<UEdGraphNode*>& Scope,
 		bool bRouteWires,
-		const UFormatterSettings& Settings
+		const UFormatterSettings& Settings,
+		const FAbsorbedCommentMembers& AbsorbedMembers,
+		int32 MembershipPass,
+		const TMap<UEdGraphNode*, FVector2D>* TidyPinnedPositions = nullptr
 	);
 };
 } // namespace GraphFormatter::K2

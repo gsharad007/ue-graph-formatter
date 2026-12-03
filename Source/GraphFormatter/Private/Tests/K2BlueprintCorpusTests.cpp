@@ -15,6 +15,7 @@
 #include "Engine/Blueprint.h"
 #include "FormatterSettings.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/K2ExecutionSpine.h"
 #include "K2/K2InputWire.h"
 #include "K2/K2ReadabilityScore.h"
 #include "K2/TransientBlueprintCopy.h"
@@ -24,6 +25,7 @@
 #include "Misc/Paths.h"
 #include "Scorecard/GraphFormatterScorecard.h"
 #include "K2Node.h"
+#include "K2Node_IfThenElse.h"
 #include "K2Node_Knot.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Misc/AutomationTest.h"
@@ -525,21 +527,7 @@ int32 DirectionOrdinal(const UEdGraphPin& Pin)
 
 [[nodiscard]]
 bool IsPreferredExecutionPin(const UEdGraphPin& Pin)
-{
-	if (!IsExecutionPin(Pin) || Pin.LinkedTo.IsEmpty()) { return false; }
-	const UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
-	if (Node == nullptr) { return false; }
-	for (const UEdGraphPin* Candidate : Node->Pins)
-	{
-		if (Candidate == nullptr || Candidate->Direction != Pin.Direction || !IsExecutionPin(*Candidate)
-			|| Candidate->LinkedTo.IsEmpty())
-		{
-			continue;
-		}
-		return Candidate == &Pin;
-	}
-	return false;
-}
+{ return K2::IsSpineExecutionPin(Pin); }
 
 [[nodiscard]]
 FVector2D ResolvePinAnchor(const UEdGraphPin& Pin)
@@ -931,6 +919,12 @@ FGraphQualityMetrics MeasureQuality(const UEdGraph& Graph)
 		{
 			const FEdgeSample& First = Edges[FirstIndex];
 			const FEdgeSample& Second = Edges[SecondIndex];
+			if (First.Target == Second.Target
+				&& (IsTargetInputWire(*First.OutputPin, *First.InputPin)
+					|| IsTargetInputWire(*Second.OutputPin, *Second.InputPin)))
+			{
+				continue;
+			}
 			TArray<FVector2D, TInlineAllocator<2>> IgnoredSharedTerminals;
 			const auto AddIgnoredTerminal = [&IgnoredSharedTerminals](const FVector2D& Terminal)
 			{
@@ -1198,7 +1192,11 @@ void VerifyCrossingsArePaidFor(
 }
 
 void VerifyReadabilityDoesNotRegress(
-	FAutomationTestBase& Test, const FString& Context, const FGraphQualityMetrics& Before, const FGraphQualityMetrics& After
+	FAutomationTestBase& Test,
+	const FString& Context,
+	const FGraphQualityMetrics& Before,
+	const FGraphQualityMetrics& After,
+	const bool bTidyFromDocument = false
 )
 {
 	Test.TestTrue(
@@ -1230,9 +1228,31 @@ void VerifyReadabilityDoesNotRegress(
 		After.PreferredExecutionVerticalError <= Before.PreferredExecutionVerticalError + LayoutCellSize + GeometryEpsilon
 	);
 	VerifyCrossingsArePaidFor(Test, Context, TEXT("formatted"), Before, After);
+	// Tidy from Document (owner, 2026-12-02, "accept"): a rebuilt section may add wires under nodes only when it
+	// removes more overlaps plus bent main wires than it adds wires under nodes.
+	const int32 AddedUnder = After.WireThroughNodeCount - Before.WireThroughNodeCount;
+	const int32 RemovedOverlapsAndBends =
+		(Before.NodeOverlapCount - After.NodeOverlapCount)
+		+ (Before.NonStraightPreferredExecutionEdgeCount - After.NonStraightPreferredExecutionEdgeCount);
+	const bool bPaidTrade = bTidyFromDocument && AddedUnder > 0 && RemovedOverlapsAndBends > AddedUnder;
+	if (bPaidTrade)
+	{
+		Test.AddInfo(
+			FString::Printf(
+				TEXT("%s: %d more wire(s) under nodes, paid for by %d fewer overlaps plus bent main wires"),
+				*Context,
+				AddedUnder,
+				RemovedOverlapsAndBends
+			)
+		);
+	}
 	Test.TestTrue(
-		*FString::Printf(TEXT("%s: wires passing under nodes do not increase"), *Context),
-		After.WireThroughNodeCount <= Before.WireThroughNodeCount
+		*FString::Printf(
+			TEXT("%s: wires passing under nodes do not increase%s"),
+			*Context,
+			bTidyFromDocument ? TEXT(" unless paid for by fewer overlaps plus bent main wires") : TEXT("")
+		),
+		AddedUnder <= 0 || bPaidTrade
 	);
 	if (After.WireThroughNodeCount > Before.WireThroughNodeCount)
 	{
@@ -1486,6 +1506,124 @@ void VerifyHumanMovementBudget(
 	}
 }
 
+[[nodiscard]]
+bool IsTidyFromDocumentEnabled()
+{
+	const IConsoleVariable* Variable =
+		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.TidyFromDocument"));
+	return Variable != nullptr && Variable->GetInt() != 0;
+}
+
+/**
+ * Tidy from Document (Docs/FORMATTING_STYLES.md) moves each section as one block, so the old local movement
+ * budget does not apply. Its contract: per wired section, the authored top-left start event (the anchor) ends
+ * within half a cell of its authored X, or lined up on another start event's X, and never more than half a
+ * cell above its authored Y (blocks keep the authored top-to-bottom order and only move down).
+ */
+void VerifyTidyBlockPlacement(
+	FAutomationTestBase& Test, const FString& Context, const FGraphQualityMetrics& Before, const FGraphQualityMetrics& After
+)
+{
+	TMap<const UEdGraphNode*, const UEdGraphNode*> Parent;
+	const auto Find = [&Parent](const UEdGraphNode* Node)
+	{
+		while (Parent.FindChecked(Node) != Node)
+		{
+			Node = Parent.FindChecked(Node);
+		}
+		return Node;
+	};
+	TArray<const UEdGraphNode*> Pending;
+	for (const TPair<const UEdGraphNode*, FVector2D>& Pair : Before.Positions)
+	{
+		if (Pair.Key != nullptr && !Parent.Contains(Pair.Key))
+		{
+			Parent.Add(Pair.Key, Pair.Key);
+			Pending.Add(Pair.Key);
+		}
+	}
+	// Sections are joined by any wire, through reroutes.
+	for (int32 Index = 0; Index < Pending.Num(); ++Index)
+	{
+		const UEdGraphNode* Node = Pending[Index];
+		for (const UEdGraphPin* Pin : Node->Pins)
+		{
+			if (Pin == nullptr) { continue; }
+			for (const UEdGraphPin* Linked : Pin->LinkedTo)
+			{
+				const UEdGraphNode* Other = Linked != nullptr ? Linked->GetOwningNodeUnchecked() : nullptr;
+				if (Other == nullptr) { continue; }
+				if (!Parent.Contains(Other))
+				{
+					Parent.Add(Other, Other);
+					Pending.Add(Other);
+				}
+				const UEdGraphNode* A = Find(Node);
+				const UEdGraphNode* B = Find(Other);
+				if (A != B) { Parent[B] = A; }
+			}
+		}
+	}
+	TMap<const UEdGraphNode*, const UEdGraphNode*> Anchors;
+	for (const UEdGraphNode* Root : Before.ExecutionRoots)
+	{
+		const FVector2D* Position = Before.Positions.Find(Root);
+		if (Position == nullptr || !After.Positions.Contains(Root)) { continue; }
+		const UEdGraphNode*& Anchor = Anchors.FindOrAdd(Find(Root), nullptr);
+		const FVector2D* AnchorPosition = Anchor != nullptr ? Before.Positions.Find(Anchor) : nullptr;
+		if (AnchorPosition == nullptr || Position->Y < AnchorPosition->Y
+			|| (Position->Y == AnchorPosition->Y && Position->X < AnchorPosition->X))
+		{
+			Anchor = Root;
+		}
+	}
+	const double Tolerance = LayoutCellSize * 0.5 + GeometryEpsilon;
+	for (const TPair<const UEdGraphNode*, const UEdGraphNode*>& Pair : Anchors)
+	{
+		const FVector2D Authored = Before.Positions.FindChecked(Pair.Value);
+		const FVector2D Formatted = After.Positions.FindChecked(Pair.Value);
+		bool bLinedUp = false;
+		for (const UEdGraphNode* Other : Before.ExecutionRoots)
+		{
+			const FVector2D* OtherPosition = Other != Pair.Value ? After.Positions.Find(Other) : nullptr;
+			bLinedUp |= OtherPosition != nullptr && FMath::IsNearlyEqual(OtherPosition->X, Formatted.X, GeometryEpsilon);
+		}
+		Test.TestTrue(
+			*FString::Printf(
+				TEXT("%s: section start '%s' stays on its authored column or lines up with another start ((%.0f, %.0f) -> (%.0f, %.0f))"),
+				*Context,
+				*Pair.Value->GetName(),
+				Authored.X,
+				Authored.Y,
+				Formatted.X,
+				Formatted.Y
+			),
+			FMath::Abs(Formatted.X - Authored.X) <= Tolerance || bLinedUp
+		);
+		Test.TestTrue(
+			*FString::Printf(
+				TEXT("%s: section start '%s' does not move up (%.0f -> %.0f)"),
+				*Context,
+				*Pair.Value->GetName(),
+				Authored.Y,
+				Formatted.Y
+			),
+			Formatted.Y >= Authored.Y - Tolerance
+		);
+	}
+}
+
+void VerifyTidyMovement(
+	FAutomationTestBase& Test, const FString& Context, const FGraphQualityMetrics& Before, const FGraphQualityMetrics& After
+)
+{
+	if (IsTidyFromDocumentEnabled()) { VerifyTidyBlockPlacement(Test, Context, Before, After); }
+	else
+	{
+		VerifyHumanMovementBudget(Test, Context, Before, After);
+	}
+}
+
 void VerifyFormattedSemanticNodeXGrid(
 	FAutomationTestBase& Test,
 	const FString& Context,
@@ -1525,6 +1663,57 @@ void VerifyFormattedSemanticNodeXGrid(
 			Node->NodePosX % MajorGridSize,
 			0
 		);
+	}
+}
+
+/**
+ * Document rules checked on the output itself (Docs/FORMATTING_STYLES.md), next to the comparison
+ * with the authored graph (owner, 2026-11-29: both). W1 applies to the drawn wire only when
+ * routing is on; with routing off a wire past intermediate nodes is accepted.
+ */
+void VerifyDocumentRules(
+	FAutomationTestBase& Test,
+	const FString& Context,
+	const TCHAR* Stage,
+	const FGraphQualityMetrics& After,
+	const FK2FormatResult& Result,
+	const bool bRouted
+)
+{
+	Test.TestEqual(*FString::Printf(TEXT("%s: %s G1 no node overlaps"), *Context, Stage), After.NodeOverlapCount, 0);
+	Test.TestEqual(
+		*FString::Printf(TEXT("%s: %s G2 one cell between horizontal neighbours"), *Context, Stage),
+		After.InsufficientHorizontalNodeGapCount,
+		0
+	);
+	Test.TestEqual(
+		*FString::Printf(TEXT("%s: %s F1 primary execution wires are straight"), *Context, Stage),
+		After.NonStraightPreferredExecutionEdgeCount,
+		0
+	);
+	if (bRouted)
+	{
+		Test.TestEqual(
+			*FString::Printf(TEXT("%s: %s W1 no drawn wire passes under a node"), *Context, Stage),
+			After.WireThroughNodeCount,
+			0
+		);
+		for (const FString& Wire : After.WiresThroughNodes)
+		{
+			Test.AddInfo(FString::Printf(TEXT("%s %s W1: %s"), *Context, Stage, *Wire));
+		}
+	}
+	TArray<FString> CommentReports;
+	for (const FString& Line : Result.Diagnostics)
+	{
+		if (Line.StartsWith(TEXT("C1:"))) { CommentReports.Add(Line); }
+	}
+	Test.TestEqual(
+		*FString::Printf(TEXT("%s: %s C1 every comment wraps only its members"), *Context, Stage), CommentReports.Num(), 0
+	);
+	for (const FString& Line : CommentReports)
+	{
+		Test.AddInfo(FString::Printf(TEXT("%s %s %s"), *Context, Stage, *Line));
 	}
 }
 
@@ -1727,8 +1916,14 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 			CaptureTopology(*WorkingGraph) == TopologyBefore
 		);
 		if (!bCanonicalReflow) { VerifyRootPreservation(*this, Context, QualityBefore, QualityAfter); }
-		VerifyReadabilityDoesNotRegress(*this, Context, QualityBefore, QualityAfter);
-		if (!bCanonicalReflow) { VerifyHumanMovementBudget(*this, Context, QualityBefore, QualityAfter); }
+		VerifyReadabilityDoesNotRegress(
+			*this, Context, QualityBefore, QualityAfter, !bCanonicalReflow && IsTidyFromDocumentEnabled()
+		);
+		if (bCanonicalReflow)
+		{
+			VerifyDocumentRules(*this, Context, TEXT("formatted"), QualityAfter, FirstResult, false);
+		}
+		if (!bCanonicalReflow) { VerifyTidyMovement(*this, Context, QualityBefore, QualityAfter); }
 		VerifyFormattedSemanticNodeXGrid(*this, Context, *WorkingGraph, QualityBefore, FirstResult);
 		if (bResourceCarrierDetachGraph)
 		{
@@ -1910,9 +2105,13 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 			VerifyRootPreservation(*this, Context + TEXT(" routed"), RoutedQualityBefore, RoutedQualityAfter);
 		}
 		VerifyRoutedReadabilityDoesNotRegress(*this, Context, RoutedQualityBefore, RoutedQualityAfter);
+		if (bCanonicalReflow)
+		{
+			VerifyDocumentRules(*this, Context, TEXT("routed"), RoutedQualityAfter, RoutedResult, true);
+		}
 		if (!bCanonicalReflow)
 		{
-			VerifyHumanMovementBudget(*this, Context + TEXT(" routed"), RoutedQualityBefore, RoutedQualityAfter);
+			VerifyTidyMovement(*this, Context + TEXT(" routed"), RoutedQualityBefore, RoutedQualityAfter);
 		}
 		if (bResourceCarrierDetachGraph)
 		{
@@ -2009,7 +2208,7 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 		);
 		if (!bCanonicalReflow)
 		{
-			VerifyHumanMovementBudget(
+			VerifyTidyMovement(
 				*this, Context + TEXT(" routed second pass"), RoutedQualityBeforeSecondPass, RoutedQualityAfterSecondPass
 			);
 		}
@@ -2051,6 +2250,84 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 			TEXT("the source Blueprint package dirty flag is unchanged"), SourcePackage->IsDirty(), bSourcePackageWasDirty
 		);
 	}
+	return true;
+}
+
+// Repro for the else-if chain bend (Docs/FORMATTING_STYLES.md, 2026-11-30): with every `then` arm above
+// the spine, block ordering added crossings and the layout dropped all alignment blocks. Only the
+// layout core reproduced it on this real graph; the exec-only fixtures stayed straight.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusElseIfChainStaysStraightTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.ElseIfChain.Lever3StaysStraight",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusElseIfChainStaysStraightTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const TCHAR* ObjectPath =
+		TEXT("/Game/Development/AnalogicInteractions/BP_GYM_AnalogicInteraction_Lever_3.BP_GYM_AnalogicInteraction_Lever_3");
+	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, ObjectPath);
+	if (Source == nullptr)
+	{
+		AddError(FString::Printf(TEXT("Could not load '%s'."), ObjectPath));
+		return false;
+	}
+	UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, TEXT("ElseIfChain"));
+	UEdGraph* SourceGraph = nullptr;
+	for (UEdGraph* Graph : Source->UbergraphPages)
+	{
+		if (Graph != nullptr && Graph->GetName() == TEXT("EventGraph")) { SourceGraph = Graph; }
+	}
+	UEdGraph* Graph = Working != nullptr && SourceGraph != nullptr ? FindDuplicatedGraph(*Working, *SourceGraph) : nullptr;
+	if (Graph == nullptr)
+	{
+		AddError(TEXT("Could not copy the EventGraph."));
+		return false;
+	}
+	TSet<UEdGraphNode*> Scope;
+	int32 RealNodeCount = 0;
+	if (!TestTrue(TEXT("the graph has a formatting scope"), BuildFormattingScope(*Graph, Scope, RealNodeCount)))
+	{
+		return false;
+	}
+	UFormatterSettings* Settings = MakeCorpusSettings(true);
+	const FK2FormatResult Result =
+		FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, false, *Settings);
+	TestTrue(TEXT("the graph formats"), Result.Status == EK2FormatStatus::Formatted);
+	const FGraphGeometrySnapshot After = MeasureCorpusGeometry(*Graph);
+	const auto PinY = [&After](const UEdGraphPin& Pin)
+	{
+		const FGraphPinGeometrySnapshot* Measured = After.FindPin(&Pin);
+		return Measured != nullptr ? Pin.GetOwningNode()->NodePosY + Measured->NodeOffset.Y
+								   : TNumericLimits<double>::Max();
+	};
+	int32 ChainLinks = 0;
+	for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
+	{
+		if (Node == nullptr || !Node->IsA<UK2Node_IfThenElse>()) { continue; }
+		for (const UEdGraphPin* Pin : Node->Pins)
+		{
+			if (Pin == nullptr || Pin->Direction != EGPD_Output || !IsSpineExecutionPin(*Pin)) { continue; }
+			for (const UEdGraphPin* Linked : Pin->LinkedTo)
+			{
+				if (Linked == nullptr || !Linked->GetOwningNode()->IsA<UK2Node_IfThenElse>()) { continue; }
+				++ChainLinks;
+				TestTrue(
+					*FString::Printf(
+						TEXT("%s.%s -> %s is straight (%.0f vs %.0f)"),
+						*Node->GetName(),
+						*Pin->PinName.ToString(),
+						*Linked->GetOwningNode()->GetName(),
+						PinY(*Pin),
+						PinY(*Linked)
+					),
+					FMath::IsNearlyEqual(PinY(*Pin), PinY(*Linked), GeometryEpsilon)
+				);
+			}
+		}
+	}
+	TestTrue(TEXT("the graph has Branch-to-Branch spine links"), ChainLinks >= 4);
 	return true;
 }
 } // namespace GraphFormatter::K2::Tests

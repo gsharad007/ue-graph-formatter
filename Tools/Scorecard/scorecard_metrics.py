@@ -43,7 +43,31 @@ LOWER_IS_BETTER = {
     "displacement_max",
     "moved_ratio",
     "second_pass_moved",
+    # Owner conventions (conventions()); counts of violations, not part of readability_penalty.
+    "self_input_not_above",
+    "self_upstream_not_above",
+    "input_not_below",
+    "input_upstream_not_below",
+    "reroute_not_straight",
+    "reroute_not_on_target_column",
+    "reroute_lane_wrong_side",
+    "reroute_lane_tight",
+    "reroute_off_grid",
 }
+CONVENTION_KEYS = (
+    "self_input_not_above",
+    "self_upstream_not_above",
+    "input_not_below",
+    "input_upstream_not_below",
+    "reroute_not_straight",
+    "reroute_not_on_target_column",
+    "reroute_lane_wrong_side",
+    "reroute_lane_tight",
+    "reroute_off_grid",
+)
+SELF_PIN = "self"
+# Distance a reroute may sit from its target pin's X and still count as on that column.
+REROUTE_COLUMN_TOLERANCE = 32.0
 HIGHER_IS_BETTER = {
     "forward_wire_ratio",
     "primary_exec_straight_ratio",
@@ -357,6 +381,8 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = LONG_WIRE
     result["crossing_penalty"] = _weighted(result, CROSSING_KEYS)
     result["readability_penalty"] = readability_penalty(result, cell)
 
+    result.update(conventions(state, cell))
+
     roots = [n for n in nodes if n.get("kind") == "entry"]
     if roots:
         left = min(r["x"] for r in roots)
@@ -366,6 +392,148 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = LONG_WIRE
         result["roots"] = len(roots)
     else:
         result.update(first_root_x_offset=None, roots_left_aligned_ratio=None, roots=0)
+    return result
+
+
+def _reroute_routes(state: dict) -> list[dict]:
+    """Each logical wire that passes through reroutes: its source and target pins and knot centres.
+
+    Generated routes are single records with a "logical" polyline (pins at both ends); authored
+    reroutes are knot nodes, so their wires are chained here. A fan-out knot yields one route per
+    reached target.
+    """
+    nodes = {n["id"]: n for n in state.get("nodes", []) if "id" in n}
+    wires = [w for w in state.get("wires", []) if len(w.get("points", [])) >= 2]
+    is_knot = {i for i, n in nodes.items() if n.get("kind") == "knot"}
+    outgoing: dict[str, list[dict]] = {}
+    for w in wires:
+        outgoing.setdefault(w["from"], []).append(w)
+    routes = []
+    for w in wires:
+        if w["from"] in is_knot:
+            continue
+        if w["to"] not in is_knot:
+            logical = w.get("logical") or []
+            if int(w.get("knots", 0)) > 0 and len(logical) >= 3:
+                routes.append({"wire": w, "target": w["to"], "to_pin": w.get("to_pin"), "points": logical, "knots": logical[1:-1]})
+            continue
+        stack = [(w, [w["points"][0]], [], {w["to"]})]
+        while stack:
+            edge, points, knots, seen = stack.pop()
+            knot = nodes[edge["to"]]
+            centre = [knot["x"] + knot["w"] / 2, knot["y"] + knot["h"] / 2]
+            for nxt in outgoing.get(edge["to"], []):
+                if nxt["to"] in is_knot:
+                    if nxt["to"] not in seen:
+                        stack.append((nxt, points + [centre], knots + [centre], seen | {nxt["to"]}))
+                    continue
+                end = nxt["points"][-1]
+                routes.append(
+                    {"wire": w, "target": nxt["to"], "to_pin": nxt.get("to_pin"), "points": points + [centre, end], "knots": knots + [centre]}
+                )
+    return routes
+
+
+def conventions(state: dict, cell: float = 128.0) -> dict:
+    """Violations of the owner's drawing conventions (Docs/FORMATTING_STYLES.md, owner rules).
+
+    Inputs follow the direction they leave their execution reader in: a pure provider feeding an
+    execution node's Target (`self`) pin sits above that node, and so does everything feeding that
+    provider; any other pure input of an execution node sits below at least one of its execution
+    readers, and so does everything feeding it (a Target input of a lower input continues down).
+    Reroutes: knot-to-knot runs are straight; the knot next to
+    the target is on the target pin's column; the lane runs below its endpoints, or above for a
+    `self` target; a knot or run keeps one cell clear of nodes it passes; knots sit on a grid row.
+    """
+    nodes = {n["id"]: n for n in state.get("nodes", []) if "id" in n}
+    semantic = [n for n in nodes.values() if n.get("kind") in SEMANTIC_KINDS]
+    wires = [w for w in state.get("wires", []) if len(w.get("points", [])) >= 2 and not w.get("exec")]
+    kind = {i: n.get("kind") for i, n in nodes.items()}
+
+    feeds: dict[str, list[dict]] = {}
+    for w in wires:
+        feeds.setdefault(w["to"], []).append(w)
+    result = dict.fromkeys(CONVENTION_KEYS, 0)
+
+    def above(provider: dict, reader: dict) -> bool:
+        return provider["y"] + provider["h"] <= reader["y"] + EPS
+
+    def below(provider: dict, reader: dict) -> bool:
+        return provider["y"] >= reader["y"] + reader["h"] - EPS
+
+    def upstream_of(start: str) -> list[str]:
+        frontier, seen, found = [start], {start}, []
+        while frontier:
+            current = frontier.pop()
+            for upstream in feeds.get(current, []):
+                source = upstream["from"]
+                if kind.get(source) != "pure" or source in seen:
+                    continue
+                seen.add(source)
+                found.append(source)
+                frontier.append(source)
+        return found
+
+    execution = ("exec", "entry")
+    self_chain: set[str] = set()
+    for w in wires:
+        reader = nodes.get(w["to"])
+        provider = nodes.get(w["from"])
+        if reader is None or provider is None or w.get("to_pin") != SELF_PIN:
+            continue
+        if kind.get(w["from"]) != "pure" or kind.get(w["to"]) not in execution:
+            continue
+        self_chain.add(w["from"])
+        result["self_input_not_above"] += 0 if above(provider, reader) else 1
+        for source in upstream_of(w["from"]):
+            self_chain.add(source)
+            result["self_upstream_not_above"] += 0 if above(nodes[source], reader) else 1
+
+    readers: dict[str, list[dict]] = {}
+    for w in wires:
+        if kind.get(w["from"]) == "pure" and kind.get(w["to"]) in execution and w.get("to_pin") != SELF_PIN:
+            readers.setdefault(w["from"], []).append(nodes[w["to"]])
+    for source, targets in readers.items():
+        if source in self_chain:
+            continue
+        if not any(below(nodes[source], r) for r in targets):
+            result["input_not_below"] += 1
+        for upstream in upstream_of(source):
+            if upstream not in self_chain and not any(below(nodes[upstream], r) for r in targets):
+                result["input_upstream_not_below"] += 1
+
+    routes = _reroute_routes(state)
+    for route in routes:
+        points, knots = route["points"], route["knots"]
+        endpoints = {route["wire"]["from"], route["target"]}
+        for a, b in zip(knots, knots[1:]):
+            if abs(a[0] - b[0]) > EPS and abs(a[1] - b[1]) > EPS:
+                result["reroute_not_straight"] += 1
+        if abs(knots[-1][0] - points[-1][0]) > REROUTE_COLUMN_TOLERANCE:
+            result["reroute_not_on_target_column"] += 1
+        lane_y = max(k[1] for k in knots) if route["to_pin"] != SELF_PIN else min(k[1] for k in knots)
+        if route["to_pin"] == SELF_PIN:
+            wrong = lane_y > points[-1][1] + EPS
+        else:
+            wrong = lane_y < max(points[0][1], points[-1][1]) - EPS
+        result["reroute_lane_wrong_side"] += 1 if wrong else 0
+        tight = False
+        runs = list(zip(knots, knots[1:])) + [(k, k) for k in knots]
+        for a, b in runs:
+            x0, x1 = min(a[0], b[0]), max(a[0], b[0])
+            y0, y1 = min(a[1], b[1]), max(a[1], b[1])
+            for n in semantic:
+                if n["id"] in endpoints or n["x"] + n["w"] < x0 - EPS or n["x"] > x1 + EPS:
+                    continue
+                gap = max(n["y"] - y1, y0 - (n["y"] + n["h"]))
+                if gap < cell - EPS:
+                    tight = True
+                    break
+            if tight:
+                break
+        result["reroute_lane_tight"] += 1 if tight else 0
+        result["reroute_off_grid"] += sum(1 for k in knots if abs(((k[1] + cell / 2) % cell) - cell / 2) > EPS)
+    result["reroute_routes"] = len(routes)
     return result
 
 

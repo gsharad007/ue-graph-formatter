@@ -94,6 +94,7 @@ inline FNodeSnapshot MakeRoot(
 	Node.Key = FNodeKey{ FString{ Key } };
 	Node.Size = Size;
 	Node.SubsectionPriority = Priority;
+	Node.EntryName = Key;
 	Node.OriginalPosition = AuthoredPosition;
 	Node.bHasOriginalPosition = true;
 	for (int32 Index = 0; Index < ExecOutputs; ++Index)
@@ -463,6 +464,283 @@ inline FGraphSnapshot MakeSharedInputScenario()
 	AddExec(Snapshot, TEXT("Early"), 0, TEXT("Late"));
 	AddData(Snapshot, TEXT("Shared"), TEXT("Early"), 1);
 	AddData(Snapshot, TEXT("Shared"), TEXT("Late"), 0);
+	return Snapshot;
+}
+
+/**
+ * Light feeds only inputs: AReadLate (read by Late) and ZReadEarly (read by Early). The later reader's
+ * input has the smaller key, so ownership by key alone would stack Light under Late
+ * (BPC_SoftRevealSource, GetComponentByClass).
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeInputOnlySharedScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Early"), FVector2D{ 400.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Late"), FVector2D{ 900.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("AReadLate"), FVector2D{ 900.0, 300.0 }, FVector2D{ 160.0, 64.0 }, 1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("ZReadEarly"), FVector2D{ 400.0, 300.0 }, FVector2D{ 160.0, 64.0 }, 1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("Light"), FVector2D{ 1200.0, 600.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Early"));
+	AddExec(Snapshot, TEXT("Early"), 0, TEXT("Late"));
+	AddData(Snapshot, TEXT("ZReadEarly"), TEXT("Early"), 0);
+	AddData(Snapshot, TEXT("AReadLate"), TEXT("Late"), 0);
+	AddData(Snapshot, TEXT("Light"), TEXT("ZReadEarly"), 0);
+	AddData(Snapshot, TEXT("Light"), TEXT("AReadLate"), 0);
+	return Snapshot;
+}
+
+/**
+ * Else-if chain (BP_GYM_AnalogicInteraction_Lever_3.OnStopInteraction): B1..B3 continue through
+ * `else` (pin 1, the spine: it reaches the most nodes); each `then` (pin 0, above) goes to a short
+ * arm S1..S3. The chain BeginPlay, A, B1, B2, B3, End must stay one straight line.
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeElseIfChainScenario(const bool bArmsMergeIntoKnots = false)
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("A"), FVector2D{ 300.0, 0.0 }, FVector2D{ 224.0, 216.0 }));
+	const TCHAR* Branches[] = { TEXT("B1"), TEXT("B2"), TEXT("B3") };
+	const TCHAR* Arms[] = { TEXT("S1"), TEXT("S2"), TEXT("S3") };
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		FNodeSnapshot Branch = MakeStatement(
+			Branches[Index], FVector2D{ 600.0 + 300.0 * Index, 40.0 * Index }, FVector2D{ 180.0, 94.0 }, 2, 1
+		);
+		for (FPortSnapshot& Port : Branch.Ports)
+		{
+			if (Port.Kind == EPortKind::Execution && Port.Direction == EPortDirection::Output)
+			{
+				Port.bPreferredExecutionPort = Port.SemanticOrder == 1;
+			}
+		}
+		Snapshot.Nodes.Add(MoveTemp(Branch));
+		Snapshot.Nodes.Add(MakeStatement(Arms[Index], FVector2D{ 900.0 + 300.0 * Index, -100.0 }, FVector2D{ 176.0, 82.0 }));
+	}
+	Snapshot.Nodes.Add(MakeStatement(TEXT("End"), FVector2D{ 1600.0, 100.0 }, FVector2D{ 176.0, 82.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("A"));
+	AddExec(Snapshot, TEXT("A"), 0, TEXT("B1"));
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		AddExec(Snapshot, Branches[Index], 0, Arms[Index]);
+		AddExec(Snapshot, Branches[Index], 1, Index + 1 < 3 ? Branches[Index + 1] : TEXT("End"));
+	}
+	for (FExecutionEdgeSnapshot& Edge : Snapshot.ExecutionEdges)
+	{
+		const bool bFromBranch = Edge.Source.Node.Value.StartsWith(TEXT("B"))
+							  && Edge.Source.Node.Value != TEXT("BeginPlay");
+		if (bFromBranch) { Edge.bPreferredAlignment = Edge.Source.Port.Value == TEXT("Then1"); }
+	}
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		const FString Condition = FString::Printf(TEXT("C%d"), Index + 1);
+		Snapshot.Nodes.Add(MakeProvider(*Condition, FVector2D{ 600.0 + 300.0 * Index, 200.0 }));
+		AddData(Snapshot, *Condition, Branches[Index], 0);
+	}
+	if (bArmsMergeIntoKnots)
+	{
+		// Authored exec reroutes reach the core as ordinary one-in, one-out nodes.
+		for (const TCHAR* Knot : { TEXT("K12"), TEXT("K11") })
+		{
+			FNodeSnapshot Node;
+			Node.Key = FNodeKey{ FString{ Knot } };
+			Node.Size = FVector2D{ 42.0, 24.0 };
+			Node.OriginalPosition = FVector2D{ 1500.0, -200.0 };
+			Node.bHasOriginalPosition = true;
+			Node.Ports.Add(MakePort(TEXT("Exec"), EPortDirection::Input, EPortKind::Execution, 12.0, 0));
+			Node.Ports.Add(MakePort(TEXT("Then0"), EPortDirection::Output, EPortKind::Execution, 12.0, 0));
+			Snapshot.Nodes.Add(MoveTemp(Node));
+		}
+		AddExec(Snapshot, TEXT("S1"), 0, TEXT("K12"));
+		AddExec(Snapshot, TEXT("S2"), 0, TEXT("K12"));
+		AddExec(Snapshot, TEXT("K12"), 0, TEXT("K11"));
+		AddExec(Snapshot, TEXT("S3"), 0, TEXT("K11"));
+	}
+	return Snapshot;
+}
+
+/**
+ * The exact execution shape of BP_GYM_AnalogicInteraction_Lever_3.OnStopInteraction: Event, Rotate
+ * (Target input above), five Branches chained through `else`; S1 and S2 merge into knot K12, K12 and
+ * S3 into K11 (dead end), S4 ends, B5 splits into S5 (`then`) and S6 (`else`).
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeLeverChainScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(
+		MakeRoot(TEXT("Event"), EntryPointPriority::BeginPlay, FVector2D{ 208.0, 3584.0 }, 1, FVector2D{ 172.0, 77.0 })
+	);
+	FNodeSnapshot Rotate = MakeStatement(TEXT("Rotate"), FVector2D{ 1072.0, 3584.0 }, FVector2D{ 221.0, 216.0 }, 1, 1);
+	for (FPortSnapshot& Port : Rotate.Ports)
+	{
+		Port.bSelfTarget = Port.Kind == EPortKind::Data;
+	}
+	Snapshot.Nodes.Add(MoveTemp(Rotate));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("Axis"), FVector2D{ 1072.0, 3500.0 }));
+	AddData(Snapshot, TEXT("Axis"), TEXT("Rotate"), 0);
+	const TCHAR* Branches[] = { TEXT("B1"), TEXT("B2"), TEXT("B3"), TEXT("B4"), TEXT("B5") };
+	const FVector2D BranchAt[] = {
+		{ 1424.0, 3600.0 },
+        { 1712.0, 3728.0 },
+        { 2272.0, 3952.0 },
+        { 2528.0, 4048.0 },
+        { 3168.0, 4352.0 }
+	};
+	const TCHAR* Arms[] = { TEXT("S1"), TEXT("S2"), TEXT("S3"), TEXT("S4"), TEXT("S5"), TEXT("S6") };
+	const FVector2D ArmAt[] = {
+		{ 1664.0, 3552.0 },
+        { 1968.0, 3744.0 },
+        { 2528.0, 3824.0 },
+		{ 2768.0, 4016.0 },
+        { 3488.0, 4112.0 },
+        { 3504.0, 4400.0 }
+	};
+	for (int32 Index = 0; Index < 5; ++Index)
+	{
+		FNodeSnapshot Branch = MakeStatement(Branches[Index], BranchAt[Index], FVector2D{ 180.0, 94.0 }, 2, 1);
+		for (FPortSnapshot& Port : Branch.Ports)
+		{
+			if (Port.Kind == EPortKind::Execution && Port.Direction == EPortDirection::Output)
+			{
+				Port.bPreferredExecutionPort = Port.SemanticOrder == (Index < 4 ? 1 : 0);
+			}
+		}
+		Snapshot.Nodes.Add(MoveTemp(Branch));
+		const FString Condition = FString::Printf(TEXT("C%d"), Index + 1);
+		Snapshot.Nodes.Add(MakeProvider(*Condition, BranchAt[Index] + FVector2D{ 0.0, 120.0 }));
+		AddData(Snapshot, *Condition, Branches[Index], 0);
+	}
+	for (int32 Index = 0; Index < 6; ++Index)
+	{
+		Snapshot.Nodes.Add(MakeStatement(Arms[Index], ArmAt[Index], FVector2D{ 175.0, 82.0 }));
+	}
+	const FVector2D KnotAt[] = {
+		{ 2240.0, 3584.0 },
+        { 2816.0, 3728.0 }
+	};
+	const TCHAR* Knots[] = { TEXT("K12"), TEXT("K11") };
+	for (int32 Index = 0; Index < 2; ++Index)
+	{
+		FNodeSnapshot Node;
+		Node.Key = FNodeKey{ FString{ Knots[Index] } };
+		Node.Size = FVector2D{ 42.0, 24.0 };
+		Node.OriginalPosition = KnotAt[Index];
+		Node.bHasOriginalPosition = true;
+		Node.Ports.Add(MakePort(TEXT("Exec"), EPortDirection::Input, EPortKind::Execution, 12.0, 0));
+		Node.Ports.Add(MakePort(TEXT("Then0"), EPortDirection::Output, EPortKind::Execution, 12.0, 0));
+		Snapshot.Nodes.Add(MoveTemp(Node));
+	}
+	AddExec(Snapshot, TEXT("Event"), 0, TEXT("Rotate"));
+	AddExec(Snapshot, TEXT("Rotate"), 0, TEXT("B1"));
+	for (int32 Index = 0; Index < 4; ++Index)
+	{
+		AddExec(Snapshot, Branches[Index], 0, Arms[Index]);
+		AddExec(Snapshot, Branches[Index], 1, Branches[Index + 1]);
+	}
+	AddExec(Snapshot, TEXT("B5"), 0, TEXT("S5"));
+	AddExec(Snapshot, TEXT("B5"), 1, TEXT("S6"));
+	AddExec(Snapshot, TEXT("S1"), 0, TEXT("K12"));
+	AddExec(Snapshot, TEXT("S2"), 0, TEXT("K12"));
+	AddExec(Snapshot, TEXT("K12"), 0, TEXT("K11"));
+	AddExec(Snapshot, TEXT("S3"), 0, TEXT("K11"));
+	for (FExecutionEdgeSnapshot& Edge : Snapshot.ExecutionEdges)
+	{
+		const FString& Source = Edge.Source.Node.Value;
+		if (Source.Len() == 2 && Source[0] == TEXT('B') && Source != TEXT("B5"))
+		{
+			Edge.bPreferredAlignment = Edge.Source.Port.Value == TEXT("Then1");
+		}
+	}
+	return Snapshot;
+}
+
+/** Mesh is read directly by Late and, through Check, by Early: the earlier indirect reader wins. */
+[[nodiscard]]
+inline FGraphSnapshot MakeIndirectEarlierReaderScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Early"), FVector2D{ 400.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Late"), FVector2D{ 900.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("Check"), FVector2D{ 400.0, 300.0 }, FVector2D{ 160.0, 64.0 }, 1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("Mesh"), FVector2D{ 900.0, 300.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Early"));
+	AddExec(Snapshot, TEXT("Early"), 0, TEXT("Late"));
+	AddData(Snapshot, TEXT("Check"), TEXT("Early"), 0);
+	AddData(Snapshot, TEXT("Mesh"), TEXT("Check"), 0);
+	AddData(Snapshot, TEXT("Mesh"), TEXT("Late"), 0);
+	return Snapshot;
+}
+
+/** Marks the data input Port of Node as its Target (`self`) pin. */
+inline void MarkSelfTarget(FNodeSnapshot& Node, const TCHAR* Port)
+{
+	for (FPortSnapshot& Candidate : Node.Ports)
+	{
+		if (Candidate.Key.Value.Equals(Port)) { Candidate.bSelfTarget = true; }
+	}
+}
+
+/**
+ * Target inputs: BeginPlay -> Call -> Next. GetChild feeds the Target pin (In0) of both Call and
+ * Next; Value feeds Call's second input. GetChild reads its own Target from GetComponent and an
+ * ordinary input from Index; Value reads its Target from ValueOwner.
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeTargetInputScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	FNodeSnapshot Call = MakeStatement(TEXT("Call"), FVector2D{ 500.0, 0.0 }, FVector2D{ 256.0, 160.0 }, 1, 2);
+	MarkSelfTarget(Call, TEXT("In0"));
+	Snapshot.Nodes.Add(MoveTemp(Call));
+	FNodeSnapshot Next = MakeStatement(TEXT("Next"), FVector2D{ 900.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1);
+	MarkSelfTarget(Next, TEXT("In0"));
+	Snapshot.Nodes.Add(MoveTemp(Next));
+	FNodeSnapshot GetChild = MakeProvider(TEXT("GetChild"), FVector2D{ 300.0, 300.0 }, FVector2D{ 208.0, 80.0 }, 2);
+	MarkSelfTarget(GetChild, TEXT("In0"));
+	Snapshot.Nodes.Add(MoveTemp(GetChild));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("GetComponent"), FVector2D{ 100.0, 300.0 }, FVector2D{ 176.0, 64.0 }));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("Index"), FVector2D{ 100.0, 500.0 }, FVector2D{ 96.0, 48.0 }));
+	FNodeSnapshot Value = MakeProvider(TEXT("Value"), FVector2D{ 300.0, -200.0 }, FVector2D{ 112.0, 48.0 }, 1);
+	MarkSelfTarget(Value, TEXT("In0"));
+	Snapshot.Nodes.Add(MoveTemp(Value));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("ValueOwner"), FVector2D{ 100.0, -400.0 }, FVector2D{ 144.0, 48.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Call"));
+	AddExec(Snapshot, TEXT("Call"), 0, TEXT("Next"));
+	AddData(Snapshot, TEXT("GetChild"), TEXT("Call"), 0);
+	AddData(Snapshot, TEXT("GetChild"), TEXT("Next"), 0);
+	AddData(Snapshot, TEXT("Value"), TEXT("Call"), 1);
+	AddData(Snapshot, TEXT("GetComponent"), TEXT("GetChild"), 0);
+	AddData(Snapshot, TEXT("Index"), TEXT("GetChild"), 1);
+	AddData(Snapshot, TEXT("ValueOwner"), TEXT("Value"), 0);
+	return Snapshot;
+}
+
+/**
+ * Target input on a lower branch arm: BeginPlay -> Branch; True -> T1 with an ordinary input
+ * TInput; False -> F1 whose Target pin reads FTarget. FTarget must clear T1's stack.
+ */
+[[nodiscard]]
+inline FGraphSnapshot MakeBranchTargetInputScenario()
+{
+	FGraphSnapshot Snapshot;
+	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Branch"), FVector2D{ 300.0, 0.0 }, FVector2D{ 176.0, 96.0 }, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("T1"), FVector2D{ 600.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	FNodeSnapshot F1 = MakeStatement(TEXT("F1"), FVector2D{ 600.0, 300.0 }, FVector2D{ 224.0, 112.0 }, 1, 1);
+	MarkSelfTarget(F1, TEXT("In0"));
+	Snapshot.Nodes.Add(MoveTemp(F1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("TInput"), FVector2D{ 400.0, 200.0 }, FVector2D{ 160.0, 64.0 }));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("FTarget"), FVector2D{ 400.0, 400.0 }, FVector2D{ 160.0, 64.0 }));
+	AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("Branch"));
+	AddExec(Snapshot, TEXT("Branch"), 0, TEXT("T1"));
+	AddExec(Snapshot, TEXT("Branch"), 1, TEXT("F1"));
+	AddData(Snapshot, TEXT("TInput"), TEXT("T1"), 0);
+	AddData(Snapshot, TEXT("FTarget"), TEXT("F1"), 0);
 	return Snapshot;
 }
 

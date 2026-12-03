@@ -27,6 +27,7 @@ def main() -> int:
     parser.add_argument("--rule", action="append", default=[], help="Rule=Value without spaces")
     parser.add_argument("--route", type=int, choices=(0, 1))
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--routing-budget", type=int, help="K2RoutingPlanningWorkBudget; default 1000000")
     parser.add_argument(
         "--geometry",
         choices=("detached", "persisted"),
@@ -60,6 +61,8 @@ def main() -> int:
         command.append(f"Route={args.route}")
     if args.limit:
         command.append(f"Limit={args.limit}")
+    if args.routing_budget:
+        command.append(f"RoutingBudget={args.routing_budget}")
     command.append(f"Geometry={args.geometry}")
     command.append(f"Mode={args.mode}")
     cvars = [" ".join(cvar.split("=", 1)) for cvar in args.cvar]

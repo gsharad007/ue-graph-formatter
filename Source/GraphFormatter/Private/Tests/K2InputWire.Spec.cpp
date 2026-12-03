@@ -113,6 +113,28 @@ void FK2InputWireSpec::Define()
 		   TestFalse(TEXT("an execution wire is never an input wire"), IsInputWire(*ExecOut, *ExecIn));
 	   });
 
+	It(TEXT("Given a pure node feeding a Target pin then only that wire is a Target input wire"),
+	   [this]()
+	   {
+		   UK2Node_CallFunction* Pure = AddCall(UKismetMathLibrary::StaticClass(), TEXT("Add_IntInt"));
+		   UK2Node_CallFunction* Member = AddCall(AActor::StaticClass(), TEXT("K2_GetActorLocation"));
+		   UK2Node_CallFunction* Math = AddCall(UKismetMathLibrary::StaticClass(), TEXT("Multiply_IntInt"));
+		   UEdGraphPin* Output = FirstPin(*Pure, EGPD_Output, false);
+		   UEdGraphPin* Target = Member->FindPin(UEdGraphSchema_K2::PN_Self, EGPD_Input);
+		   UEdGraphPin* Ordinary = FirstPin(*Math, EGPD_Input, false);
+		   if (!TestNotNull(TEXT("pure output"), Output) || !TestNotNull(TEXT("Target pin"), Target)
+			   || !TestNotNull(TEXT("ordinary input"), Ordinary))
+		   {
+			   return;
+		   }
+		   TestTrue(TEXT("pure output to a Target pin is a Target input wire"), IsTargetInputWire(*Output, *Target));
+		   TestFalse(TEXT("pure output to an ordinary pin is not"), IsTargetInputWire(*Output, *Ordinary));
+		   UK2Node_CallFunction* Impure = AddCall(UKismetSystemLibrary::StaticClass(), TEXT("LineTraceSingle"));
+		   UEdGraphPin* ImpureOut = FirstPin(*Impure, EGPD_Output, false);
+		   if (!TestNotNull(TEXT("impure data out"), ImpureOut)) { return; }
+		   TestFalse(TEXT("an impure output to a Target pin is not"), IsTargetInputWire(*ImpureOut, *Target));
+	   });
+
 	It(TEXT("Given a reroute then it is not a stacked input source"),
 	   [this]()
 	   {

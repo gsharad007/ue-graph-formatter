@@ -102,6 +102,8 @@ struct FPortSnapshot
 	FVector2D Offset{ FVector2D::ZeroVector };
 	int32 SemanticOrder{ 0 };
 	bool bPreferredExecutionPort{ false };
+	// The node's Target input (UEdGraphSchema_K2::PN_Self). Inputs feeding it are placed above the node.
+	bool bSelfTarget{ false };
 };
 
 /** Kind of execution entry point a node represents, as classified by the graph adapter. */
@@ -140,6 +142,11 @@ struct FNodeSnapshot
 	bool bHasOriginalPosition{ false };
 	/** Lifecycle band used when this node roots a subsection; see ResolveEntryPointPriority. */
 	int32 SubsectionPriority{ EntryPointPriority::Event };
+	/**
+	 * Readable name of the entry this node roots (event or function name), if any. Reflow orders
+	 * same-band subsections by it before the stable key; authored positions are never consulted.
+	 */
+	FString EntryName;
 };
 
 struct FPortReference
@@ -164,11 +171,18 @@ struct FDataEdgeSnapshot
 	FPortReference Target;
 };
 
+/** Nodes one comment groups, captured before planning. Reflow reads their subsections consecutively. */
+struct FCommentGroupSnapshot
+{
+	TArray<FNodeKey> Members;
+};
+
 struct FGraphSnapshot
 {
 	TArray<FNodeSnapshot> Nodes;
 	TArray<FExecutionEdgeSnapshot> ExecutionEdges;
 	TArray<FDataEdgeSnapshot> DataEdges;
+	TArray<FCommentGroupSnapshot> CommentGroups;
 };
 
 enum class EGridPolicy : uint8
@@ -230,6 +244,23 @@ struct FLayoutSettings
 	bool bStackInputsFromConsumerTop{ false };
 	/** When positive, each non-primary branch subtree gets its own slice at least this many cells below earlier siblings. */
 	int32 BranchSliceGapCells{ 0 };
+	/** Experiment: a branch slice clears only earlier slices it overlaps in X (within one cell), not the full width. */
+	bool bBranchSlicesClearOverlapOnly{ false };
+	/**
+	 * Margin a comment box draws around its members. When positive, a branch slice also clears the
+	 * boxes of comments it is not in, and keeps its own comment box off nodes outside that comment.
+	 */
+	double CommentPadding{ 0.0 };
+	/**
+	 * Experiment: a node that joins an arm from outside it, and the wires entering it from outside, are
+	 * ordered on the spine side of the arms they pass, and wires into it are not kept straight.
+	 */
+	bool bJoinLanesTowardSpine{ false };
+	/**
+	 * A node whose exec input is not wired takes the column just before its earliest exec reader,
+	 * not the first column. Entry nodes have no exec input and stay in the first column.
+	 */
+	bool bFloatingStartsBesideReader{ false };
 	/** Emit planned waypoints at the input and output edge of every column a long execution edge spans. */
 	bool bColumnEdgeRouteWaypoints{ false };
 	/**

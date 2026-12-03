@@ -90,6 +90,111 @@ class TestInputWires:
         assert m.measure(s)["backward_data"] == 1
 
 
+def pinned(record, to_pin):
+    record["to_pin"] = to_pin
+    return record
+
+
+class TestConventions:
+    """Owner conventions: Target inputs above, other inputs below, reroutes straight and clear."""
+
+    def test_given_a_self_input_below_its_reader_then_one_violation(self):
+        nodes = [node("S", 0, 0), node("T", 0, 200, kind="pure")]
+        s = state(nodes, [pinned(wire("T", "S", [(160, 240), (0, 30)], exec_=False, input_=True), "self")])
+        assert m.measure(s)["self_input_not_above"] == 1
+
+    def test_given_a_self_input_and_its_own_input_above_the_reader_then_no_violation(self):
+        nodes = [node("S", 0, 300), node("T", 0, 100, kind="pure"), node("U", 0, 0, kind="pure")]
+        wires = [
+            pinned(wire("T", "S", [(160, 140), (0, 330)], exec_=False, input_=True), "self"),
+            pinned(wire("U", "T", [(160, 40), (0, 130)], exec_=False, input_=True), "self"),
+        ]
+        r = m.measure(state(nodes, wires))
+        assert (r["self_input_not_above"], r["self_upstream_not_above"]) == (0, 0)
+
+    def test_given_the_self_providers_input_below_the_reader_then_one_upstream_violation(self):
+        nodes = [node("S", 0, 0), node("T", 0, -200, kind="pure"), node("U", 0, 300, kind="pure")]
+        wires = [
+            pinned(wire("T", "S", [(160, -160), (0, 30)], exec_=False, input_=True), "self"),
+            pinned(wire("U", "T", [(160, 340), (0, -170)], exec_=False, input_=True), "A"),
+        ]
+        assert m.measure(state(nodes, wires))["self_upstream_not_above"] == 1
+
+    def test_given_a_lower_input_whose_target_input_continues_down_then_no_violation(self):
+        nodes = [node("S", 0, 0), node("P", 0, 128, kind="pure"), node("T", 0, 256, kind="pure")]
+        wires = [
+            pinned(wire("P", "S", [(160, 152), (0, 60)], exec_=False, input_=True), "Value"),
+            pinned(wire("T", "P", [(160, 280), (0, 152)], exec_=False, input_=True), "self"),
+        ]
+        r = m.conventions(state(nodes, wires))
+        assert {k: r[k] for k in ("self_input_not_above", "input_not_below", "input_upstream_not_below")} == {
+            "self_input_not_above": 0,
+            "input_not_below": 0,
+            "input_upstream_not_below": 0,
+        }
+
+    def test_given_a_lower_inputs_own_input_above_the_reader_then_one_upstream_violation(self):
+        nodes = [node("S", 0, 200), node("P", 0, 328, kind="pure"), node("T", 0, 0, kind="pure")]
+        wires = [
+            pinned(wire("P", "S", [(160, 352), (0, 260)], exec_=False, input_=True), "Value"),
+            pinned(wire("T", "P", [(160, 40), (0, 352)], exec_=False, input_=True), "self"),
+        ]
+        r = m.conventions(state(nodes, wires))
+        assert (r["input_upstream_not_below"], r["self_input_not_above"]) == (1, 0)
+
+    def test_given_an_ordinary_input_above_its_reader_then_one_violation(self):
+        nodes = [node("S", 0, 200), node("P", 0, 0, kind="pure")]
+        s = state(nodes, [pinned(wire("P", "S", [(160, 40), (0, 230)], exec_=False, input_=True), "Value")])
+        r = m.measure(s)
+        assert (r["input_not_below"], r["self_input_not_above"]) == (1, 0)
+
+    def test_given_a_reroute_below_on_the_target_column_and_clear_then_no_violation(self):
+        nodes = [
+            node("A", 0, 0),
+            node("Mid", 300, 0),
+            node("B", 640, 0),
+            node("K1", 139, 245, 42, 24, kind="knot"),
+            node("K2", 619, 245, 42, 24, kind="knot"),
+        ]
+        wires = [
+            wire("A", "K1", [(160, 40), (160, 256)], exec_=False),
+            wire("K1", "K2", [(160, 256), (640, 256)], exec_=False),
+            pinned(wire("K2", "B", [(640, 256), (640, 40)], exec_=False), "Value"),
+        ]
+        r = m.conventions(state(nodes, wires))
+        assert r["reroute_routes"] == 1
+        assert {k: r[k] for k in m.CONVENTION_KEYS if k.startswith("reroute")} == dict.fromkeys(
+            [k for k in m.CONVENTION_KEYS if k.startswith("reroute")], 0
+        )
+
+    def test_given_a_diagonal_reroute_run_above_and_off_column_then_each_rule_reports(self):
+        nodes = [
+            node("A", 0, 300),
+            node("Mid", 300, 100),
+            node("B", 900, 300),
+            node("K1", 200, 150, 42, 24, kind="knot"),
+            node("K2", 500, 100, 42, 24, kind="knot"),
+        ]
+        wires = [
+            wire("A", "K1", [(160, 340), (221, 162)], exec_=False),
+            wire("K1", "K2", [(221, 162), (521, 112)], exec_=False),
+            pinned(wire("K2", "B", [(521, 112), (900, 340)], exec_=False), "Value"),
+        ]
+        r = m.conventions(state(nodes, wires))
+        assert r["reroute_not_straight"] == 1
+        assert r["reroute_not_on_target_column"] == 1
+        assert r["reroute_lane_wrong_side"] == 1
+        assert r["reroute_lane_tight"] == 1
+
+    def test_given_a_reroute_to_a_self_pin_above_then_the_side_is_right(self):
+        nodes = [node("P", 0, -400, kind="pure"), node("S", 600, 0), node("K", 579, -268, 42, 24, kind="knot")]
+        wires = [
+            wire("P", "K", [(160, -360), (600, -256)], exec_=False, input_=True),
+            pinned(wire("K", "S", [(600, -256), (600, 30)], exec_=False, input_=True), "self"),
+        ]
+        assert m.conventions(state(nodes, wires))["reroute_lane_wrong_side"] == 0
+
+
 class TestCrossings:
     def test_given_an_x_of_one_exec_and_one_data_wire_then_one_exec_data_crossing(self):
         wires = [

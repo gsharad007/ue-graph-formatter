@@ -5,6 +5,7 @@
 
 #include "K2/K2GraphFormatter.h"
 
+#include "Algo/AllOf.h"
 #include "Algo/Sort.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
@@ -15,9 +16,12 @@
 #include "Editor/Transactor.h"
 #include "FormatterSettings.h"
 #include "GraphFormattingStyle.h"
+#include "UObject/StrongObjectPtr.h"
 #include "GraphEditor.h"
 #include "HAL/IConsoleManager.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/K2CommentFrames.h"
+#include "K2/K2ExecutionSpine.h"
 #include "K2/K2InputWire.h"
 #include "K2/K2LayoutCore.h"
 #include "K2/K2ReadabilityScore.h"
@@ -31,6 +35,7 @@
 #include "SNodePanel.h"
 #include "ScopedTransaction.h"
 #include "Styling/AppStyle.h"
+#include "UObject/MetaData.h"
 #include "UObject/Package.h"
 
 #define LOCTEXT_NAMESPACE "GraphFormatterK2"
@@ -39,6 +44,7 @@ namespace GraphFormatter::K2
 {
 namespace
 {
+
 struct FEntryIdentity
 {
 	EGraphEntryKind Kind{ EGraphEntryKind::None };
@@ -133,6 +139,7 @@ struct FCommentRecord
 	FBox2D OriginalBounds = FBox2D(EForceInit::ForceInit);
 	FBox2D PlannedBounds = FBox2D(EForceInit::ForceInit);
 	TArray<UEdGraphNode*> Members;
+	TArray<const UEdGraphNode*> NonMembers;
 	uint8 VisitState = 0;
 };
 
@@ -316,24 +323,6 @@ FString MakeStablePinKey(const UEdGraphPin& Pin, const int32 PinOrdinal)
 [[nodiscard]]
 bool IsExecutionPin(const UEdGraphPin& Pin)
 { return Pin.PinType.PinCategory == UEdGraphSchema_K2::PC_Exec; }
-
-[[nodiscard]]
-bool IsFirstLinkedExecutionPin(const UEdGraphPin& Pin)
-{
-	if (!IsExecutionPin(Pin) || Pin.LinkedTo.IsEmpty()) { return false; }
-	const UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
-	if (Node == nullptr) { return false; }
-	for (const UEdGraphPin* Candidate : Node->Pins)
-	{
-		if (Candidate == nullptr || Candidate->Direction != Pin.Direction || !IsExecutionPin(*Candidate)
-			|| Candidate->LinkedTo.IsEmpty())
-		{
-			continue;
-		}
-		return Candidate == &Pin;
-	}
-	return false;
-}
 
 [[nodiscard]]
 FVector2D RectTopLeft(const FSlateRect& Rect)
@@ -1161,6 +1150,13 @@ void MeasureWireReadability(
 		}
 	}
 
+	// A Target input stacks above its reader (Docs/FORMATTING_STYLES.md, owner conventions), so its
+	// wire must cross the other wires entering that reader below the Target pin. That crossing is the
+	// convention, measured the same way on the authored and the candidate graph, not a defect.
+	const auto IsTargetWire = [](const FMeasuredWirePath& Path)
+	{
+		return Path.OutputPin != nullptr && Path.InputPin != nullptr && IsTargetInputWire(*Path.OutputPin, *Path.InputPin);
+	};
 	for (int32 FirstIndex = 0; FirstIndex < WirePaths.Num(); ++FirstIndex)
 	{
 		const FMeasuredWirePath& First = WirePaths[FirstIndex];
@@ -1168,6 +1164,7 @@ void MeasureWireReadability(
 		{
 			const FMeasuredWirePath& Second = WirePaths[SecondIndex];
 			if (First.Key == Second.Key) { continue; }
+			if (First.InputNode == Second.InputNode && (IsTargetWire(First) || IsTargetWire(Second))) { continue; }
 			const bool bBoundsSeparated = First.RenderedBounds.Max.X < Second.RenderedBounds.Min.X
 									   || Second.RenderedBounds.Max.X < First.RenderedBounds.Min.X
 									   || First.RenderedBounds.Max.Y < Second.RenderedBounds.Min.Y
@@ -1669,6 +1666,36 @@ FString FindCrossingTradeoffRegression(
 }
 
 /** Measurement only, off by default: lets an undecided policy be rendered before it is chosen. */
+TAutoConsoleVariable<int32> CVarExperimentBranchSlicesClearOverlapOnly(
+	TEXT("GraphFormatter.Experiment.BranchSlicesClearOverlapOnly"),
+	1,
+	TEXT("A branch arm clears only earlier arms and spine nodes it overlaps in X, not its parent slice's full width. 0 turns it off.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentJoinLanesTowardSpine(
+	TEXT("GraphFormatter.Experiment.JoinLanesTowardSpine"),
+	1,
+	TEXT("Nodes that join an arm from outside it, and the wires into them, run on the spine side of the arms they pass. 0 turns it off.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentFloatingStartsBesideReader(
+	TEXT("GraphFormatter.Experiment.FloatingStartsBesideReader"),
+	1,
+	TEXT("A node with an unwired exec input sits one column before its exec reader, not in the first column. 0 turns it off.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentTerminalStaircase(
+	TEXT("GraphFormatter.Experiment.TerminalStaircase"),
+	1,
+	TEXT("A node whose three or more exec outputs each end at a terminal node puts each terminal on its pin row, stepping right where they would overlap. 0 turns it off.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentTidyFromDocument(
+	TEXT("GraphFormatter.Experiment.TidyFromDocument"),
+	1,
+	TEXT("Tidy (Preserve Human Layout) lays each subsection out by the Document rules and moves it as one block to where the user had it. 1 (default) turns it on; 0 restores the old Tidy; 2 also applies it to Document, for measurement.")
+);
+
 TAutoConsoleVariable<float> CVarExperimentBackwardExecStepAllowanceCells(
 	TEXT("GraphFormatter.Experiment.BackwardExecStepAllowanceCells"),
 	0.0f,
@@ -2260,6 +2287,392 @@ struct FConservativeFallbackResult
 	bool bUsedBroadHorizontalSpacingExpansion = false;
 };
 
+/** A plain authored data reroute chain: one link into and out of every knot, semantic ends. */
+struct FAuthoredLaneChain
+{
+	UEdGraphPin* OutputPin = nullptr;
+	UEdGraphPin* InputPin = nullptr;
+	/** Source to reader. */
+	TArray<UEdGraphNode*> Knots;
+	FString Key;
+};
+
+/** A horizontal reroute run already used by an earlier wire. */
+struct FRerouteLane
+{
+	double Y = 0.0;
+	double Left = 0.0;
+	double Right = 0.0;
+};
+
+/** The rows a comment's member nodes span; reroutes whose wire ends are all members stay in them. */
+struct FKnotNetBand
+{
+	TSet<const UEdGraphNode*> Members;
+	double Top = 0.0;
+	double Bottom = 0.0;
+	/** The members' box grown by the comment padding: a knot centre inside it lands in the comment. */
+	FBox2D Box = FBox2D(EForceInit::ForceInit);
+};
+
+/** Boxes of the comments that do not hold every one of Ends; reroutes of those ends stay out of them. */
+[[nodiscard]]
+TArray<FBox2D> ForeignCommentBoxes(const TConstArrayView<FKnotNetBand> Bands, const TConstArrayView<const UEdGraphNode*> Ends)
+{
+	TArray<FBox2D> Boxes;
+	for (const FKnotNetBand& Band : Bands)
+	{
+		if (!Algo::AllOf(Ends, [&Band](const UEdGraphNode* End) { return Band.Members.Contains(End); }))
+		{
+			Boxes.Add(Band.Box);
+		}
+	}
+	return Boxes;
+}
+
+/** The smallest band whose comment holds every one of Ends, or null. */
+[[nodiscard]]
+const FKnotNetBand* FindKnotNetBand(const TConstArrayView<FKnotNetBand> Bands, const TConstArrayView<const UEdGraphNode*> Ends)
+{
+	const FKnotNetBand* Found = nullptr;
+	if (Ends.IsEmpty()) { return Found; }
+	for (const FKnotNetBand& Band : Bands)
+	{
+		const bool bHoldsEnds = Algo::AllOf(Ends, [&Band](const UEdGraphNode* End) { return Band.Members.Contains(End); });
+		if (bHoldsEnds && (Found == nullptr || Band.Bottom - Band.Top < Found->Bottom - Found->Top)) { Found = &Band; }
+	}
+	return Found;
+}
+
+/** One wire to put on a reroute lane, from its output pin anchor to its input pin anchor. */
+struct FLaneRequest
+{
+	FString Key;
+	FVector2D Source = FVector2D::ZeroVector;
+	FVector2D Target = FVector2D::ZeroVector;
+	const UEdGraphNode* SourceNode = nullptr;
+	const UEdGraphNode* TargetNode = nullptr;
+	/** The wire carries a Target (`self`) value, so its lane runs above. */
+	bool bAbove = false;
+	/** An authored chain keeps its knot count, spread evenly; 0 places knots on column edges. */
+	int32 KnotCount = 0;
+	/** Top and bottom of the comment rows both ends sit in; the lane stays inside them when set. */
+	TOptional<FVector2D> Rows;
+	/** With Rows: boxes of comments that hold neither end; no knot centre may land in one. */
+	TArray<FBox2D> ForeignBoxes;
+};
+
+/**
+ * Document reroute lanes (Docs/FORMATTING_STYLES.md, owner conventions): knot centres on one grid
+ * row at least one cell clear of every node the lane spans, endpoints included, below the wire's
+ * ends, or above when it feeds a Target pin; never on a row an earlier lane uses over the same
+ * span. The last knot sits in the reader's input column. An authored chain's first knot sits just
+ * right of its source and the rest evenly between. A generated lane's first knot sits on the input
+ * edge of the first column it spans (the next node's input pins), with one knot on each spanned
+ * column's output and input edge when `bColumnEdges` is set and the cap allows. When the drawn wire
+ * still passes under a node, the last knot steps left, then the lane steps further out. Returns the
+ * knot centres, or nothing when no free lane was found; `bOutClear` says whether the drawn wire is
+ * clear of every node. The chosen lane is added to `Lanes`.
+ */
+[[nodiscard]]
+TArray<FVector2D> PlanRerouteLane(
+	const FLaneRequest& Request,
+	const TMap<UEdGraphNode*, FBox2D>& Obstacles,
+	TArray<FRerouteLane>& Lanes,
+	const double Cell,
+	const double Microgrid,
+	const bool bColumnEdges,
+	const int32 MaxKnots,
+	const bool bAcceptUnclear,
+	bool& bOutClear
+)
+{
+	bOutClear = false;
+	const FVector2D KnotHalf(RerouteKnotWidth * 0.5, RerouteKnotHeight * 0.5);
+	const FVector2D Source = Request.Source;
+	const FVector2D Target = Request.Target;
+	const double FirstFreeX = FMath::CeilToDouble((Source.X + KnotHalf.X + Microgrid) / Microgrid) * Microgrid;
+
+	// Columns the wire spans: the X extents of the nodes between its pins, merged where they overlap.
+	TArray<FVector2D> Columns;
+	if (Request.KnotCount == 0)
+	{
+		for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+		{
+			if (Obstacle.Key == Request.SourceNode || Obstacle.Key == Request.TargetNode) { continue; }
+			const FBox2D& Box = Obstacle.Value;
+			if (Box.Max.X <= Source.X || Box.Min.X >= Target.X) { continue; }
+			Columns.Add(FVector2D(FMath::Max(Box.Min.X, FirstFreeX), FMath::Min(Box.Max.X, Target.X)));
+		}
+		Columns.Sort([](const FVector2D& A, const FVector2D& B) { return A.X < B.X; });
+		TArray<FVector2D> Merged;
+		for (const FVector2D& Column : Columns)
+		{
+			if (!Merged.IsEmpty() && Column.X <= Merged.Last().Y)
+			{
+				Merged.Last().Y = FMath::Max(Merged.Last().Y, Column.Y);
+			}
+			else
+			{
+				Merged.Add(Column);
+			}
+		}
+		Columns = MoveTemp(Merged);
+	}
+	const auto KnotCentres = [&](const double LastX, const double Y)
+	{
+		TArray<double> Xs;
+		if (Request.KnotCount > 0)
+		{
+			const int32 Count = Request.KnotCount;
+			const double FirstX = Count == 1 ? LastX : FirstFreeX;
+			for (int32 Index = 0; Index < Count; ++Index)
+			{
+				const double Alpha = Count == 1 ? 1.0 : static_cast<double>(Index) / static_cast<double>(Count - 1);
+				Xs.Add(FMath::RoundToDouble(FMath::Lerp(FirstX, LastX, Alpha) / Microgrid) * Microgrid);
+			}
+			Xs.Last() = LastX;
+		}
+		else
+		{
+			TArray<double> Edges;
+			for (const FVector2D& Column : Columns)
+			{
+				Edges.Add(Column.X);
+				if (bColumnEdges) { Edges.Add(Column.Y); }
+			}
+			if (Edges.IsEmpty() || Edges.Num() + 1 > MaxKnots) { Edges = { Edges.IsEmpty() ? FirstFreeX : Edges[0] }; }
+			const double MinimumSpacing = RerouteKnotWidth + Microgrid;
+			for (const double Edge : Edges)
+			{
+				const double X = FMath::RoundToDouble(Edge / Microgrid) * Microgrid;
+				if (X + MinimumSpacing > LastX) { break; }
+				if (!Xs.IsEmpty() && X < Xs.Last() + MinimumSpacing) { continue; }
+				Xs.Add(X);
+			}
+			Xs.Add(LastX);
+		}
+		TArray<FVector2D> Centres;
+		for (const double X : Xs)
+		{
+			Centres.Add(FVector2D(X, Y));
+		}
+		return Centres;
+	};
+	const auto SpanOf = [&](const TArray<FVector2D>& Centres)
+	{
+		double Left = FMath::Min(Source.X, Target.X);
+		double Right = FMath::Max(Source.X, Target.X);
+		for (const FVector2D& Centre : Centres)
+		{
+			Left = FMath::Min(Left, Centre.X - KnotHalf.X);
+			Right = FMath::Max(Right, Centre.X + KnotHalf.X);
+		}
+		return FVector2D(Left, Right);
+	};
+	const auto LaneIsFree = [&](const double Y, const FVector2D Span)
+	{
+		for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+		{
+			const FBox2D& Box = Obstacle.Value;
+			if (Box.Max.X < Span.X || Box.Min.X > Span.Y) { continue; }
+			if (Y < Box.Max.Y + Cell - ReadabilityEpsilon && Y > Box.Min.Y - Cell + ReadabilityEpsilon)
+			{
+				return false;
+			}
+		}
+		for (const FRerouteLane& Lane : Lanes)
+		{
+			if (FMath::IsNearlyEqual(Lane.Y, Y) && Lane.Right >= Span.X && Lane.Left <= Span.Y) { return false; }
+		}
+		return true;
+	};
+	const auto RouteIsClear = [&](const TArray<FVector2D>& Centres)
+	{
+		TArray<FVector2D> Logical{ Source };
+		Logical.Append(Centres);
+		Logical.Add(Target);
+		const TArray<FVector2D> Rendered = FK2RerouteRouter::BuildRenderedPolyline(Logical);
+		for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+		{
+			if (Obstacle.Key == Request.SourceNode || Obstacle.Key == Request.TargetNode) { continue; }
+			for (int32 Index = 1; Index < Rendered.Num(); ++Index)
+			{
+				if (SegmentIntersectsBoxInterior(Rendered[Index - 1], Rendered[Index], Obstacle.Value))
+				{
+					return false;
+				}
+			}
+		}
+		return true;
+	};
+
+	constexpr int32 MaximumLaneSteps = 256;
+	constexpr int32 LanesTried = 4;
+	constexpr int32 ColumnSteps = 4;
+	const double Step = Request.bAbove ? -Cell : Cell;
+	const double StartY = Request.bAbove ? FMath::FloorToDouble(FMath::Min(Source.Y, Target.Y) / Cell) * Cell
+										 : FMath::CeilToDouble(FMath::Max(Source.Y, Target.Y) / Cell) * Cell;
+	TArray<FVector2D> Chosen;
+	TArray<FVector2D> FirstFree;
+	int32 FreeLanes = 0;
+	for (int32 LaneStep = 0; LaneStep < MaximumLaneSteps && FreeLanes < LanesTried && Chosen.IsEmpty(); ++LaneStep)
+	{
+		const double Y = StartY + Step * LaneStep;
+		bool bLaneFree = false;
+		for (int32 Column = 0; Column < ColumnSteps && Chosen.IsEmpty(); ++Column)
+		{
+			const double LastX = Target.X - Microgrid * static_cast<double>(1 + 2 * Column);
+			TArray<FVector2D> Centres = KnotCentres(LastX, Y);
+			if (!LaneIsFree(Y, SpanOf(Centres))) { continue; }
+			bLaneFree = true;
+			if (FirstFree.IsEmpty()) { FirstFree = Centres; }
+			if (RouteIsClear(Centres)) { Chosen = MoveTemp(Centres); }
+		}
+		FreeLanes += bLaneFree ? 1 : 0;
+	}
+	// Owner rule: a reroute sits in the comment box of its wire's ends. A lane that leaves the ends'
+	// comment rows is replaced by the clear row inside them nearest the ends, else the nearest row whose
+	// knots sit on no node.
+	const auto InForeignBox = [&Request](const TArray<FVector2D>& Centres)
+	{
+		return Centres.ContainsByPredicate(
+			[&Request](const FVector2D& Centre)
+			{
+				return Request.ForeignBoxes.ContainsByPredicate([&Centre](const FBox2D& Box)
+																{ return Box.IsInside(Centre); });
+			}
+		);
+	};
+	const TArray<FVector2D>& Picked = !Chosen.IsEmpty() ? Chosen : FirstFree;
+	if (Request.Rows.IsSet()
+		&& (Picked.IsEmpty() || Picked[0].Y < Request.Rows->X || Picked[0].Y > Request.Rows->Y || InForeignBox(Picked)))
+	{
+		const auto LaneTaken = [&Lanes](const double Y, const FVector2D Span)
+		{
+			return Lanes.ContainsByPredicate(
+				[Y, Span](const FRerouteLane& Lane)
+				{ return FMath::IsNearlyEqual(Lane.Y, Y) && Lane.Right >= Span.X && Lane.Left <= Span.Y; }
+			);
+		};
+		const auto KnotsOnNode = [&Obstacles, &KnotHalf](const TArray<FVector2D>& Centres)
+		{
+			return Centres.ContainsByPredicate(
+				[&](const FVector2D& Centre)
+				{
+					const FBox2D Knot(Centre - KnotHalf, Centre + KnotHalf);
+					for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+					{
+						if (Obstacle.Value.Intersect(Knot)) { return true; }
+					}
+					return false;
+				}
+			);
+		};
+		const double Middle = 0.5 * (Source.Y + Target.Y);
+		TArray<FVector2D> InsideClear;
+		TArray<FVector2D> InsideFree;
+		double ClearDistance = TNumericLimits<double>::Max();
+		double FreeDistance = TNumericLimits<double>::Max();
+		for (double Y = FMath::CeilToDouble(Request.Rows->X / Cell) * Cell; Y <= Request.Rows->Y + ReadabilityEpsilon;
+			 Y += Cell)
+		{
+			const double Distance = FMath::Abs(Y - Middle);
+			for (int32 Column = 0; Column < ColumnSteps; ++Column)
+			{
+				const double LastX = Target.X - Microgrid * static_cast<double>(1 + 2 * Column);
+				TArray<FVector2D> Centres = KnotCentres(LastX, Y);
+				if (LaneTaken(Y, SpanOf(Centres)) || KnotsOnNode(Centres) || InForeignBox(Centres)) { continue; }
+				if (Distance < FreeDistance)
+				{
+					FreeDistance = Distance;
+					InsideFree = Centres;
+				}
+				if (Distance < ClearDistance && RouteIsClear(Centres))
+				{
+					ClearDistance = Distance;
+					InsideClear = MoveTemp(Centres);
+					break;
+				}
+			}
+		}
+		if (!InsideClear.IsEmpty() || !InsideFree.IsEmpty())
+		{
+			Chosen = MoveTemp(InsideClear);
+			FirstFree = MoveTemp(InsideFree);
+		}
+	}
+	bOutClear = !Chosen.IsEmpty();
+	if (Chosen.IsEmpty())
+	{
+		if (!bAcceptUnclear || FirstFree.IsEmpty()) { return {}; }
+		Chosen = MoveTemp(FirstFree);
+	}
+	const FVector2D Span = SpanOf(Chosen);
+	Lanes.Add(FRerouteLane{ Chosen[0].Y, Span.X, Span.Y });
+	return Chosen;
+}
+
+/** Places authored lane chains with `PlanRerouteLane`; returns knot top-left positions and fills `OutLanes`. */
+[[nodiscard]]
+TMap<UEdGraphNode*, FVector2D> PlaceAuthoredLaneChains(
+	TConstArrayView<FAuthoredLaneChain> Chains,
+	const TMap<const UEdGraphPin*, FAdapterPinRecord>& PinRecords,
+	const TMap<UEdGraphNode*, FVector2D>& Positions,
+	const TMap<UEdGraphNode*, FBox2D>& Obstacles,
+	const double Cell,
+	const double Microgrid,
+	TArray<FRerouteLane>& OutLanes,
+	TArray<FString>& OutDiagnostics,
+	const TConstArrayView<FKnotNetBand> Bands = {}
+)
+{
+	TMap<UEdGraphNode*, FVector2D> Placed;
+	const FVector2D KnotHalf(RerouteKnotWidth * 0.5, RerouteKnotHeight * 0.5);
+	const auto Anchor = [&PinRecords, &Positions](const UEdGraphPin* Pin, FVector2D& OutAnchor)
+	{
+		const FVector2D* Position = Positions.Find(Pin->GetOwningNodeUnchecked());
+		const FAdapterPinRecord* Record = PinRecords.Find(Pin);
+		if (Position == nullptr || Record == nullptr) { return false; }
+		OutAnchor = *Position + Record->Offset;
+		return true;
+	};
+	for (const FAuthoredLaneChain& Chain : Chains)
+	{
+		FLaneRequest Request;
+		Request.Key = Chain.Key;
+		if (!Anchor(Chain.OutputPin, Request.Source) || !Anchor(Chain.InputPin, Request.Target)) { continue; }
+		Request.SourceNode = Chain.OutputPin->GetOwningNodeUnchecked();
+		Request.TargetNode = Chain.InputPin->GetOwningNodeUnchecked();
+		Request.bAbove = Chain.InputPin->PinName == UEdGraphSchema_K2::PN_Self;
+		Request.KnotCount = Chain.Knots.Num();
+		const TArray<const UEdGraphNode*> Ends{ Request.SourceNode, Request.TargetNode };
+		if (const FKnotNetBand* Band = FindKnotNetBand(Bands, Ends))
+		{
+			Request.Rows = FVector2D(Band->Top, Band->Bottom);
+			Request.ForeignBoxes = ForeignCommentBoxes(Bands, Ends);
+		}
+		bool bClear = false;
+		const TArray<FVector2D> Chosen =
+			PlanRerouteLane(Request, Obstacles, OutLanes, Cell, Microgrid, false, Chain.Knots.Num(), true, bClear);
+		if (Chosen.Num() != Chain.Knots.Num()) { continue; }
+		if (!bClear)
+		{
+			OutDiagnostics.Add(
+				FString::Printf(
+					TEXT("Reroute lane for '%s' passes under a node; no clear lane was found nearby."), *Chain.Key
+				)
+			);
+		}
+		for (int32 Index = 0; Index < Chain.Knots.Num(); ++Index)
+		{
+			const FVector2D TopLeft = Chosen[Index] - KnotHalf;
+			Placed.Add(Chain.Knots[Index], FVector2D(FMath::RoundToDouble(TopLeft.X), FMath::RoundToDouble(TopLeft.Y)));
+		}
+	}
+	return Placed;
+}
+
 [[nodiscard]]
 TMap<UEdGraphNode*, FVector2D> BuildAuthoredRerouteColumnAlignments(
 	TConstArrayView<FAdapterNodeRecord> Nodes,
@@ -2501,6 +2914,347 @@ TMap<UEdGraphNode*, FVector2D> BuildAuthoredRerouteColumnAlignments(
 		}
 	}
 	return Result;
+}
+
+/**
+ * Document puts each remaining authored reroute net (knots joined by knot-to-knot links: buses,
+ * execution reroutes, fan-outs) on one lane: every knot centre on one grid row at least one cell
+ * clear of every node the net spans, below its pins, or above when every reader is a Target pin,
+ * never on a row an earlier lane uses over the same span. X stays as given (pin columns). Returns
+ * the knots that moved, with their new top-left positions. `bIgnoreCurrent` always takes a lane, even
+ * when the knots' current place is better, and returns every placed knot: a trial independent of
+ * where the knots are now.
+ */
+[[nodiscard]]
+TMap<UEdGraphNode*, FVector2D> PlaceAuthoredKnotNets(
+	TConstArrayView<FAdapterEdgeRecord> Edges,
+	const TMap<const UEdGraphPin*, FAdapterPinRecord>& PinRecords,
+	const TMap<UEdGraphNode*, FVector2D>& Positions,
+	const TMap<UEdGraphNode*, FBox2D>& Obstacles,
+	const TSet<const UEdGraphNode*>& Excluded,
+	TArray<FRerouteLane>& Lanes,
+	const double Cell,
+	const bool bIgnoreCurrent = false,
+	const TConstArrayView<FKnotNetBand> Bands = {}
+)
+{
+	TMap<UEdGraphNode*, UEdGraphNode*> Parent;
+	const auto IsNetKnot = [&Positions, &Excluded](UEdGraphNode* Node)
+	{ return Node != nullptr && Node->IsA<UK2Node_Knot>() && Positions.Contains(Node) && !Excluded.Contains(Node); };
+	const auto Find = [&Parent](UEdGraphNode* Node)
+	{
+		while (Parent.FindChecked(Node) != Node)
+		{
+			Node = Parent.FindChecked(Node);
+		}
+		return Node;
+	};
+	for (const FAdapterEdgeRecord& Edge : Edges)
+	{
+		for (UEdGraphNode* Node : { Edge.OutputPin->GetOwningNodeUnchecked(), Edge.InputPin->GetOwningNodeUnchecked() })
+		{
+			if (IsNetKnot(Node) && !Parent.Contains(Node)) { Parent.Add(Node, Node); }
+		}
+	}
+	for (const FAdapterEdgeRecord& Edge : Edges)
+	{
+		UEdGraphNode* Source = Edge.OutputPin->GetOwningNodeUnchecked();
+		UEdGraphNode* Target = Edge.InputPin->GetOwningNodeUnchecked();
+		if (!IsNetKnot(Source) || !IsNetKnot(Target)) { continue; }
+		UEdGraphNode* A = Find(Source);
+		UEdGraphNode* B = Find(Target);
+		if (A == B) { continue; }
+		if (A->GetName() < B->GetName()) { Parent[B] = A; }
+		else
+		{
+			Parent[A] = B;
+		}
+	}
+	struct FNet
+	{
+		TArray<UEdGraphNode*> Knots;
+		double Left = TNumericLimits<double>::Max();
+		double Right = TNumericLimits<double>::Lowest();
+		double PinBottom = TNumericLimits<double>::Lowest();
+		double PinTop = TNumericLimits<double>::Max();
+		bool bAllTargetsSelf = true;
+		bool bHasTarget = false;
+		int32 TargetCount = 0;
+		double TargetPinY = 0.0;
+		double SourcePinX = TNumericLimits<double>::Lowest();
+		TArray<const UEdGraphNode*> Ends;
+	};
+	TMap<UEdGraphNode*, FNet> Nets;
+	for (const TPair<UEdGraphNode*, UEdGraphNode*>& Entry : Parent)
+	{
+		FNet& Net = Nets.FindOrAdd(Find(Entry.Key));
+		Net.Knots.Add(Entry.Key);
+		const FVector2D& Position = Positions.FindChecked(Entry.Key);
+		Net.Left = FMath::Min(Net.Left, Position.X);
+		Net.Right = FMath::Max(Net.Right, Position.X + RerouteKnotWidth);
+	}
+	for (const FAdapterEdgeRecord& Edge : Edges)
+	{
+		UEdGraphNode* Source = Edge.OutputPin->GetOwningNodeUnchecked();
+		UEdGraphNode* Target = Edge.InputPin->GetOwningNodeUnchecked();
+		const bool bSourceKnot = Parent.Contains(Source);
+		const bool bTargetKnot = Parent.Contains(Target);
+		if (bSourceKnot == bTargetKnot) { continue; }
+		UEdGraphPin* Pin = bSourceKnot ? Edge.InputPin : Edge.OutputPin;
+		UEdGraphNode* Owner = Pin->GetOwningNodeUnchecked();
+		const FVector2D* Position = Positions.Find(Owner);
+		const FAdapterPinRecord* Record = PinRecords.Find(Pin);
+		FNet& Net = Nets.FindChecked(Find(bSourceKnot ? Source : Target));
+		if (bSourceKnot)
+		{
+			Net.bHasTarget = true;
+			Net.bAllTargetsSelf &= Pin->PinName == UEdGraphSchema_K2::PN_Self;
+		}
+		if (Position == nullptr || Record == nullptr) { continue; }
+		Net.Ends.AddUnique(Owner);
+		const FVector2D Anchor = *Position + Record->Offset;
+		if (bSourceKnot)
+		{
+			++Net.TargetCount;
+			Net.TargetPinY = Anchor.Y;
+		}
+		else
+		{
+			Net.SourcePinX = FMath::Max(Net.SourcePinX, Anchor.X);
+		}
+		Net.Left = FMath::Min(Net.Left, Anchor.X);
+		Net.Right = FMath::Max(Net.Right, Anchor.X);
+		Net.PinBottom = FMath::Max(Net.PinBottom, Anchor.Y);
+		Net.PinTop = FMath::Min(Net.PinTop, Anchor.Y);
+	}
+	TArray<UEdGraphNode*> Roots;
+	Nets.GetKeys(Roots);
+	Roots.Sort([](const UEdGraphNode& A, const UEdGraphNode& B) { return A.GetName() < B.GetName(); });
+
+	TMap<UEdGraphNode*, TArray<const FAdapterEdgeRecord*>> NetEdges;
+	for (const FAdapterEdgeRecord& Edge : Edges)
+	{
+		UEdGraphNode* Source = Edge.OutputPin->GetOwningNodeUnchecked();
+		UEdGraphNode* Target = Edge.InputPin->GetOwningNodeUnchecked();
+		UEdGraphNode* Knot = Parent.Contains(Source) ? Source : (Parent.Contains(Target) ? Target : nullptr);
+		if (Knot != nullptr) { NetEdges.FindOrAdd(Find(Knot)).Add(&Edge); }
+	}
+	// Knots inside a node, overlapping knots, and net wires under a node, for a placement of the
+	// net's knots (current positions where the placement has none).
+	using FPlacement = TMap<UEdGraphNode*, FVector2D>;
+	const auto AtRow = [&Positions](const FNet& Net, const double CentreY)
+	{
+		FPlacement Placement;
+		for (UEdGraphNode* Knot : Net.Knots)
+		{
+			Placement.Add(Knot, FVector2D(Positions.FindChecked(Knot).X, CentreY - RerouteKnotHeight * 0.5));
+		}
+		return Placement;
+	};
+	const auto CountDefects =
+		[&](const FNet& Net, const TArray<const FAdapterEdgeRecord*>& NetWires, const FPlacement& Placement)
+	{
+		const auto TopLeft = [&](UEdGraphNode* Node)
+		{
+			const FVector2D* Placed = Placement.Find(Node);
+			return Placed != nullptr ? *Placed : Positions.FindChecked(Node);
+		};
+		int32 Defects = 0;
+		for (UEdGraphNode* Knot : Net.Knots)
+		{
+			const FVector2D KnotMin = TopLeft(Knot);
+			const FBox2D KnotBox(KnotMin, KnotMin + FVector2D(RerouteKnotWidth, RerouteKnotHeight));
+			for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+			{
+				Defects += Obstacle.Value.Intersect(KnotBox) ? 1 : 0;
+			}
+		}
+		for (int32 First = 0; First < Net.Knots.Num(); ++First)
+		{
+			for (int32 Second = First + 1; Second < Net.Knots.Num(); ++Second)
+			{
+				const FVector2D A = TopLeft(Net.Knots[First]);
+				const FVector2D B = TopLeft(Net.Knots[Second]);
+				if (FMath::Abs(A.X - B.X) < RerouteKnotWidth && FMath::Abs(A.Y - B.Y) < RerouteKnotHeight)
+				{
+					++Defects;
+				}
+			}
+		}
+		for (const FAdapterEdgeRecord* Edge : NetWires)
+		{
+			UEdGraphNode* Source = Edge->OutputPin->GetOwningNodeUnchecked();
+			UEdGraphNode* Target = Edge->InputPin->GetOwningNodeUnchecked();
+			const FAdapterPinRecord* SourcePin = PinRecords.Find(Edge->OutputPin);
+			const FAdapterPinRecord* TargetPin = PinRecords.Find(Edge->InputPin);
+			if (SourcePin == nullptr || TargetPin == nullptr || !Positions.Contains(Source) || !Positions.Contains(Target))
+			{
+				continue;
+			}
+			const TArray<FVector2D> Rendered = FK2RerouteRouter::BuildRenderedPolyline(
+				TArray<FVector2D>{ TopLeft(Source) + SourcePin->Offset, TopLeft(Target) + TargetPin->Offset }
+			);
+			for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+			{
+				if (Obstacle.Key == Source || Obstacle.Key == Target) { continue; }
+				for (int32 Point = 1; Point < Rendered.Num(); ++Point)
+				{
+					if (SegmentIntersectsBoxInterior(Rendered[Point - 1], Rendered[Point], Obstacle.Value))
+					{
+						++Defects;
+						break;
+					}
+				}
+			}
+		}
+		return Defects;
+	};
+
+	TMap<UEdGraphNode*, FVector2D> Moved;
+	constexpr int32 MaximumLaneSteps = 256;
+	constexpr int32 LanesTried = 4;
+	for (UEdGraphNode* Root : Roots)
+	{
+		const FNet& Net = Nets.FindChecked(Root);
+		if (Net.PinBottom == TNumericLimits<double>::Lowest()) { continue; }
+		const TArray<const FAdapterEdgeRecord*>& NetWires = NetEdges.FindChecked(Root);
+		const bool bAbove = Net.bHasTarget && Net.bAllTargetsSelf;
+		const double Step = bAbove ? -Cell : Cell;
+		const double StartY = bAbove ? FMath::FloorToDouble(Net.PinTop / Cell) * Cell
+									 : FMath::CeilToDouble(Net.PinBottom / Cell) * Cell;
+		// Owner rule: a reroute sits in the comment box of its wire's ends. When every end is a member of one
+		// comment, the knots stay in that comment's rows and out of every comment that does not hold the
+		// ends, and where they are now does not count (so a second format decides the same).
+		const FKnotNetBand* Band = FindKnotNetBand(Bands, Net.Ends);
+		const TArray<FBox2D> ForeignBoxes = Band != nullptr ? ForeignCommentBoxes(Bands, Net.Ends) : TArray<FBox2D>();
+		// A lane is taken when it is no worse than where the knots are; the first defect-free lane wins.
+		int32 BestDefects = bIgnoreCurrent || Band != nullptr ? TNumericLimits<int32>::Max()
+															  : CountDefects(Net, NetWires, FPlacement()) + 1;
+		TOptional<double> BestY;
+		FPlacement Best;
+		// One reader: a run straight into its pin beats a lane when it is defect-free (keeps an exec
+		// spine straight). A knot that would sit on a node slides left until it clears it.
+		if (Net.TargetCount == 1)
+		{
+			FPlacement Straight = AtRow(Net, Net.TargetPinY);
+			constexpr double KnotGap = 16.0;
+			for (TPair<UEdGraphNode*, FVector2D>& Knot : Straight)
+			{
+				for (int32 Pass = 0; Pass < 4; ++Pass)
+				{
+					const FBox2D KnotBox(Knot.Value, Knot.Value + FVector2D(RerouteKnotWidth, RerouteKnotHeight));
+					const TPair<UEdGraphNode*, FBox2D>* Hit = nullptr;
+					for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+					{
+						if (Obstacle.Value.Intersect(KnotBox)) { Hit = &Obstacle; }
+					}
+					if (Hit == nullptr) { break; }
+					const double Left = Hit->Value.Min.X - RerouteKnotWidth - KnotGap;
+					Knot.Value.X = Left >= Net.SourcePinX ? Left : Hit->Value.Max.X + KnotGap;
+				}
+			}
+			const int32 Defects = CountDefects(Net, NetWires, Straight);
+			if (Defects < BestDefects)
+			{
+				BestDefects = Defects;
+				BestY = Net.TargetPinY;
+				Best = MoveTemp(Straight);
+			}
+		}
+		int32 FreeLanes = 0;
+		for (int32 LaneStep = 0; LaneStep < MaximumLaneSteps && FreeLanes < LanesTried && BestDefects > 0; ++LaneStep)
+		{
+			const double Y = StartY + Step * LaneStep;
+			bool bFree = true;
+			for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+			{
+				const FBox2D& Box = Obstacle.Value;
+				if (Box.Max.X < Net.Left || Box.Min.X > Net.Right) { continue; }
+				if (Y < Box.Max.Y + Cell - ReadabilityEpsilon && Y > Box.Min.Y - Cell + ReadabilityEpsilon)
+				{
+					bFree = false;
+					break;
+				}
+			}
+			for (const FRerouteLane& Lane : Lanes)
+			{
+				bFree &= !(FMath::IsNearlyEqual(Lane.Y, Y) && Lane.Right >= Net.Left && Lane.Left <= Net.Right);
+			}
+			if (!bFree) { continue; }
+			++FreeLanes;
+			FPlacement Lane = AtRow(Net, Y);
+			const int32 Defects = CountDefects(Net, NetWires, Lane);
+			if (Defects < BestDefects)
+			{
+				BestDefects = Defects;
+				BestY = Y;
+				Best = MoveTemp(Lane);
+			}
+		}
+		// A placement that leaves the band or lands in a foreign comment is replaced by the band row with the
+		// fewest defects, then nearest the ends.
+		if (Band != nullptr)
+		{
+			const auto InForeignBox = [&ForeignBoxes](const FPlacement& Placement)
+			{
+				for (const TPair<UEdGraphNode*, FVector2D>& Knot : Placement)
+				{
+					const FVector2D Centre = Knot.Value + FVector2D(RerouteKnotWidth * 0.5, RerouteKnotHeight * 0.5);
+					if (ForeignBoxes.ContainsByPredicate([&Centre](const FBox2D& Box) { return Box.IsInside(Centre); }))
+					{
+						return true;
+					}
+				}
+				return false;
+			};
+			if (!BestY.IsSet() || *BestY < Band->Top || *BestY > Band->Bottom || InForeignBox(Best))
+			{
+				const double Middle = 0.5 * (Net.PinTop + Net.PinBottom);
+				TOptional<double> BandY;
+				FPlacement BandBest;
+				int32 BandDefects = TNumericLimits<int32>::Max();
+				double BandDistance = TNumericLimits<double>::Max();
+				for (double Y = FMath::CeilToDouble(Band->Top / Cell) * Cell; Y <= Band->Bottom + ReadabilityEpsilon;
+					 Y += Cell)
+				{
+					bool bTaken = false;
+					for (const FRerouteLane& Lane : Lanes)
+					{
+						bTaken |= FMath::IsNearlyEqual(Lane.Y, Y) && Lane.Right >= Net.Left && Lane.Left <= Net.Right;
+					}
+					if (bTaken) { continue; }
+					FPlacement Row = AtRow(Net, Y);
+					if (InForeignBox(Row)) { continue; }
+					const int32 Defects = CountDefects(Net, NetWires, Row);
+					const double Distance = FMath::Abs(Y - Middle);
+					if (Defects < BandDefects || (Defects == BandDefects && Distance < BandDistance))
+					{
+						BandDefects = Defects;
+						BandDistance = Distance;
+						BandY = Y;
+						BandBest = MoveTemp(Row);
+					}
+				}
+				if (!BandY.IsSet())
+				{
+					BandY = Middle;
+					BandBest = AtRow(Net, Middle);
+				}
+				BestY = BandY;
+				Best = MoveTemp(BandBest);
+			}
+		}
+		if (!BestY.IsSet()) { continue; }
+		Lanes.Add(FRerouteLane{ *BestY, Net.Left, Net.Right });
+		for (const TPair<UEdGraphNode*, FVector2D>& Placed : Best)
+		{
+			if (bIgnoreCurrent || !Positions.FindChecked(Placed.Key).Equals(Placed.Value, ReadabilityEpsilon))
+			{
+				Moved.Add(Placed.Key, Placed.Value);
+			}
+		}
+	}
+	return Moved;
 }
 
 [[nodiscard]]
@@ -4217,11 +4971,34 @@ bool StrictlyContains(const FBox2D& Outer, const FBox2D& Inner)
 	return bContains && (OuterSize.X > InnerSize.X || OuterSize.Y > InnerSize.Y);
 }
 
+// Retired 2026-11-29: stored non-members of a comment. Read nowhere; cleared when a format applies.
+const TCHAR* const CommentNonMembersMetadataKey = TEXT("GraphFormatter.CommentNonMembers");
+/** On a comment made by splitting another: the source comment's GUID, so both stay one reading group. */
+const TCHAR* const CommentSplitOfMetadataKey = TEXT("GraphFormatter.CommentSplitOf");
+
+/** Reading-group key of a comment: its GUID, or its source comment's GUID when it is a split piece. */
+[[nodiscard]]
+FString ResolveCommentGroupKey(const UEdGraphNode_Comment& Comment, const TSet<FString>& CommentGuids)
+{
+	FString Key = Comment.NodeGuid.ToString(EGuidFormats::Digits);
+	if (UPackage* const Package = Comment.GetOutermost())
+	{
+		FMetaData& MetaData = Package->GetMetaData();
+		if (MetaData.HasValue(&Comment, CommentSplitOfMetadataKey))
+		{
+			const FString Source = MetaData.GetValue(&Comment, CommentSplitOfMetadataKey);
+			if (CommentGuids.Contains(Source)) { Key = Source; }
+		}
+	}
+	return Key;
+}
+
 [[nodiscard]]
 bool IsOriginalCommentMember(
 	const UEdGraph& Graph, const FGraphGeometrySnapshot& Geometry, const UEdGraphNode_Comment& Comment, const UEdGraphNode& Candidate
 )
 {
+	// Membership is the graph as it is now (owner, 2026-11-29): a node inside the rectangle is a member.
 	if (&Comment == &Candidate || Candidate.GetGraph() != &Graph) { return false; }
 
 	const FBox2D CommentBounds = ResolveCurrentNodeBounds(Comment, Geometry);
@@ -4349,7 +5126,7 @@ FK2FormatResult FK2GraphFormatter::Format(
 	const bool bRouteWires,
 	const UFormatterSettings& Settings
 )
-{ return FormatInternal(&GraphEditor, Graph, Geometry, Scope, bRouteWires, Settings); }
+{ return FormatInternal(&GraphEditor, Graph, Geometry, Scope, bRouteWires, Settings, {}, 0); }
 
 FK2FormatResult FK2GraphFormatter::Format(
 	UEdGraph& Graph,
@@ -4358,7 +5135,7 @@ FK2FormatResult FK2GraphFormatter::Format(
 	const bool bRouteWires,
 	const UFormatterSettings& Settings
 )
-{ return FormatInternal(nullptr, Graph, Geometry, Scope, bRouteWires, Settings); }
+{ return FormatInternal(nullptr, Graph, Geometry, Scope, bRouteWires, Settings, {}, 0); }
 
 FK2FormatResult FK2GraphFormatter::FormatInternal(
 	SGraphEditor* GraphEditor,
@@ -4366,12 +5143,49 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	const FGraphGeometrySnapshot& Geometry,
 	const TSet<UEdGraphNode*>& Scope,
 	const bool bRouteWires,
-	const UFormatterSettings& Settings
+	const UFormatterSettings& Settings,
+	const FAbsorbedCommentMembers& AbsorbedMembers,
+	const int32 MembershipPass,
+	const TMap<UEdGraphNode*, FVector2D>* TidyPinnedPositions
 )
 {
+	const bool bTidyKeptDecided = TidyPinnedPositions != nullptr;
+	const auto IsCommentMember =
+		[&Graph, &Geometry, &AbsorbedMembers](const UEdGraphNode_Comment& Comment, const UEdGraphNode& Candidate)
+	{
+		if (const TSet<const UEdGraphNode*>* Absorbed = AbsorbedMembers.Find(&Comment))
+		{
+			if (Absorbed->Contains(&Candidate)) { return true; }
+		}
+		return IsOriginalCommentMember(Graph, Geometry, Comment, Candidate);
+	};
 	FK2FormatResult Result;
-	const FGraphFormattingStyle Style = FGraphFormattingStyle::LoadForGraph(Settings, Graph);
+	FGraphFormattingStyle LoadedStyle = FGraphFormattingStyle::LoadForGraph(Settings, Graph);
+	// Tidy from Document (owner, 2026-12-01, "B"): the Document rules lay each subsection out, independent of
+	// authored positions; only the block translation reads them, so a second press finds the same layout.
+	const int32 TidyFromDocument = CVarExperimentTidyFromDocument.GetValueOnAnyThread();
+	const bool bTidyFromDocument =
+		(LoadedStyle.LayoutMode == EGraphFormatterK2LayoutMode::PreserveHumanLayout && TidyFromDocument != 0)
+		|| TidyFromDocument == 2;
+	// Tidy is chosen by turning the project style off, but its subsections still follow the project's Document
+	// style: without it the Document rules would fall back to plugin defaults and differ from Document.
+	if (bTidyFromDocument && !Settings.bUseProjectFormattingStyle)
+	{
+		const TStrongObjectPtr<UFormatterSettings> DocumentSettings(
+			NewObject<UFormatterSettings>(
+				GetTransientPackage(), NAME_None, RF_Transient, const_cast<UFormatterSettings*>(&Settings)
+			)
+		);
+		DocumentSettings->bUseProjectFormattingStyle = true;
+		LoadedStyle = FGraphFormattingStyle::LoadForGraph(*DocumentSettings, Graph);
+	}
+	if (bTidyFromDocument) { LoadedStyle.LayoutMode = EGraphFormatterK2LayoutMode::FullReflow; }
+	const FGraphFormattingStyle& Style = LoadedStyle;
 	Result.Diagnostics.Append(Style.Diagnostics);
+	if (bTidyFromDocument)
+	{
+		Result.Diagnostics.Add(TEXT("Tidy from Document: subsections keep their authored place."));
+	}
 	if (!Style.bIsValid)
 	{
 		Result.Status = EK2FormatStatus::LayoutFailed;
@@ -4569,23 +5383,38 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		LayoutNode.bHasOriginalPosition = true;
 		const UK2Node* K2Node = CastChecked<UK2Node>(AdapterNode.Node);
 		bool bHasExecutionPin = false;
+		bool bHasLinkedExecutionPin = false;
+		bool bHasLinkedDataOutput = false;
 		for (const UEdGraphPin* Pin : AdapterNode.Node->Pins)
 		{
-			bHasExecutionPin |= Pin != nullptr && IsExecutionPin(*Pin);
+			if (Pin == nullptr) { continue; }
+			const bool bExecution = IsExecutionPin(*Pin);
+			bHasExecutionPin |= bExecution;
+			bHasLinkedExecutionPin |= bExecution && !Pin->LinkedTo.IsEmpty();
+			bHasLinkedDataOutput |= !bExecution && Pin->Direction == EGPD_Output && !Pin->LinkedTo.IsEmpty();
 		}
 		// UK2Node_Knot reports itself pure even after wildcard propagation turns it into an exec reroute.
 		// Treating that case as a pure provider makes the layout core reject a graph it routed itself.
-		LayoutNode.bIsPure = K2Node->IsNodePure() && !bHasExecutionPin;
+		// A node with no exec wire whose values are read is laid out as an input provider. UK2Node::IsNodePure is
+		// false by default, so this also covers exec-less nodes such as pure macro instances.
+		const bool bUnwiredExecProvider = !bHasLinkedExecutionPin && bHasLinkedDataOutput
+									   && !AdapterNode.Node->IsA<UK2Node_Knot>()
+									   && Style.LayoutMode != EGraphFormatterK2LayoutMode::PreserveHumanLayout;
+		LayoutNode.bIsPure = (K2Node->IsNodePure() && !bHasExecutionPin) || bUnwiredExecProvider;
 		const bool bMayRootSubsection = !AdapterNode.Node->Pins.ContainsByPredicate(
 			[](const UEdGraphPin* Pin)
 			{
 				return Pin != nullptr && Pin->Direction == EGPD_Input && IsExecutionPin(*Pin) && !Pin->LinkedTo.IsEmpty();
 			}
 		);
-		if (Style.bLifecycleSubsectionOrder && bMayRootSubsection)
+		if (bMayRootSubsection && (Style.bLifecycleSubsectionOrder || !LayoutNode.bIsPure))
 		{
 			const FEntryIdentity Entry = ClassifyEntry(*K2Node, Graph);
-			LayoutNode.SubsectionPriority = Style.ResolveEntryPriority(Entry.Kind, Entry.Name);
+			LayoutNode.EntryName = Entry.Name;
+			if (Style.bLifecycleSubsectionOrder)
+			{
+				LayoutNode.SubsectionPriority = Style.ResolveEntryPriority(Entry.Kind, Entry.Name);
+			}
 		}
 		LayoutNode.Ports.Reserve(AdapterNode.Node->Pins.Num());
 
@@ -4610,7 +5439,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			PinRecord.SemanticOrder = DirectionOrdinal;
 			PinRecord.KindOrder = KindOrdinal;
 			PinRecord.bExecution = bExecution;
-			PinRecord.bPreferredExecutionPort = IsFirstLinkedExecutionPin(*Pin);
+			PinRecord.bPreferredExecutionPort = IsSpineExecutionPin(*Pin);
 			PinRecords.Add(Pin, PinRecord);
 
 			K2Layout::FPortSnapshot& LayoutPort = LayoutNode.Ports.AddDefaulted_GetRef();
@@ -4620,6 +5449,47 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			LayoutPort.Offset = PinRecord.Offset;
 			LayoutPort.SemanticOrder = PinRecord.SemanticOrder;
 			LayoutPort.bPreferredExecutionPort = PinRecord.bPreferredExecutionPort;
+			LayoutPort.bSelfTarget = bInput && !bExecution && Pin->PinName == UEdGraphSchema_K2::PN_Self;
+		}
+	}
+
+	// Comment membership is a layout input (Docs/FORMATTING_STYLES.md): Reflow reads the subsections
+	// of one comment consecutively. Same membership the C1 report uses.
+	{
+		TArray<const UEdGraphNode_Comment*> GroupComments;
+		for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+		{
+			if (const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Pointer.Get()))
+			{
+				GroupComments.Add(Comment);
+			}
+		}
+		GroupComments.Sort([&Graph](const UEdGraphNode_Comment& Left, const UEdGraphNode_Comment& Right)
+						   { return MakeStableNodeKey(Graph, Left) < MakeStableNodeKey(Graph, Right); });
+		TSet<FString> CommentGuids;
+		for (const UEdGraphNode_Comment* Comment : GroupComments)
+		{
+			CommentGuids.Add(Comment->NodeGuid.ToString(EGuidFormats::Digits));
+		}
+		TArray<FString> GroupKeys;
+		TMap<FString, K2Layout::FCommentGroupSnapshot> GroupsByKey;
+		for (const UEdGraphNode_Comment* Comment : GroupComments)
+		{
+			const FString Key = ResolveCommentGroupKey(*Comment, CommentGuids);
+			if (!GroupsByKey.Contains(Key)) { GroupKeys.Add(Key); }
+			K2Layout::FCommentGroupSnapshot& Group = GroupsByKey.FindOrAdd(Key);
+			for (const FAdapterNodeRecord& AdapterNode : NodeRecords)
+			{
+				if (IsCommentMember(*Comment, *AdapterNode.Node))
+				{
+					Group.Members.AddUnique(K2Layout::FNodeKey(AdapterNode.Key));
+				}
+			}
+		}
+		for (const FString& Key : GroupKeys)
+		{
+			K2Layout::FCommentGroupSnapshot& Group = GroupsByKey.FindChecked(Key);
+			if (Group.Members.Num() > 1) { LayoutSnapshot.CommentGroups.Add(MoveTemp(Group)); }
 		}
 	}
 
@@ -4752,30 +5622,196 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		}
 	}
 
+	// Document: the layout core sees a plain authored data reroute chain as one edge from its real
+	// source to its reader, and the knots go on a lane after the layout settles
+	// (PlaceAuthoredLaneChains). A chain from a stacked input source is left to the core: that source
+	// moves under its reader, where a lane has nothing to route around. Tidy keeps authored channels.
+	TArray<FAuthoredLaneChain> AuthoredLaneChains;
+	TSet<const UEdGraphNode*> AuthoredLaneKnots;
+	TMap<const UEdGraphNode*, int32> AuthoredLaneChainByHead;
+	if (Style.LayoutMode != EGraphFormatterK2LayoutMode::PreserveHumanLayout)
+	{
+		for (const FAdapterEdgeRecord& Edge : EdgeRecords)
+		{
+			UEdGraphNode* Source = Edge.OutputPin->GetOwningNodeUnchecked();
+			UEdGraphNode* Head = Edge.InputPin->GetOwningNodeUnchecked();
+			if (Edge.bExecution || Edge.bExistingGeneratedRoute || Source == nullptr || Head == nullptr
+				|| Source->IsA<UK2Node_Knot>() || !Head->IsA<UK2Node_Knot>() || IsStackedInputSource(*Source))
+			{
+				continue;
+			}
+			FAuthoredLaneChain Chain;
+			Chain.OutputPin = Edge.OutputPin;
+			UEdGraphNode* Current = Head;
+			bool bValid = true;
+			while (bValid && Chain.InputPin == nullptr)
+			{
+				const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Current);
+				const UEdGraphPin* KnotInput = Knot != nullptr ? Knot->GetInputPin() : nullptr;
+				const UEdGraphPin* KnotOutput = Knot != nullptr ? Knot->GetOutputPin() : nullptr;
+				bValid = KnotInput != nullptr && KnotOutput != nullptr && NodeRecordIndices.Contains(Current)
+					  && !AuthoredLaneKnots.Contains(Current) && !Chain.Knots.Contains(Current)
+					  && KnotInput->LinkedTo.Num() == 1 && KnotOutput->LinkedTo.Num() == 1
+					  && !IsExecutionPin(*KnotInput) && KnotOutput->LinkedTo[0] != nullptr
+					  && KnotOutput->LinkedTo[0]->GetOwningNodeUnchecked() != nullptr;
+				if (!bValid) { break; }
+				Chain.Knots.Add(Current);
+				UEdGraphPin* Next = KnotOutput->LinkedTo[0];
+				UEdGraphNode* NextNode = Next->GetOwningNodeUnchecked();
+				if (NextNode->IsA<UK2Node_Knot>()) { Current = NextNode; }
+				else
+				{
+					Chain.InputPin = Next;
+				}
+			}
+			const UEdGraphNode* Reader = Chain.InputPin != nullptr ? Chain.InputPin->GetOwningNodeUnchecked() : nullptr;
+			const int32* ReaderIndex = Reader != nullptr ? NodeRecordIndices.Find(Reader) : nullptr;
+			const FAdapterPinRecord* ReaderPin = Chain.InputPin != nullptr ? PinRecords.Find(Chain.InputPin) : nullptr;
+			const FAdapterPinRecord* SourcePin = PinRecords.Find(Chain.OutputPin);
+			if (!bValid || ReaderIndex == nullptr || ReaderPin == nullptr || SourcePin == nullptr || ReaderPin->bExecution)
+			{
+				continue;
+			}
+			Chain.Key = FString::Printf(
+				TEXT("D:%s/%s->%s/%s"),
+				*NodeRecords[*NodeRecordIndices.Find(Source)].Key,
+				*SourcePin->Key,
+				*NodeRecords[*ReaderIndex].Key,
+				*ReaderPin->Key
+			);
+			AuthoredLaneChainByHead.Add(Head, AuthoredLaneChains.Num());
+			for (const UEdGraphNode* Knot : Chain.Knots)
+			{
+				AuthoredLaneKnots.Add(Knot);
+			}
+			AuthoredLaneChains.Add(MoveTemp(Chain));
+		}
+		const auto IsLaneKnotKey = [&NodesByKey, &AuthoredLaneKnots](const FString& Key)
+		{
+			UEdGraphNode* const* Node = NodesByKey.Find(Key);
+			return Node != nullptr && AuthoredLaneKnots.Contains(*Node);
+		};
+		LayoutSnapshot.Nodes.RemoveAll([&IsLaneKnotKey](const K2Layout::FNodeSnapshot& Node)
+									   { return IsLaneKnotKey(Node.Key.Value); });
+		for (K2Layout::FCommentGroupSnapshot& Group : LayoutSnapshot.CommentGroups)
+		{
+			Group.Members.RemoveAll([&IsLaneKnotKey](const K2Layout::FNodeKey& Member)
+									{ return IsLaneKnotKey(Member.Value); });
+		}
+		LayoutSnapshot.CommentGroups.RemoveAll([](const K2Layout::FCommentGroupSnapshot& Group)
+											   { return Group.Members.Num() < 2; });
+	}
+
+	// Document (owner, 2026-12-01): an authored exec reroute takes no column. An exec output links one
+	// input, so every exec knot leads to one reader; the core sees each wire into the knots as a wire
+	// to that reader, and the knots are placed after the layout (column alignment, then knot nets).
+	TMap<const UEdGraphNode*, UEdGraphPin*> AuthoredExecKnotReaders;
+	if (Style.LayoutMode != EGraphFormatterK2LayoutMode::PreserveHumanLayout)
+	{
+		for (const FAdapterNodeRecord& AdapterNode : NodeRecords)
+		{
+			const UK2Node_Knot* First = Cast<UK2Node_Knot>(AdapterNode.Node);
+			if (First == nullptr || ValidatedGeneratedKnots.Contains(First) || First->GetInputPin() == nullptr
+				|| !IsExecutionPin(*First->GetInputPin()))
+			{
+				continue;
+			}
+			TArray<const UEdGraphNode*> Path;
+			const UEdGraphNode* Current = First;
+			UEdGraphPin* Reader = nullptr;
+			while (Reader == nullptr)
+			{
+				const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Current);
+				const UEdGraphPin* KnotOutput = Knot != nullptr ? Knot->GetOutputPin() : nullptr;
+				if (Knot == nullptr || KnotOutput == nullptr || KnotOutput->LinkedTo.Num() != 1
+					|| KnotOutput->LinkedTo[0] == nullptr || Path.Contains(Knot)
+					|| ValidatedGeneratedKnots.Contains(Knot) || !NodeRecordIndices.Contains(Knot))
+				{
+					break;
+				}
+				Path.Add(Knot);
+				UEdGraphPin* Next = KnotOutput->LinkedTo[0];
+				const UEdGraphNode* NextNode = Next->GetOwningNodeUnchecked();
+				if (NextNode != nullptr && NextNode->IsA<UK2Node_Knot>()) { Current = NextNode; }
+				else if (NextNode != nullptr && NodeRecordIndices.Contains(NextNode) && PinRecords.Contains(Next))
+				{
+					Reader = Next;
+				}
+				else
+				{
+					break;
+				}
+			}
+			if (Reader != nullptr) { AuthoredExecKnotReaders.Add(First, Reader); }
+		}
+		const auto IsExecKnotKey = [&NodesByKey, &AuthoredExecKnotReaders](const FString& Key)
+		{
+			UEdGraphNode* const* Node = NodesByKey.Find(Key);
+			return Node != nullptr && AuthoredExecKnotReaders.Contains(*Node);
+		};
+		LayoutSnapshot.Nodes.RemoveAll([&IsExecKnotKey](const K2Layout::FNodeSnapshot& Node)
+									   { return IsExecKnotKey(Node.Key.Value); });
+		for (K2Layout::FCommentGroupSnapshot& Group : LayoutSnapshot.CommentGroups)
+		{
+			Group.Members.RemoveAll([&IsExecKnotKey](const K2Layout::FNodeKey& Member)
+									{ return IsExecKnotKey(Member.Value); });
+		}
+		LayoutSnapshot.CommentGroups.RemoveAll([](const K2Layout::FCommentGroupSnapshot& Group)
+											   { return Group.Members.Num() < 2; });
+	}
+
+	TSet<FString> LogicalExecutionKeys;
 	for (const FAdapterEdgeRecord& Edge : EdgeRecords)
 	{
 		const UEdGraphNode* OutputNode = Edge.OutputPin->GetOwningNodeUnchecked();
 		const UEdGraphNode* InputNode = Edge.InputPin->GetOwningNodeUnchecked();
+		if (AuthoredLaneKnots.Contains(OutputNode) || AuthoredExecKnotReaders.Contains(OutputNode)) { continue; }
+		const UEdGraphPin* LogicalInputPin = Edge.InputPin;
+		const FString* LogicalKey = &Edge.Key;
+		if (const int32* ChainIndex = AuthoredLaneChainByHead.Find(InputNode))
+		{
+			LogicalInputPin = AuthoredLaneChains[*ChainIndex].InputPin;
+			LogicalKey = &AuthoredLaneChains[*ChainIndex].Key;
+			InputNode = LogicalInputPin->GetOwningNodeUnchecked();
+		}
+		FString ExecKnotKey;
+		if (UEdGraphPin* const* Reader = AuthoredExecKnotReaders.Find(InputNode))
+		{
+			LogicalInputPin = *Reader;
+			InputNode = LogicalInputPin->GetOwningNodeUnchecked();
+			ExecKnotKey = FString::Printf(
+				TEXT("E:%s/%s->%s/%s"),
+				*NodeRecords[*NodeRecordIndices.Find(OutputNode)].Key,
+				*PinRecords.FindChecked(Edge.OutputPin).Key,
+				*NodeRecords[*NodeRecordIndices.Find(InputNode)].Key,
+				*PinRecords.FindChecked(LogicalInputPin).Key
+			);
+			if (LogicalExecutionKeys.Contains(ExecKnotKey)) { continue; }
+			LogicalKey = &ExecKnotKey;
+		}
+		if (Edge.bExecution) { LogicalExecutionKeys.Add(*LogicalKey); }
 		const FAdapterNodeRecord& OutputAdapterNode = NodeRecords[*NodeRecordIndices.Find(OutputNode)];
 		const FAdapterNodeRecord& InputAdapterNode = NodeRecords[*NodeRecordIndices.Find(InputNode)];
 		const FAdapterPinRecord& OutputPinRecord = *PinRecords.Find(Edge.OutputPin);
-		const FAdapterPinRecord& InputPinRecord = *PinRecords.Find(Edge.InputPin);
+		const FAdapterPinRecord& InputPinRecord = *PinRecords.Find(LogicalInputPin);
 
 		if (Edge.bExecution)
 		{
 			K2Layout::FExecutionEdgeSnapshot& LayoutEdge = LayoutSnapshot.ExecutionEdges.AddDefaulted_GetRef();
-			LayoutEdge.Key = K2Layout::FEdgeKey(Edge.Key);
+			LayoutEdge.Key = K2Layout::FEdgeKey(*LogicalKey);
 			LayoutEdge.Source.Node = K2Layout::FNodeKey(OutputAdapterNode.Key);
 			LayoutEdge.Source.Port = K2Layout::FPortKey(OutputPinRecord.Key);
 			LayoutEdge.Target.Node = K2Layout::FNodeKey(InputAdapterNode.Key);
 			LayoutEdge.Target.Port = K2Layout::FPortKey(InputPinRecord.Key);
 			LayoutEdge.BranchOrder = Edge.BranchOrder;
-			LayoutEdge.bPreferredAlignment = Edge.bPreferredAlignment;
+			LayoutEdge.bPreferredAlignment = ExecKnotKey.IsEmpty() ? Edge.bPreferredAlignment
+																   : OutputPinRecord.bPreferredExecutionPort
+																		 && InputPinRecord.bPreferredExecutionPort;
 		}
 		else
 		{
 			K2Layout::FDataEdgeSnapshot& LayoutEdge = LayoutSnapshot.DataEdges.AddDefaulted_GetRef();
-			LayoutEdge.Key = K2Layout::FEdgeKey(Edge.Key);
+			LayoutEdge.Key = K2Layout::FEdgeKey(*LogicalKey);
 			LayoutEdge.Source.Node = K2Layout::FNodeKey(OutputAdapterNode.Key);
 			LayoutEdge.Source.Port = K2Layout::FPortKey(OutputPinRecord.Key);
 			LayoutEdge.Target.Node = K2Layout::FNodeKey(InputAdapterNode.Key);
@@ -4819,7 +5855,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			Record.SemanticOrder = DirectionOrdinal;
 			Record.KindOrder = KindOrdinal;
 			Record.bExecution = bExecution;
-			Record.bPreferredExecutionPort = IsFirstLinkedExecutionPin(*Pin);
+			Record.bPreferredExecutionPort = IsSpineExecutionPin(*Pin);
 			PinRecords.Add(Pin, MoveTemp(Record));
 			return PinRecords.Find(Pin);
 		}
@@ -5038,6 +6074,10 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	LayoutSettings.bAlignSubsectionBoundsToCell = Style.bAlignSubsectionBounds;
 	LayoutSettings.bStackInputsFromConsumerTop = Style.bStackInputsFromConsumerTop;
 	LayoutSettings.BranchSliceGapCells = Style.BranchSliceGapCells;
+	LayoutSettings.CommentPadding = static_cast<double>(Settings.K2CommentPadding);
+	LayoutSettings.bBranchSlicesClearOverlapOnly = CVarExperimentBranchSlicesClearOverlapOnly.GetValueOnAnyThread() != 0;
+	LayoutSettings.bJoinLanesTowardSpine = CVarExperimentJoinLanesTowardSpine.GetValueOnAnyThread() != 0;
+	LayoutSettings.bFloatingStartsBesideReader = CVarExperimentFloatingStartsBesideReader.GetValueOnAnyThread() != 0;
 	LayoutSettings.bColumnEdgeRouteWaypoints = Style.bColumnReroutes;
 	LayoutSettings.bShiftSubsectionsForDataFlow = Style.bShiftSubsectionsForDataFlow;
 	Result.Diagnostics.Add(
@@ -5121,7 +6161,8 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	{
 		Result.Diagnostics.Add(Diagnostic.Message);
 	}
-	if (LayoutPlan.HasErrors() || LayoutPlan.Nodes.Num() != NodeRecords.Num())
+	if (LayoutPlan.HasErrors()
+		|| LayoutPlan.Nodes.Num() != NodeRecords.Num() - AuthoredLaneKnots.Num() - AuthoredExecKnotReaders.Num())
 	{
 		Result.Status = EK2FormatStatus::LayoutFailed;
 		Result.Message = TEXT("The deterministic K2 layout core rejected part of the graph; no graph state was changed.");
@@ -5192,10 +6233,119 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	}
 	// A whole-graph format under DocumentOrigin keeps the core's (0, 0) document start. A partial
 	// selection still returns to its authored anchor because stationary nodes surround it.
-	const bool bAnchorAtGraphOrigin = Style.bDocumentOrigin && bFormatsWholeGraph;
+	const bool bAnchorAtGraphOrigin = Style.bDocumentOrigin && bFormatsWholeGraph && !bTidyFromDocument;
 	const FVector2D AnchorOffset = bPreserveHumanLayout || bAnchorAtGraphOrigin
 									 ? FVector2D::ZeroVector
 									 : CanonicalAuthoredAnchor - CanonicalPlannedAnchor;
+	// Tidy from Document: each subsection moves as one block so its start event stays on the cell nearest its
+	// authored place (a subsection without one uses the per-axis median of its nodes' authored offsets).
+	// Offsets are whole cells so columns stay on grid. Blocks are placed in authored top-to-bottom order.
+	TMap<int32, FVector2D> TidyComponentOffsets;
+	TMap<int32, FVector2D> TidyComponentAuthoredTopLeft;
+	TMap<int32, FVector2D> TidyComponentStartOffsets;
+	TMap<int32, UEdGraphNode*> TidyComponentStarts;
+	// Tidy from Document: a node without wires is a block of its own. When the user's comment boxes around it hold
+	// nodes of exactly one other block, it joins that block, so it moves with its comment-mates and keeps their box.
+	TMap<int32, int32> TidyComponentJoins;
+	if (bTidyFromDocument)
+	{
+		TMap<int32, int32> ComponentSizes;
+		TMap<UEdGraphNode*, int32> RawComponents;
+		for (int32 PlannedIndex = 0; PlannedIndex < LayoutPlan.Nodes.Num(); ++PlannedIndex)
+		{
+			const K2Layout::FPlannedNodePosition& LayoutNode = LayoutPlan.Nodes[PlannedIndex];
+			UEdGraphNode* const* Node = NodesByKey.Find(LayoutNode.Node.Value);
+			if (Node == nullptr || *Node == nullptr) { continue; }
+			const int32 Component = LayoutNode.ComponentIndex >= 0 ? LayoutNode.ComponentIndex : 1000000 + PlannedIndex;
+			RawComponents.Add(*Node, Component);
+			++ComponentSizes.FindOrAdd(Component);
+		}
+		for (const TPair<UEdGraphNode*, int32>& Lone : RawComponents)
+		{
+			if (ComponentSizes.FindChecked(Lone.Value) != 1 || Lone.Key->IsA<UK2Node_Knot>()) { continue; }
+			bool bWired = false;
+			for (const UEdGraphPin* Pin : Lone.Key->Pins)
+			{
+				bWired |= Pin != nullptr && !Pin->LinkedTo.IsEmpty();
+			}
+			if (bWired) { continue; }
+			TSet<int32> Hosts;
+			for (const TObjectPtr<UEdGraphNode>& GraphNode : Graph.Nodes)
+			{
+				const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(GraphNode.Get());
+				if (Comment == nullptr || !IsCommentMember(*Comment, *Lone.Key)) { continue; }
+				for (const TPair<UEdGraphNode*, int32>& Member : RawComponents)
+				{
+					if (Member.Value != Lone.Value && !Member.Key->IsA<UK2Node_Knot>()
+						&& ComponentSizes.FindChecked(Member.Value) > 1 && IsCommentMember(*Comment, *Member.Key))
+					{
+						Hosts.Add(Member.Value);
+					}
+				}
+			}
+			if (Hosts.Num() == 1) { TidyComponentJoins.Add(Lone.Value, *Hosts.CreateConstIterator()); }
+		}
+	}
+	const auto TidyComponentOf =
+		[&TidyComponentJoins](const K2Layout::FPlannedNodePosition& LayoutNode, const int32 PlannedIndex)
+	{
+		const int32 Component = LayoutNode.ComponentIndex >= 0 ? LayoutNode.ComponentIndex : 1000000 + PlannedIndex;
+		const int32* Host = TidyComponentJoins.Find(Component);
+		return Host != nullptr ? *Host : Component;
+	};
+	if (bTidyFromDocument)
+	{
+		TMap<int32, TArray<double>> OffsetsX;
+		TMap<int32, TArray<double>> OffsetsY;
+		TMap<int32, const FAdapterNodeRecord*> StartRecords;
+		for (int32 PlannedIndex = 0; PlannedIndex < LayoutPlan.Nodes.Num(); ++PlannedIndex)
+		{
+			const K2Layout::FPlannedNodePosition& LayoutNode = LayoutPlan.Nodes[PlannedIndex];
+			UEdGraphNode* const* Node = NodesByKey.Find(LayoutNode.Node.Value);
+			const int32* RecordIndex = Node != nullptr ? NodeRecordIndices.Find(*Node) : nullptr;
+			if (RecordIndex == nullptr) { continue; }
+			const int32 Component = TidyComponentOf(LayoutNode, PlannedIndex);
+			const bool bJoined = Component
+							  != (LayoutNode.ComponentIndex >= 0 ? LayoutNode.ComponentIndex : 1000000 + PlannedIndex);
+			const FAdapterNodeRecord& Record = NodeRecords[*RecordIndex];
+			const FVector2D Offset = Record.OriginalPosition - LayoutNode.Position;
+			OffsetsX.FindOrAdd(Component).Add(Offset.X);
+			OffsetsY.FindOrAdd(Component).Add(Offset.Y);
+			FVector2D& TopLeft = TidyComponentAuthoredTopLeft.FindOrAdd(Component, Record.OriginalPosition);
+			TopLeft = FVector2D(
+				FMath::Min(TopLeft.X, Record.OriginalPosition.X), FMath::Min(TopLeft.Y, Record.OriginalPosition.Y)
+			);
+			if (LayoutNode.ExecutionRank != 0 || Record.Node->IsA<UK2Node_Knot>() || bJoined) { continue; }
+			const FAdapterNodeRecord*& Start = StartRecords.FindOrAdd(Component, nullptr);
+			const bool bEarlier =
+				Start == nullptr || Record.OriginalPosition.Y < Start->OriginalPosition.Y
+				|| (Record.OriginalPosition.Y == Start->OriginalPosition.Y
+					&& (Record.OriginalPosition.X < Start->OriginalPosition.X
+						|| (Record.OriginalPosition.X == Start->OriginalPosition.X && Record.Key < Start->Key)));
+			if (bEarlier)
+			{
+				Start = &Record;
+				TidyComponentStarts.Add(Component, Record.Node);
+				TidyComponentStartOffsets.Add(Component, Offset);
+			}
+		}
+		const auto Median = [](TArray<double>& Values)
+		{
+			Values.Sort();
+			const int32 Middle = Values.Num() / 2;
+			return Values.Num() % 2 == 1 ? Values[Middle] : 0.5 * (Values[Middle - 1] + Values[Middle]);
+		};
+		for (TPair<int32, TArray<double>>& Pair : OffsetsX)
+		{
+			const FVector2D* StartOffset = TidyComponentStartOffsets.Find(Pair.Key);
+			const FVector2D Offset = StartOffset != nullptr
+									   ? *StartOffset
+									   : FVector2D(Median(Pair.Value), Median(OffsetsY.FindChecked(Pair.Key)));
+			TidyComponentOffsets.Add(
+				Pair.Key, FVector2D(FMath::GridSnap(Offset.X, LayoutCellSize), FMath::GridSnap(Offset.Y, LayoutCellSize))
+			);
+		}
+	}
 
 	TArray<FPlannedAdapterNode> PlannedNodes;
 	PlannedNodes.Reserve(LayoutPlan.Nodes.Num());
@@ -5217,24 +6367,32 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 
 		FPlannedAdapterNode& PlannedNode = PlannedNodes.AddDefaulted_GetRef();
 		PlannedNode.Node = Node;
-		// User-authored reroutes are routing controls, not semantic providers. Preserve their selected
-		// horizontal channel in both layout modes; after semantic columns settle, a separate
-		// deterministic pass aligns only their X coordinate to the relevant input/output pin column.
+		// Tidy keeps a user-authored reroute's horizontal channel; after semantic columns settle, a
+		// separate pass aligns only its X to the relevant pin column. Document never reads authored
+		// positions (Docs/FORMATTING_STYLES.md), so there the core places authored knots like any node.
 		// Validated formatter-generated knots were excluded from NodeRecords and remain free to follow
 		// their owned logical route.
-		PlannedNode.bPreserveAuthoredRerouteChannel = Node->IsA<UK2Node_Knot>();
+		PlannedNode.bPreserveAuthoredRerouteChannel = bPreserveHumanLayout && Node->IsA<UK2Node_Knot>();
+		const int32 PlannedComponent = TidyComponentOf(LayoutNode, PlannedIndex);
+		const FVector2D* TidyOffset = TidyComponentOffsets.Find(PlannedComponent);
+		const FVector2D* TidyPinned = TidyPinnedPositions != nullptr ? TidyPinnedPositions->Find(Node) : nullptr;
 		PlannedNode.Position = PlannedNode.bPreserveAuthoredRerouteChannel ? AdapterNode.OriginalPosition
-																		   : LayoutNode.Position + AnchorOffset;
+							 : TidyPinned != nullptr
+								 ? *TidyPinned
+								 : LayoutNode.Position + (TidyOffset != nullptr ? *TidyOffset : AnchorOffset);
 		PlannedNode.Position.X = static_cast<double>(FMath::RoundToInt(PlannedNode.Position.X));
 		PlannedNode.Position.Y = static_cast<double>(FMath::RoundToInt(PlannedNode.Position.Y));
 		PlannedNode.Size = AdapterNode.Size;
-		PlannedNode.ComponentIndex = LayoutNode.ComponentIndex >= 0 ? LayoutNode.ComponentIndex : 1000000 + PlannedIndex;
+		PlannedNode.ComponentIndex = PlannedComponent;
 		PlannedNode.ExecutionRank = LayoutNode.ExecutionRank;
 		PlannedNodeIndices.Add(Node, PlannedIndex);
 		// A preserved reroute keeps its absolute authored channel, so it neither enlarges its
 		// component's placement box nor follows the component's shift. Otherwise a knot above the
 		// component pushes it down once, and the next format, finding the knot lower, moves it back.
 		if (PlannedNode.bPreserveAuthoredRerouteChannel) { continue; }
+		// Tidy from Document: a block is sized by its semantic nodes. A reroute drawn outside it by press one
+		// would otherwise enlarge the block on press two and push every later block down.
+		if (bTidyFromDocument && Node->IsA<UK2Node_Knot>()) { continue; }
 		const FBox2D NodeBounds = MakeNodeBox(PlannedNode.Position, PlannedNode.Size);
 		ComponentNodeBaseBounds.FindOrAdd(PlannedNode.ComponentIndex).Add(NodeBounds);
 		if (FBox2D* ComponentBounds = ComponentBaseBounds.Find(PlannedNode.ComponentIndex))
@@ -5278,7 +6436,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			bool bEnclosesScope = false;
 			for (UEdGraphNode* ScopeNode : Scope)
 			{
-				if (ScopeNode != nullptr && IsOriginalCommentMember(Graph, Geometry, *Comment, *ScopeNode))
+				if (ScopeNode != nullptr && IsCommentMember(*Comment, *ScopeNode))
 				{
 					bEnclosesScope = true;
 					break;
@@ -5294,22 +6452,179 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	TArray<int32> ComponentIndices;
 	ComponentBaseBounds.GetKeys(ComponentIndices);
 	ComponentIndices.Sort();
+	if (bTidyFromDocument)
+	{
+		// Blocks keep the user's top-to-bottom order: earlier placed blocks are the obstacles below.
+		ComponentIndices.StableSort(
+			[&ComponentBaseBounds, &TidyComponentAuthoredTopLeft](const int32 A, const int32 B)
+			{
+				const FVector2D* AuthoredA = TidyComponentAuthoredTopLeft.Find(A);
+				const FVector2D* AuthoredB = TidyComponentAuthoredTopLeft.Find(B);
+				const FVector2D TopLeftA = AuthoredA != nullptr ? *AuthoredA : ComponentBaseBounds.FindChecked(A).Min;
+				const FVector2D TopLeftB = AuthoredB != nullptr ? *AuthoredB : ComponentBaseBounds.FindChecked(B).Min;
+				return TopLeftA.Y != TopLeftB.Y ? TopLeftA.Y < TopLeftB.Y : TopLeftA.X < TopLeftB.X;
+			}
+		);
+	}
+	if (bTidyFromDocument)
+	{
+		// Reroutes are drawn after the blocks settle: each reroute net (knots joined by knot-to-knot links) takes a
+		// grid row one cell clear of the nodes it spans. For a net whose ends all sit in one block, find that row
+		// against the block alone and grow the block to it, so the row cannot land inside the next block's box.
+		TMap<UEdGraphNode*, TArray<const FAdapterEdgeRecord*>> KnotEdges;
+		for (const FAdapterEdgeRecord& Edge : EdgeRecords)
+		{
+			for (UEdGraphNode* Node : { Edge.OutputPin->GetOwningNodeUnchecked(), Edge.InputPin->GetOwningNodeUnchecked() })
+			{
+				if (Node != nullptr && Node->IsA<UK2Node_Knot>()) { KnotEdges.FindOrAdd(Node).Add(&Edge); }
+			}
+		}
+		TMap<int32, TArray<UEdGraphNode*>> ComponentNetKnots;
+		TSet<UEdGraphNode*> VisitedKnots;
+		for (const TPair<UEdGraphNode*, TArray<const FAdapterEdgeRecord*>>& Start : KnotEdges)
+		{
+			if (VisitedKnots.Contains(Start.Key)) { continue; }
+			VisitedKnots.Add(Start.Key);
+			TArray<UEdGraphNode*> Pending{ Start.Key };
+			TArray<UEdGraphNode*> NetKnots;
+			TSet<int32> EndComponents;
+			bool bOutsidePlan = false;
+			while (!Pending.IsEmpty())
+			{
+				UEdGraphNode* Knot = Pending.Pop(EAllowShrinking::No);
+				NetKnots.Add(Knot);
+				bOutsidePlan |= !PlannedNodeIndices.Contains(Knot) && !NodeRecordIndices.Contains(Knot);
+				// A kept block's reroutes keep their drawing (restored after every later pass); they need no room.
+				bOutsidePlan |= TidyPinnedPositions != nullptr && TidyPinnedPositions->Contains(Knot);
+				for (const FAdapterEdgeRecord* Edge : KnotEdges.FindChecked(Knot))
+				{
+					const bool bKnotIsSource = Edge->OutputPin->GetOwningNodeUnchecked() == Knot;
+					const UEdGraphPin* OtherPin = bKnotIsSource ? Edge->InputPin : Edge->OutputPin;
+					UEdGraphNode* Other = OtherPin->GetOwningNodeUnchecked();
+					if (Other->IsA<UK2Node_Knot>())
+					{
+						if (!VisitedKnots.Contains(Other))
+						{
+							VisitedKnots.Add(Other);
+							Pending.Add(Other);
+						}
+						continue;
+					}
+					const int32* Planned = PlannedNodeIndices.Find(Other);
+					if (Planned == nullptr)
+					{
+						bOutsidePlan = true;
+						continue;
+					}
+					EndComponents.Add(PlannedNodes[*Planned].ComponentIndex);
+				}
+			}
+			if (bOutsidePlan || EndComponents.Num() != 1) { continue; }
+			const int32 Component = *EndComponents.CreateConstIterator();
+			if (!ComponentBaseBounds.Contains(Component)) { continue; }
+			ComponentNetKnots.FindOrAdd(Component).Append(NetKnots);
+		}
+		for (const TPair<int32, TArray<UEdGraphNode*>>& Nets : ComponentNetKnots)
+		{
+			TMap<UEdGraphNode*, FVector2D> BlockPositions;
+			TMap<UEdGraphNode*, FBox2D> BlockObstacles;
+			for (const FPlannedAdapterNode& PlannedNode : PlannedNodes)
+			{
+				if (PlannedNode.ComponentIndex != Nets.Key || PlannedNode.Node->IsA<UK2Node_Knot>()) { continue; }
+				BlockPositions.Add(PlannedNode.Node, PlannedNode.Position);
+				BlockObstacles.Add(PlannedNode.Node, MakeNodeBox(PlannedNode.Position, PlannedNode.Size));
+			}
+			for (UEdGraphNode* Knot : Nets.Value)
+			{
+				const int32* Planned = PlannedNodeIndices.Find(Knot);
+				BlockPositions.Add(
+					Knot,
+					Planned != nullptr ? PlannedNodes[*Planned].Position
+									   : NodeRecords[NodeRecordIndices.FindChecked(Knot)].OriginalPosition
+				);
+			}
+			TArray<FRerouteLane> BlockLanes;
+			const TMap<UEdGraphNode*, FVector2D> BlockKnots = PlaceAuthoredKnotNets(
+				EdgeRecords, PinRecords, BlockPositions, BlockObstacles, TSet<const UEdGraphNode*>(), BlockLanes, LayoutCellSize, true
+			);
+			FBox2D& Bounds = ComponentBaseBounds.FindChecked(Nets.Key);
+			for (const TPair<UEdGraphNode*, FVector2D>& Moved : BlockKnots)
+			{
+				Bounds += MakeNodeBox(Moved.Value, FVector2D(RerouteKnotWidth, RerouteKnotHeight));
+			}
+		}
+	}
+	// Only a real execution start (a linked execution output, no linked execution input) lines blocks up: a lone
+	// node or a cut-off chain has no start a reader would look for.
+	const auto IsExecutionStart = [](const UEdGraphNode& Node)
+	{
+		bool bLinkedOutput = false;
+		for (const UEdGraphPin* Pin : Node.Pins)
+		{
+			if (Pin == nullptr || Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec || Pin->LinkedTo.IsEmpty())
+			{
+				continue;
+			}
+			if (Pin->Direction == EGPD_Input) { return false; }
+			bLinkedOutput = true;
+		}
+		return bLinkedOutput;
+	};
+	TMap<int32, double> TidyComponentStartX;
+	for (const FPlannedAdapterNode& PlannedNode : PlannedNodes)
+	{
+		UEdGraphNode* const* Start = TidyComponentStarts.Find(PlannedNode.ComponentIndex);
+		if (Start != nullptr && *Start == PlannedNode.Node && IsExecutionStart(*PlannedNode.Node))
+		{
+			TidyComponentStartX.Add(PlannedNode.ComponentIndex, PlannedNode.Position.X);
+		}
+	}
+	// Tidy from Document: two kept (pinned) blocks are the user's drawing. Left where they are, they collide only
+	// when their nodes overlap; the block clearance would otherwise push an already clear drawing down.
+	TSet<int32> PinnedComponents;
+	if (TidyPinnedPositions != nullptr)
+	{
+		for (const FPlannedAdapterNode& PlannedNode : PlannedNodes)
+		{
+			if (TidyPinnedPositions->Contains(PlannedNode.Node)) { PinnedComponents.Add(PlannedNode.ComponentIndex); }
+		}
+	}
+	const auto PinnedBlocksClear = [&](const int32 Component, const int32 Other, const FVector2D OtherShift)
+	{
+		if (!PinnedComponents.Contains(Component) || !PinnedComponents.Contains(Other) || !OtherShift.IsZero())
+		{
+			return false;
+		}
+		const TArray<FBox2D>* OtherNodes = ComponentNodeBaseBounds.Find(Other);
+		if (OtherNodes == nullptr) { return false; }
+		for (const FBox2D& Node : ComponentNodeBaseBounds.FindChecked(Component))
+		{
+			for (const FBox2D& OtherNode : *OtherNodes)
+			{
+				if (HasPositiveAreaIntersection(Node, OtherNode)) { return false; }
+			}
+		}
+		return true;
+	};
 	TMap<int32, double> ComponentVerticalShifts;
+	TMap<int32, double> ComponentHorizontalShifts;
 	TMap<int32, FBox2D> ResolvedComponentBounds;
 	for (const int32 ComponentIndex : ComponentIndices)
 	{
 		const FBox2D BaseBounds = ComponentBaseBounds.FindChecked(ComponentIndex);
 		double VerticalShift = 0.0;
+		double HorizontalShift = 0.0;
 		bool bResolved = false;
 		FString FirstBlocker;
+		int32 FirstBlockingComponent = INDEX_NONE;
 		for (int32 Pass = 0; Pass < MaximumObstacleResolutionPasses; ++Pass)
 		{
-			const FBox2D Candidate = BaseBounds.ShiftBy(FVector2D(0.0, VerticalShift));
+			const FBox2D Candidate = BaseBounds.ShiftBy(FVector2D(HorizontalShift, VerticalShift));
 			double RequiredShift = VerticalShift;
 			bool bIntersects = false;
 			for (const FBox2D& NodeBaseBounds : ComponentNodeBaseBounds.FindChecked(ComponentIndex))
 			{
-				const FBox2D CandidateNode = NodeBaseBounds.ShiftBy(FVector2D(0.0, VerticalShift));
+				const FBox2D CandidateNode = NodeBaseBounds.ShiftBy(FVector2D(HorizontalShift, VerticalShift));
 				for (const FBox2D& Obstacle : FixedObstacles)
 				{
 					if (HasPositiveAreaIntersection(CandidateNode, Obstacle))
@@ -5340,10 +6655,36 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			for (const TPair<int32, FBox2D>& ResolvedComponent : ResolvedComponentBounds)
 			{
 				const FBox2D Obstacle = InflateBox(ResolvedComponent.Value, PlacementClearance);
+				if (HorizontalShift == 0.0 && VerticalShift == 0.0
+					&& PinnedBlocksClear(
+						ComponentIndex,
+						ResolvedComponent.Key,
+						FVector2D(
+							ComponentHorizontalShifts.FindRef(ResolvedComponent.Key),
+							ComponentVerticalShifts.FindRef(ResolvedComponent.Key)
+						)
+					))
+				{
+					continue;
+				}
 				if (HasPositiveAreaIntersection(Candidate, Obstacle))
 				{
 					bIntersects = true;
 					RequiredShift = FMath::Max(RequiredShift, Obstacle.Max.Y + LayoutCellSize - BaseBounds.Min.Y);
+					// Tidy from Document: a block pushed below an earlier block lines its start event up with that
+					// block's start, once, then is pushed down from its own place again.
+					const double* OwnStart = TidyComponentStartX.Find(ComponentIndex);
+					const double* BlockerStart = TidyComponentStartX.Find(ResolvedComponent.Key);
+					if (bTidyFromDocument && FirstBlockingComponent == INDEX_NONE && OwnStart != nullptr
+						&& BlockerStart != nullptr)
+					{
+						FirstBlockingComponent = ResolvedComponent.Key;
+						HorizontalShift = *BlockerStart + ComponentHorizontalShifts.FindRef(ResolvedComponent.Key)
+										- *OwnStart;
+						RequiredShift = 0.0;
+						VerticalShift = -LayoutCellSize;
+						break;
+					}
 					if (FirstBlocker.IsEmpty())
 					{
 						FirstBlocker = FString::Printf(
@@ -5377,7 +6718,8 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			return Result;
 		}
 		ComponentVerticalShifts.Add(ComponentIndex, VerticalShift);
-		ResolvedComponentBounds.Add(ComponentIndex, BaseBounds.ShiftBy(FVector2D(0.0, VerticalShift)));
+		ComponentHorizontalShifts.Add(ComponentIndex, HorizontalShift);
+		ResolvedComponentBounds.Add(ComponentIndex, BaseBounds.ShiftBy(FVector2D(HorizontalShift, VerticalShift)));
 		if (VerticalShift > 0.0)
 		{
 			Result.Diagnostics.Add(
@@ -5399,7 +6741,8 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	{
 		if (!PlannedNode.bPreserveAuthoredRerouteChannel)
 		{
-			PlannedNode.Position.Y += ComponentVerticalShifts.FindChecked(PlannedNode.ComponentIndex);
+			PlannedNode.Position.Y += ComponentVerticalShifts.FindRef(PlannedNode.ComponentIndex);
+			PlannedNode.Position.X += ComponentHorizontalShifts.FindRef(PlannedNode.ComponentIndex);
 		}
 		PlannedNode.Position.X = static_cast<double>(FMath::RoundToInt(PlannedNode.Position.X));
 		PlannedNode.Position.Y = static_cast<double>(FMath::RoundToInt(PlannedNode.Position.Y));
@@ -5407,12 +6750,591 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		PlannedNodeSizes.Add(PlannedNode.Node, PlannedNode.Size);
 		ExecutionRanks.Add(PlannedNode.Node, PlannedNode.ExecutionRank);
 	}
+	if (bPreserveHumanLayout)
 	{
 		const TMap<UEdGraphNode*, FVector2D> RerouteAlignments =
 			BuildAuthoredRerouteColumnAlignments(NodeRecords, EdgeRecords, PinRecords, FinalNodePositions);
 		for (const TPair<UEdGraphNode*, FVector2D>& Alignment : RerouteAlignments)
 		{
 			FinalNodePositions.FindChecked(Alignment.Key) = Alignment.Value;
+		}
+	}
+	// Per comment: the rows its planned member nodes (not reroutes) span.
+	const auto BuildCommentBands = [&]()
+	{
+		TArray<FKnotNetBand> Bands;
+		for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+		{
+			const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Pointer.Get());
+			if (Comment == nullptr) { continue; }
+			FKnotNetBand Band;
+			Band.Top = TNumericLimits<double>::Max();
+			Band.Bottom = TNumericLimits<double>::Lowest();
+			for (const TPair<UEdGraphNode*, FVector2D>& Planned : FinalNodePositions)
+			{
+				const FVector2D* Size = PlannedNodeSizes.Find(Planned.Key);
+				if (Planned.Key == nullptr || Size == nullptr || Planned.Key->IsA<UK2Node_Knot>()
+					|| Planned.Key->IsA<UEdGraphNode_Comment>() || !IsCommentMember(*Comment, *Planned.Key))
+				{
+					continue;
+				}
+				Band.Members.Add(Planned.Key);
+				Band.Top = FMath::Min(Band.Top, Planned.Value.Y);
+				Band.Bottom = FMath::Max(Band.Bottom, Planned.Value.Y + Size->Y);
+				Band.Box += MakeNodeBox(Planned.Value, *Size);
+			}
+			if (Band.Members.IsEmpty()) { continue; }
+			Band.Box = Band.Box.ExpandBy(static_cast<double>(Settings.K2CommentPadding));
+			Bands.Add(MoveTemp(Band));
+		}
+		return Bands;
+	};
+	TArray<FRerouteLane> DocumentLanes;
+	if (!AuthoredLaneChains.IsEmpty())
+	{
+		TMap<UEdGraphNode*, FBox2D> LaneObstacles;
+		for (const TPair<UEdGraphNode*, FVector2D>& Planned : FinalNodePositions)
+		{
+			if (Planned.Key == nullptr || Planned.Key->IsA<UK2Node_Knot>()) { continue; }
+			LaneObstacles.Add(Planned.Key, MakeNodeBox(Planned.Value, PlannedNodeSizes.FindChecked(Planned.Key)));
+		}
+		for (const FAdapterNodeRecord& Stationary : ReadabilityNodeRecords)
+		{
+			const FVector2D* Position = StationaryReadabilityPositions.Find(Stationary.Node);
+			if (Position == nullptr || Stationary.Node->IsA<UK2Node_Knot>() || LaneObstacles.Contains(Stationary.Node))
+			{
+				continue;
+			}
+			LaneObstacles.Add(Stationary.Node, MakeNodeBox(*Position, Stationary.Size));
+		}
+		AuthoredLaneChains.Sort([](const FAuthoredLaneChain& Left, const FAuthoredLaneChain& Right)
+								{ return Left.Key < Right.Key; });
+		const TMap<UEdGraphNode*, FVector2D> LaneKnots = PlaceAuthoredLaneChains(
+			AuthoredLaneChains,
+			PinRecords,
+			FinalNodePositions,
+			LaneObstacles,
+			LayoutCellSize,
+			GridSize,
+			DocumentLanes,
+			Result.Diagnostics,
+			BuildCommentBands()
+		);
+		for (const FAuthoredLaneChain& Chain : AuthoredLaneChains)
+		{
+			for (UEdGraphNode* Knot : Chain.Knots)
+			{
+				const FVector2D* Placed = LaneKnots.Find(Knot);
+				const FAdapterNodeRecord& Record = NodeRecords[*NodeRecordIndices.Find(Knot)];
+				FinalNodePositions.Add(Knot, Placed != nullptr ? *Placed : Record.OriginalPosition);
+				PlannedNodeSizes.Add(Knot, Record.Size);
+			}
+		}
+	}
+	TSet<const UEdGraphNode*> MergeExecKnots;
+	for (const TPair<const UEdGraphNode*, UEdGraphPin*>& ExecKnot : AuthoredExecKnotReaders)
+	{
+		const FAdapterNodeRecord& Record = NodeRecords[*NodeRecordIndices.Find(ExecKnot.Key)];
+		const FVector2D* ReaderPosition = FinalNodePositions.Find(ExecKnot.Value->GetOwningNodeUnchecked());
+		const FAdapterPinRecord* ReaderPin = PinRecords.Find(ExecKnot.Value);
+		int32 Hops = 1;
+		for (const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(ExecKnot.Key); Knot != nullptr && Hops < 64; ++Hops)
+		{
+			const UEdGraphPin* Output = Knot->GetOutputPin();
+			Knot = Output != nullptr && Output->LinkedTo.Num() == 1 && Output->LinkedTo[0] != nullptr
+					 ? Cast<UK2Node_Knot>(Output->LinkedTo[0]->GetOwningNodeUnchecked())
+					 : nullptr;
+			if (Knot == nullptr) { break; }
+		}
+		FVector2D Start = ReaderPosition != nullptr && ReaderPin != nullptr
+							? *ReaderPosition + ReaderPin->Offset
+								  - FVector2D((RerouteKnotWidth + GridSize) * Hops, RerouteKnotHeight * 0.5)
+							: Record.OriginalPosition;
+		// Several exec wires from one node merging here: the knot sits just right of that node, on the
+		// reader's row clamped to the source pin rows, so they join there and one wire runs to the reader.
+		const UEdGraphPin* KnotInput = Cast<UK2Node_Knot>(ExecKnot.Key)->GetInputPin();
+		if (ReaderPosition != nullptr && KnotInput != nullptr && KnotInput->LinkedTo.Num() > 1)
+		{
+			bool bPlaced = true;
+			double Right = TNumericLimits<double>::Lowest();
+			double Top = TNumericLimits<double>::Max();
+			double Bottom = TNumericLimits<double>::Lowest();
+			for (const UEdGraphPin* Source : KnotInput->LinkedTo)
+			{
+				const FVector2D* SourcePosition =
+					Source != nullptr ? FinalNodePositions.Find(Source->GetOwningNodeUnchecked()) : nullptr;
+				const FAdapterPinRecord* SourcePin = Source != nullptr ? PinRecords.Find(Source) : nullptr;
+				if (SourcePosition == nullptr || SourcePin == nullptr
+					|| Source->GetOwningNodeUnchecked()->IsA<UK2Node_Knot>()
+					|| Source->GetOwningNodeUnchecked() != KnotInput->LinkedTo[0]->GetOwningNodeUnchecked())
+				{
+					bPlaced = false;
+					break;
+				}
+				const FVector2D Pin = *SourcePosition + SourcePin->Offset;
+				Right = FMath::Max(Right, Pin.X);
+				Top = FMath::Min(Top, Pin.Y);
+				Bottom = FMath::Max(Bottom, Pin.Y);
+			}
+			const double MergeX = FMath::CeilToDouble((Right + 2.0 * GridSize) / GridSize) * GridSize;
+			const double ReaderRow = Start.Y + RerouteKnotHeight * 0.5;
+			const FVector2D Merge(
+				MergeX, FMath::RoundToDouble(FMath::Clamp(ReaderRow, Top, Bottom) - RerouteKnotHeight * 0.5)
+			);
+			const FBox2D MergeBox(Merge, Merge + FVector2D(RerouteKnotWidth, RerouteKnotHeight));
+			bool bOnNode = false;
+			for (const TPair<UEdGraphNode*, FVector2D>& Planned : FinalNodePositions)
+			{
+				const FVector2D* Size = Planned.Key != nullptr ? PlannedNodeSizes.Find(Planned.Key) : nullptr;
+				if (Size == nullptr || Planned.Key->IsA<UK2Node_Knot>() || Planned.Key->IsA<UEdGraphNode_Comment>())
+				{
+					continue;
+				}
+				bOnNode |= MakeNodeBox(Planned.Value, *Size).Intersect(MergeBox);
+			}
+			if (bPlaced && !bOnNode && MergeX < Start.X)
+			{
+				Start = Merge;
+				MergeExecKnots.Add(ExecKnot.Key);
+			}
+		}
+		UEdGraphNode* KnotNode = Record.Node;
+		FinalNodePositions.Add(KnotNode, FVector2D(FMath::RoundToDouble(Start.X), FMath::RoundToDouble(Start.Y)));
+		PlannedNodeSizes.Add(KnotNode, Record.Size);
+	}
+	// Document (owner, 2026-12-01, "B"): a node whose exec outputs each end at a terminal node (no exec
+	// output, no wired data input), directly or through a reroute fed only by it, reads as a staircase:
+	// each reroute one cell out on its top pin's row, each terminal on that row in the first free spot
+	// from the left. Skipped when a placed box would land on another node.
+	if (!bPreserveHumanLayout && CVarExperimentTerminalStaircase.GetValueOnAnyThread() != 0)
+	{
+		struct FStaircaseGroup
+		{
+			UEdGraphNode* Reader = nullptr;
+			const UEdGraphPin* ReaderPin = nullptr;
+			UEdGraphNode* Knot = nullptr;
+			double Row = TNumericLimits<double>::Max();
+		};
+		const auto IsTerminal = [](const UEdGraphNode& Node, const UEdGraphNode& Source, const UEdGraphNode* Knot)
+		{
+			if (Node.IsA<UK2Node_Knot>() || Node.IsA<UEdGraphNode_Comment>()) { return false; }
+			for (const UEdGraphPin* Pin : Node.Pins)
+			{
+				if (Pin == nullptr || Pin->LinkedTo.IsEmpty()) { continue; }
+				if (Pin->Direction == EGPD_Output && IsExecutionPin(*Pin)) { return false; }
+				if (Pin->Direction != EGPD_Input) { continue; }
+				if (!IsExecutionPin(*Pin)) { return false; }
+				for (const UEdGraphPin* Linked : Pin->LinkedTo)
+				{
+					const UEdGraphNode* Owner = Linked != nullptr ? Linked->GetOwningNodeUnchecked() : nullptr;
+					if (Owner != &Source && (Knot == nullptr || Owner != Knot)) { return false; }
+				}
+			}
+			return true;
+		};
+		TArray<UEdGraphNode*> StaircaseSources;
+		for (const FAdapterNodeRecord& AdapterNode : NodeRecords)
+		{
+			if (!AdapterNode.Node->IsA<UK2Node_Knot>() && FinalNodePositions.Contains(AdapterNode.Node))
+			{
+				StaircaseSources.Add(AdapterNode.Node);
+			}
+		}
+		for (UEdGraphNode* Source : StaircaseSources)
+		{
+			const FVector2D SourcePosition = FinalNodePositions.FindChecked(Source);
+			TArray<FStaircaseGroup> Groups;
+			int32 Outputs = 0;
+			bool bFits = true;
+			for (const UEdGraphPin* Pin : Source->Pins)
+			{
+				if (Pin == nullptr || Pin->Direction != EGPD_Output || !IsExecutionPin(*Pin) || Pin->LinkedTo.IsEmpty())
+				{
+					continue;
+				}
+				++Outputs;
+				const FAdapterPinRecord* PinRecord = PinRecords.Find(Pin);
+				const UEdGraphPin* Next = Pin->LinkedTo.Num() == 1 ? Pin->LinkedTo[0] : nullptr;
+				UEdGraphNode* NextNode = Next != nullptr ? Next->GetOwningNodeUnchecked() : nullptr;
+				if (PinRecord == nullptr || NextNode == nullptr)
+				{
+					bFits = false;
+					break;
+				}
+				UEdGraphNode* Knot = nullptr;
+				if (UK2Node_Knot* AsKnot = Cast<UK2Node_Knot>(NextNode))
+				{
+					const UEdGraphPin* KnotOutput = AsKnot->GetOutputPin();
+					const bool bOwnKnot = AuthoredExecKnotReaders.Contains(AsKnot) && KnotOutput != nullptr
+									   && KnotOutput->LinkedTo.Num() == 1 && KnotOutput->LinkedTo[0] != nullptr
+									   && !KnotOutput->LinkedTo[0]->GetOwningNodeUnchecked()->IsA<UK2Node_Knot>()
+									   && !AsKnot->GetInputPin()->LinkedTo.ContainsByPredicate(
+										   [Source](const UEdGraphPin* Linked)
+										   { return Linked == nullptr || Linked->GetOwningNodeUnchecked() != Source; }
+									   );
+					if (!bOwnKnot)
+					{
+						bFits = false;
+						break;
+					}
+					Knot = AsKnot;
+					Next = KnotOutput->LinkedTo[0];
+					NextNode = Next->GetOwningNodeUnchecked();
+				}
+				if (!FinalNodePositions.Contains(NextNode) || !PinRecords.Contains(Next)
+					|| !IsTerminal(*NextNode, *Source, Knot))
+				{
+					bFits = false;
+					break;
+				}
+				FStaircaseGroup* Group = Groups.FindByPredicate([NextNode](const FStaircaseGroup& Candidate)
+																{ return Candidate.Reader == NextNode; });
+				if (Group == nullptr)
+				{
+					Group = &Groups.AddDefaulted_GetRef();
+					Group->Reader = NextNode;
+					Group->ReaderPin = Next;
+					Group->Knot = Knot;
+				}
+				else if (Group->Knot != Knot)
+				{
+					bFits = false;
+					break;
+				}
+				Group->Row = FMath::Min(Group->Row, SourcePosition.Y + PinRecord->Offset.Y);
+			}
+			if (!bFits || Outputs < 3 || Groups.Num() < 2) { continue; }
+			Groups.Sort([](const FStaircaseGroup& A, const FStaircaseGroup& B) { return A.Row < B.Row; });
+			const double SourceRight = SourcePosition.X + PlannedNodeSizes.FindChecked(Source).X;
+			const bool bAnyKnot =
+				Groups.ContainsByPredicate([](const FStaircaseGroup& Group) { return Group.Knot != nullptr; });
+			const double KnotX = FMath::RoundToDouble(SourceRight + LayoutCellSize - RerouteKnotWidth * 0.5);
+			const double FirstX = FMath::CeilToDouble((SourceRight + LayoutCellSize * (bAnyKnot ? 2.0 : 1.0)) / GridSize)
+								* GridSize;
+			const double StepGap = 3.0 * GridSize;
+			TMap<UEdGraphNode*, FVector2D> Placed;
+			TArray<FBox2D> ReaderBoxes;
+			for (const FStaircaseGroup& Group : Groups)
+			{
+				const FVector2D Size = PlannedNodeSizes.FindChecked(Group.Reader);
+				const double Y = FMath::RoundToDouble(Group.Row - PinRecords.FindChecked(Group.ReaderPin).Offset.Y);
+				double X = FirstX;
+				for (bool bMoved = true; bMoved;)
+				{
+					bMoved = false;
+					const FBox2D Box(FVector2D(X, Y), FVector2D(X, Y) + Size);
+					for (const FBox2D& Other : ReaderBoxes)
+					{
+						if (Box.Min.X < Other.Max.X + StepGap && Other.Min.X < Box.Max.X + StepGap
+							&& Box.Min.Y < Other.Max.Y + GridSize && Other.Min.Y < Box.Max.Y + GridSize)
+						{
+							X = FMath::CeilToDouble((Other.Max.X + StepGap) / GridSize) * GridSize;
+							bMoved = true;
+						}
+					}
+				}
+				ReaderBoxes.Add(FBox2D(FVector2D(X, Y), FVector2D(X, Y) + Size));
+				Placed.Add(Group.Reader, FVector2D(X, Y));
+				if (Group.Knot != nullptr)
+				{
+					Placed.Add(Group.Knot, FVector2D(KnotX, FMath::RoundToDouble(Group.Row - RerouteKnotHeight * 0.5)));
+				}
+			}
+			bool bBlocked = false;
+			for (const TPair<UEdGraphNode*, FVector2D>& Move : Placed)
+			{
+				const FBox2D Box = MakeNodeBox(Move.Value, PlannedNodeSizes.FindChecked(Move.Key));
+				for (const TPair<UEdGraphNode*, FVector2D>& Other : FinalNodePositions)
+				{
+					const FVector2D* OtherSize = Other.Key != nullptr ? PlannedNodeSizes.Find(Other.Key) : nullptr;
+					if (OtherSize == nullptr || Placed.Contains(Other.Key) || Other.Key->IsA<UEdGraphNode_Comment>())
+					{
+						continue;
+					}
+					bBlocked |= MakeNodeBox(Other.Value, *OtherSize).Intersect(Box);
+				}
+			}
+			if (bBlocked) { continue; }
+			for (const TPair<UEdGraphNode*, FVector2D>& Move : Placed)
+			{
+				FVector2D& Current = FinalNodePositions.FindChecked(Move.Key);
+				if (const int32* PlannedIndex = PlannedNodeIndices.Find(Move.Key))
+				{
+					PlannedNodes[*PlannedIndex].Position += Move.Value - Current;
+				}
+				Current = Move.Value;
+				if (Move.Key->IsA<UK2Node_Knot>()) { MergeExecKnots.Add(Move.Key); }
+			}
+			const FString SourcePrefix = FString::Printf(TEXT("E:%s/"), *NodeRecords[*NodeRecordIndices.Find(Source)].Key);
+			for (auto Route = ExecutionRouteWaypoints.CreateIterator(); Route; ++Route)
+			{
+				if (Route.Key().StartsWith(SourcePrefix)) { Route.RemoveCurrent(); }
+			}
+			for (const FAdapterEdgeRecord& Edge : EdgeRecords)
+			{
+				const UEdGraphNode* Owner = Edge.OutputPin->GetOwningNodeUnchecked();
+				if (Owner == Source || Placed.Contains(Owner)) { ExecutionRouteWaypoints.Remove(Edge.Key); }
+			}
+			Result.Diagnostics.Add(
+				FString::Printf(
+					TEXT("Staircase: '%s' places %d terminal node(s) on their pin rows."), *Source->GetName(), Groups.Num()
+				)
+			);
+		}
+	}
+	if (!bPreserveHumanLayout)
+	{
+		// Every other authored reroute: knots on their pin columns, the net on one lane.
+		TSet<const UEdGraphNode*> Excluded = AuthoredLaneKnots;
+		Excluded.Append(MergeExecKnots);
+		for (const UEdGraphNode* Knot : ValidatedGeneratedKnots)
+		{
+			Excluded.Add(Knot);
+		}
+		// A plain chain from a stacked input source stays where the core put it, in its reader's stack.
+		for (const FAdapterEdgeRecord& Edge : EdgeRecords)
+		{
+			const UEdGraphNode* Source = Edge.OutputPin->GetOwningNodeUnchecked();
+			const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Edge.InputPin->GetOwningNodeUnchecked());
+			if (Edge.bExecution || Source == nullptr || !IsStackedInputSource(*Source)) { continue; }
+			while (Knot != nullptr && !Excluded.Contains(Knot) && Knot->GetInputPin() != nullptr
+				   && Knot->GetInputPin()->LinkedTo.Num() == 1 && Knot->GetOutputPin() != nullptr
+				   && Knot->GetOutputPin()->LinkedTo.Num() == 1 && Knot->GetOutputPin()->LinkedTo[0] != nullptr)
+			{
+				Excluded.Add(Knot);
+				Knot = Cast<UK2Node_Knot>(Knot->GetOutputPin()->LinkedTo[0]->GetOwningNodeUnchecked());
+			}
+		}
+		const TMap<UEdGraphNode*, FVector2D> Columns =
+			BuildAuthoredRerouteColumnAlignments(NodeRecords, EdgeRecords, PinRecords, FinalNodePositions);
+		for (const TPair<UEdGraphNode*, FVector2D>& Alignment : Columns)
+		{
+			if (!Excluded.Contains(Alignment.Key)) { FinalNodePositions.FindChecked(Alignment.Key) = Alignment.Value; }
+		}
+		TMap<UEdGraphNode*, FBox2D> NetObstacles;
+		for (const TPair<UEdGraphNode*, FVector2D>& Planned : FinalNodePositions)
+		{
+			if (Planned.Key == nullptr || Planned.Key->IsA<UK2Node_Knot>()) { continue; }
+			NetObstacles.Add(Planned.Key, MakeNodeBox(Planned.Value, PlannedNodeSizes.FindChecked(Planned.Key)));
+		}
+		for (const FAdapterNodeRecord& Stationary : ReadabilityNodeRecords)
+		{
+			const FVector2D* Position = StationaryReadabilityPositions.Find(Stationary.Node);
+			if (Position == nullptr || Stationary.Node->IsA<UK2Node_Knot>() || NetObstacles.Contains(Stationary.Node))
+			{
+				continue;
+			}
+			NetObstacles.Add(Stationary.Node, MakeNodeBox(*Position, Stationary.Size));
+		}
+		const TArray<FKnotNetBand> NetBands = BuildCommentBands();
+		const TMap<UEdGraphNode*, FVector2D> NetKnots = PlaceAuthoredKnotNets(
+			EdgeRecords, PinRecords, FinalNodePositions, NetObstacles, Excluded, DocumentLanes, LayoutCellSize, false, NetBands
+		);
+		for (const TPair<UEdGraphNode*, FVector2D>& Placed : NetKnots)
+		{
+			FinalNodePositions.FindChecked(Placed.Key) =
+				FVector2D(FMath::RoundToDouble(Placed.Value.X), FMath::RoundToDouble(Placed.Value.Y));
+		}
+	}
+
+	// Reroutes are placed after the layout, so one can stretch its comment's box into another comment's
+	// box. When a horizontal line separates the two comments' members, everything from the lower box's
+	// top edge down moves down until the boxes are apart; otherwise the right box moves right.
+	if (!bPreserveHumanLayout && bFormatsWholeGraph)
+	{
+		TArray<const UEdGraphNode_Comment*> FrameComments;
+		for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+		{
+			if (const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Pointer.Get()))
+			{
+				FrameComments.Add(Comment);
+			}
+		}
+		FrameComments.Sort([&Graph](const UEdGraphNode_Comment& Left, const UEdGraphNode_Comment& Right)
+						   { return MakeStableNodeKey(Graph, Left) < MakeStableNodeKey(Graph, Right); });
+		// One group per comment, as the comment bounds below: a split piece is its own comment there.
+		const auto FrameKeyOf = [](const UEdGraphNode_Comment& Comment)
+		{ return Comment.NodeGuid.ToString(EGuidFormats::Digits); };
+		TArray<UEdGraphNode*> FrameNodes;
+		TMap<UEdGraphNode*, int32> FrameNodeIndices;
+		for (const TPair<UEdGraphNode*, FVector2D>& Planned : FinalNodePositions)
+		{
+			if (Planned.Key != nullptr && !Planned.Key->IsA<UEdGraphNode_Comment>()
+				&& PlannedNodeSizes.Contains(Planned.Key))
+			{
+				FrameNodeIndices.Add(Planned.Key, FrameNodes.Add(Planned.Key));
+			}
+		}
+		TArray<FString> FrameKeys;
+		TMap<FString, TArray<int32>> FrameMembers;
+		for (const UEdGraphNode_Comment* Comment : FrameComments)
+		{
+			const FString Key = FrameKeyOf(*Comment);
+			if (!FrameMembers.Contains(Key)) { FrameKeys.Add(Key); }
+			TArray<int32>& Members = FrameMembers.FindOrAdd(Key);
+			for (int32 NodeIndex = 0; NodeIndex < FrameNodes.Num(); ++NodeIndex)
+			{
+				const UEdGraphNode* Node = FrameNodes[NodeIndex];
+				if (!ValidatedGeneratedKnots.Contains(Node) && IsCommentMember(*Comment, *Node))
+				{
+					Members.AddUnique(NodeIndex);
+				}
+			}
+		}
+		// The comment split runs after this; a comment holding another comment does not split.
+		TSet<FString> UnsplitKeys;
+		for (const UEdGraphNode_Comment* Comment : FrameComments)
+		{
+			for (const UEdGraphNode_Comment* Other : FrameComments)
+			{
+				if (Other != Comment && IsCommentMember(*Comment, *Other)) { UnsplitKeys.Add(FrameKeyOf(*Comment)); }
+			}
+		}
+		TArray<bool> FrameCounted;
+		FrameCounted.Reserve(FrameNodes.Num());
+		for (const UEdGraphNode* Node : FrameNodes)
+		{
+			FrameCounted.Add(!ValidatedGeneratedKnots.Contains(Node));
+		}
+		TArray<int32> FrameBands;
+		FrameBands.Reserve(FrameNodes.Num());
+		for (UEdGraphNode* Node : FrameNodes)
+		{
+			const int32* PlannedIndex = PlannedNodeIndices.Find(Node);
+			FrameBands.Add(PlannedIndex != nullptr ? PlannedNodes[*PlannedIndex].ComponentIndex : INDEX_NONE);
+		}
+
+		constexpr int32 MaximumFrameShifts = 32;
+		for (int32 ShiftIndex = 0; ShiftIndex < MaximumFrameShifts; ++ShiftIndex)
+		{
+			TArray<FBox2D> FrameNodeBoxes;
+			FrameNodeBoxes.Reserve(FrameNodes.Num());
+			for (UEdGraphNode* Node : FrameNodes)
+			{
+				FrameNodeBoxes.Add(MakeNodeBox(FinalNodePositions.FindChecked(Node), PlannedNodeSizes.FindChecked(Node)));
+			}
+			TArray<TArray<int32>> FrameGroups;
+			TArray<FString> FrameGroupKeys;
+			for (const FString& Key : FrameKeys)
+			{
+				const TArray<int32>& Members = FrameMembers.FindChecked(Key);
+				const TArray<TArray<int32>> Slices = UnsplitKeys.Contains(Key) || Members.Num() < 2
+													   ? TArray<TArray<int32>>{ Members }
+													   : SplitCommentSlices(
+															 FrameNodeBoxes,
+															 FrameCounted,
+															 Members,
+															 static_cast<double>(Settings.K2CommentPadding),
+															 GridSize,
+															 2.0 * LayoutCellSize
+														 );
+
+				for (const TArray<int32>& Slice : Slices)
+				{
+					FrameGroups.Add(Slice);
+					FrameGroupKeys.Add(Key);
+				}
+			}
+			const TOptional<FCommentFrameShift> Shift = FindCommentFrameShift(
+				FrameNodeBoxes, FrameGroups, static_cast<double>(Settings.K2CommentPadding), GridSize, LayoutCellSize
+			);
+			if (!Shift.IsSet() || Shift->Delta <= 0.0)
+			{
+				// Side by side: the right comment and everything right of it in the same rows move right.
+				const TOptional<FCommentFrameSideShift> Side = FindCommentFrameSideShift(
+					FrameNodeBoxes, FrameBands, FrameGroups, static_cast<double>(Settings.K2CommentPadding), GridSize, LayoutCellSize
+				);
+				if (!Side.IsSet()) { break; }
+				const double Delta = Side->Delta;
+
+				Result.Diagnostics.Add(
+					FString::Printf(
+						TEXT("Comment frames: moved %d node(s) right by %.0f so comment group '%s' clears '%s'."),
+						Side->MovedNodes.Num(),
+						Delta,
+						*FrameGroupKeys[Side->PushedGroup],
+						*FrameGroupKeys[Side->KeptGroup]
+					)
+				);
+				const auto InRows = [&Side](const double Y) { return Y >= Side->BandTop && Y <= Side->BandBottom; };
+				TSet<const UEdGraphNode*> Moved;
+				for (const int32 NodeIndex : Side->MovedNodes)
+				{
+					UEdGraphNode* Node = FrameNodes[NodeIndex];
+					Moved.Add(Node);
+					FinalNodePositions.FindChecked(Node).X += Delta;
+				}
+				for (FPlannedAdapterNode& PlannedNode : PlannedNodes)
+				{
+					if (Moved.Contains(PlannedNode.Node)) { PlannedNode.Position.X += Delta; }
+				}
+				for (FRerouteLane& Lane : DocumentLanes)
+				{
+					if (!InRows(Lane.Y)) { continue; }
+					if (Lane.Left >= Side->Line) { Lane.Left += Delta; }
+					if (Lane.Right >= Side->Line) { Lane.Right += Delta; }
+				}
+				for (TPair<int32, FBox2D>& Bounds : ResolvedComponentBounds)
+				{
+					if (Bounds.Value.Max.Y < Side->BandTop || Bounds.Value.Min.Y > Side->BandBottom) { continue; }
+					if (Bounds.Value.Min.X >= Side->Line) { Bounds.Value.Min.X += Delta; }
+					if (Bounds.Value.Max.X >= Side->Line) { Bounds.Value.Max.X += Delta; }
+				}
+				TSet<FString> ShiftedSideRoutes;
+				for (const FAdapterEdgeRecord& Edge : EdgeRecords)
+				{
+					TArray<FVector2D>* Waypoints = ExecutionRouteWaypoints.Find(Edge.Key);
+					const int32* PlannedIndex = PlannedNodeIndices.Find(Edge.OutputPin->GetOwningNodeUnchecked());
+					if (Waypoints == nullptr || PlannedIndex == nullptr || ShiftedSideRoutes.Contains(Edge.Key))
+					{
+						continue;
+					}
+					ShiftedSideRoutes.Add(Edge.Key);
+					const double OffsetY = AnchorOffset.Y
+										 + ComponentVerticalShifts.FindRef(PlannedNodes[*PlannedIndex].ComponentIndex);
+					for (FVector2D& Waypoint : *Waypoints)
+					{
+						if (Waypoint.X + AnchorOffset.X >= Side->Line && InRows(Waypoint.Y + OffsetY))
+						{
+							Waypoint.X += Delta;
+						}
+					}
+				}
+				continue;
+			}
+			const double Line = Shift->Line;
+			const double Delta = Shift->Delta;
+			for (TPair<UEdGraphNode*, FVector2D>& Planned : FinalNodePositions)
+			{
+				if (Planned.Value.Y >= Line) { Planned.Value.Y += Delta; }
+			}
+			for (FPlannedAdapterNode& PlannedNode : PlannedNodes)
+			{
+				if (PlannedNode.Position.Y >= Line) { PlannedNode.Position.Y += Delta; }
+			}
+			for (FRerouteLane& Lane : DocumentLanes)
+			{
+				if (Lane.Y >= Line) { Lane.Y += Delta; }
+			}
+			for (TPair<int32, FBox2D>& Bounds : ResolvedComponentBounds)
+			{
+				if (Bounds.Value.Min.Y >= Line) { Bounds.Value.Min.Y += Delta; }
+				if (Bounds.Value.Max.Y >= Line) { Bounds.Value.Max.Y += Delta; }
+			}
+			TSet<FString> ShiftedRoutes;
+			for (const FAdapterEdgeRecord& Edge : EdgeRecords)
+			{
+				TArray<FVector2D>* Waypoints = ExecutionRouteWaypoints.Find(Edge.Key);
+				const int32* PlannedIndex = PlannedNodeIndices.Find(Edge.OutputPin->GetOwningNodeUnchecked());
+				if (Waypoints == nullptr || PlannedIndex == nullptr || ShiftedRoutes.Contains(Edge.Key)) { continue; }
+				ShiftedRoutes.Add(Edge.Key);
+				const double OffsetY = AnchorOffset.Y
+									 + ComponentVerticalShifts.FindRef(PlannedNodes[*PlannedIndex].ComponentIndex);
+				for (FVector2D& Waypoint : *Waypoints)
+				{
+					if (Waypoint.Y + OffsetY >= Line) { Waypoint.Y += Delta; }
+				}
+			}
 		}
 	}
 
@@ -5521,6 +7443,284 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			CandidateReadabilityPositions.Add(StationaryPosition.Key, StationaryPosition.Value);
 		}
 	}
+	// Tidy from Document: a pushed-apart subsection keeps its drawing whatever the later Document passes did,
+	// moved only by its block's shift (read from a planned member).
+	if (TidyPinnedPositions != nullptr && !TidyPinnedPositions->IsEmpty())
+	{
+		TMap<UEdGraphNode*, FVector2D> BlockShifts;
+		for (const FPlannedAdapterNode& PlannedNode : PlannedNodes)
+		{
+			const FVector2D* PinnedPosition = TidyPinnedPositions->Find(PlannedNode.Node);
+			if (PinnedPosition == nullptr) { continue; }
+			const FVector2D Shift(
+				ComponentHorizontalShifts.FindRef(PlannedNode.ComponentIndex),
+				ComponentVerticalShifts.FindRef(PlannedNode.ComponentIndex)
+			);
+			BlockShifts.Add(PlannedNode.Node, Shift);
+		}
+		for (const TPair<UEdGraphNode*, FVector2D>& Pin : *TidyPinnedPositions)
+		{
+			FVector2D* Final = FinalNodePositions.Find(Pin.Key);
+			if (Final == nullptr) { continue; }
+			const FVector2D* Shift = BlockShifts.Find(Pin.Key);
+			if (Shift == nullptr)
+			{
+				for (const UEdGraphPin* GraphPin : Pin.Key->Pins)
+				{
+					for (const UEdGraphPin* Linked : GraphPin != nullptr ? GraphPin->LinkedTo : TArray<UEdGraphPin*>())
+					{
+						if (Shift == nullptr && Linked != nullptr)
+						{
+							Shift = BlockShifts.Find(Linked->GetOwningNodeUnchecked());
+						}
+					}
+				}
+			}
+			*Final = Pin.Value + (Shift != nullptr ? *Shift : FVector2D::ZeroVector);
+		}
+		for (const FAdapterEdgeRecord& Edge : EdgeRecords)
+		{
+			if (TidyPinnedPositions->Contains(Edge.OutputPin->GetOwningNodeUnchecked())
+				|| TidyPinnedPositions->Contains(Edge.InputPin->GetOwningNodeUnchecked()))
+			{
+				ExecutionRouteWaypoints.Remove(Edge.Key);
+			}
+		}
+		CandidateReadabilityPositions = FinalNodePositions;
+		for (const TPair<UEdGraphNode*, FVector2D>& StationaryPosition : StationaryReadabilityPositions)
+		{
+			CandidateReadabilityPositions.FindOrAdd(StationaryPosition.Key, StationaryPosition.Value);
+		}
+	}
+	// Tidy from Document: a subsection whose authored drawing is no worse than its Document drawing on overlaps,
+	// backward exec wires, bent main wires and wires under nodes keeps its authored place. Plan again without it,
+	// before any edit, so press one draws what press two would draw.
+	if (bTidyFromDocument && !bTidyKeptDecided)
+	{
+		TMap<UEdGraphNode*, int32> SectionOf;
+		for (const FPlannedAdapterNode& PlannedNode : PlannedNodes)
+		{
+			if (!PlannedNode.Node->IsA<UK2Node_Knot>()) { SectionOf.Add(PlannedNode.Node, PlannedNode.ComponentIndex); }
+		}
+		for (const FAdapterNodeRecord& Record : NodeRecords)
+		{
+			if (!Record.Node->IsA<UK2Node_Knot>() || SectionOf.Contains(Record.Node)) { continue; }
+			TArray<const UEdGraphNode*> Pending{ Record.Node };
+			TSet<const UEdGraphNode*> Visited{ Record.Node };
+			int32 Section = INDEX_NONE;
+			bool bOneSection = true;
+			while (!Pending.IsEmpty() && bOneSection)
+			{
+				const UEdGraphNode* Current = Pending.Pop(EAllowShrinking::No);
+				for (const UEdGraphPin* Pin : Current->Pins)
+				{
+					for (const UEdGraphPin* Linked : Pin != nullptr ? Pin->LinkedTo : TArray<UEdGraphPin*>())
+					{
+						UEdGraphNode* Other = Linked != nullptr ? Linked->GetOwningNodeUnchecked() : nullptr;
+						if (Other == nullptr || Visited.Contains(Other)) { continue; }
+						Visited.Add(Other);
+						if (Other->IsA<UK2Node_Knot>())
+						{
+							Pending.Add(Other);
+							continue;
+						}
+						const int32* OtherSection = SectionOf.Find(Other);
+						bOneSection &= OtherSection != nullptr && (Section == INDEX_NONE || Section == *OtherSection);
+						if (OtherSection != nullptr) { Section = *OtherSection; }
+					}
+				}
+			}
+			if (bOneSection && Section != INDEX_NONE) { SectionOf.Add(Record.Node, Section); }
+		}
+		TMap<int32, TSet<UEdGraphNode*>> SectionNodes;
+		for (const TPair<UEdGraphNode*, int32>& Pair : SectionOf)
+		{
+			SectionNodes.FindOrAdd(Pair.Value).Add(Pair.Key);
+		}
+		TSet<UEdGraphNode*> Kept;
+		TMap<UEdGraphNode*, FVector2D> Pinned;
+		TArray<FString> SectionDiagnostics;
+		int32 KeptSections = 0;
+		int32 PushedSections = 0;
+		for (const TPair<int32, TSet<UEdGraphNode*>>& Section : SectionNodes)
+		{
+			TArray<FAdapterNodeRecord> SectionRecords;
+			for (const FAdapterNodeRecord& Record : NodeRecords)
+			{
+				if (Section.Value.Contains(Record.Node)) { SectionRecords.Add(Record); }
+			}
+			// Push apart: top to bottom, a node that overlaps an earlier one moves down just clear of it, on the
+			// grid. A kept section is judged and drawn in this pushed state, so press two finds it unchanged.
+			TMap<UEdGraphNode*, FVector2D> SectionPositions = OriginalNodePositions;
+			bool bPushed = false;
+			{
+				TArray<const FAdapterNodeRecord*> Order;
+				for (const FAdapterNodeRecord& Record : SectionRecords)
+				{
+					if (!Record.Node->IsA<UK2Node_Knot>()) { Order.Add(&Record); }
+				}
+				Order.Sort(
+					[](const FAdapterNodeRecord& A, const FAdapterNodeRecord& B)
+					{
+						if (A.OriginalPosition.Y != B.OriginalPosition.Y)
+						{
+							return A.OriginalPosition.Y < B.OriginalPosition.Y;
+						}
+						if (A.OriginalPosition.X != B.OriginalPosition.X)
+						{
+							return A.OriginalPosition.X < B.OriginalPosition.X;
+						}
+						return A.Key < B.Key;
+					}
+				);
+				TArray<FBox2D> PlacedBoxes;
+				for (const FAdapterNodeRecord* Record : Order)
+				{
+					FVector2D Position = Record->OriginalPosition;
+					for (bool bMoved = true; bMoved;)
+					{
+						bMoved = false;
+						const FBox2D Box = MakeNodeBox(Position, Record->Size);
+						for (const FBox2D& Other : PlacedBoxes)
+						{
+							if (HasPositiveAreaIntersection(Box, Other))
+							{
+								Position.Y = FMath::CeilToDouble((Other.Max.Y + GridSize) / GridSize) * GridSize;
+								bMoved = true;
+								break;
+							}
+						}
+					}
+					PlacedBoxes.Add(MakeNodeBox(Position, Record->Size));
+					if (!Position.Equals(Record->OriginalPosition))
+					{
+						SectionPositions.FindChecked(Record->Node) = Position;
+						bPushed = true;
+					}
+				}
+			}
+			TArray<FAdapterEdgeRecord> SectionEdges;
+			for (const FAdapterEdgeRecord& Edge : ReadabilityEdgeRecords)
+			{
+				if (Edge.OutputPin != nullptr && Edge.InputPin != nullptr
+					&& Section.Value.Contains(Edge.OutputPin->GetOwningNodeUnchecked())
+					&& Section.Value.Contains(Edge.InputPin->GetOwningNodeUnchecked()))
+				{
+					// Judged as plain wires: the reroutes this formatter generated on press one must not change the
+					// decision on press two.
+					FAdapterEdgeRecord& SectionEdge = SectionEdges.Add_GetRef(Edge);
+					SectionEdge.bExistingGeneratedRoute = false;
+					SectionEdge.ExistingGeneratedKnots.Reset();
+					SectionEdge.ExistingRouteWaypoints.Reset();
+				}
+			}
+			const FReadabilityMetrics Authored = MeasureReadability(
+				SectionRecords, SectionEdges, PinRecords, SectionPositions, Settings.K2RoutingPlanningWorkBudget, LayoutCellSize
+			);
+			const FReadabilityMetrics Planned = MeasureReadability(
+				SectionRecords, SectionEdges, PinRecords, CandidateReadabilityPositions, Settings.K2RoutingPlanningWorkBudget, LayoutCellSize
+			);
+			// Rebuild only when the Document drawing removes a defect and adds no crossing; otherwise keep.
+			const auto Defects = [](const FReadabilityMetrics& Metrics)
+			{
+				return Metrics.VisibleOverlapPairCount + Metrics.BackwardExecutionEdgeCount
+					 + Metrics.NonStraightPreferredExecutionEdgeCount + Metrics.WiresThroughNodes.Num();
+			};
+			const auto Crossings = [](const FReadabilityMetrics& Metrics)
+			{ return Metrics.ExecutionWireCrossingCount + Metrics.DataWireCrossingCount; };
+			const bool bMeasured = !Authored.bWorkBudgetExhausted && !Planned.bWorkBudgetExhausted;
+			const bool bRebuild = !bMeasured
+							   || (Defects(Planned) < Defects(Authored) && Crossings(Planned) <= Crossings(Authored));
+			SectionDiagnostics.Add(
+				FString::Printf(
+					TEXT(
+						"Tidy from Document: section %d (%d nodes) authored defects %d (overlap %d, backward %d, bent "
+						"%d, under %d) "
+						"crossings %d; document defects %d (overlap %d, backward %d, bent %d, under %d) crossings %d; "
+						"%s."
+					),
+					Section.Key,
+					Section.Value.Num(),
+					Defects(Authored),
+					Authored.VisibleOverlapPairCount,
+					Authored.BackwardExecutionEdgeCount,
+					Authored.NonStraightPreferredExecutionEdgeCount,
+					Authored.WiresThroughNodes.Num(),
+					Crossings(Authored),
+					Defects(Planned),
+					Planned.VisibleOverlapPairCount,
+					Planned.BackwardExecutionEdgeCount,
+					Planned.NonStraightPreferredExecutionEdgeCount,
+					Planned.WiresThroughNodes.Num(),
+					Crossings(Planned),
+					!bMeasured ? TEXT("rebuild (budget)")
+					: bRebuild ? TEXT("rebuild")
+							   : TEXT("keep")
+				)
+			);
+			// A kept subsection stays in scope as a pinned block: its drawing is fixed, the block may move.
+			if (!bRebuild)
+			{
+				for (UEdGraphNode* Node : Section.Value)
+				{
+					Pinned.Add(Node, SectionPositions.FindChecked(Node));
+				}
+				++(bPushed ? PushedSections : KeptSections);
+			}
+		}
+		if (!Kept.IsEmpty() || !Pinned.IsEmpty())
+		{
+			TSet<UEdGraphNode*> RemainingScope;
+			bool bAnyNodeLeft = false;
+			for (UEdGraphNode* Node : Scope)
+			{
+				if (Node == nullptr || Kept.Contains(Node)) { continue; }
+				if (const UEdGraphNode_Comment* Comment = Cast<UEdGraphNode_Comment>(Node))
+				{
+					bool bHasMember = false;
+					bool bAllKept = true;
+					for (UEdGraphNode* Member : Scope)
+					{
+						if (Member == nullptr || Member == Node || Member->IsA<UEdGraphNode_Comment>()
+							|| !IsCommentMember(*Comment, *Member))
+						{
+							continue;
+						}
+						bHasMember = true;
+						bAllKept &= Kept.Contains(Member);
+					}
+					if (bHasMember && bAllKept) { continue; }
+				}
+				else
+				{
+					bAnyNodeLeft = true;
+				}
+				RemainingScope.Add(Node);
+			}
+			const FString KeptDiagnostic = FString::Printf(
+				TEXT("Tidy from Document: kept %d and pushed apart %d of %d subsection(s) in their authored place."),
+				KeptSections,
+				PushedSections,
+				SectionNodes.Num()
+			);
+			if (!bAnyNodeLeft)
+			{
+				FK2FormatResult KeptResult;
+				KeptResult.Status = EK2FormatStatus::NoChanges;
+				KeptResult.Message = TEXT("Every subsection already meets the Tidy checks; no graph state was changed.");
+				KeptResult.Diagnostics.Add(KeptDiagnostic);
+				KeptResult.Diagnostics.Append(SectionDiagnostics);
+				return KeptResult;
+			}
+			FK2FormatResult Replanned = FormatInternal(
+				GraphEditor, Graph, Geometry, RemainingScope, bRouteWires, Settings, AbsorbedMembers, MembershipPass, &Pinned
+			);
+			Replanned.Diagnostics.Insert(SectionDiagnostics, 0);
+			Replanned.Diagnostics.Insert(KeptDiagnostic, 0);
+			return Replanned;
+		}
+		Result.Diagnostics.Append(SectionDiagnostics);
+	}
 	const FReadabilityMetrics OriginalReadability = MeasureReadability(
 		ReadabilityNodeRecords, ReadabilityEdgeRecords, PinRecords, OriginalNodePositions, Settings.K2RoutingPlanningWorkBudget, LayoutCellSize
 	);
@@ -5628,8 +7828,11 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 				ShouldReverseKnotTangent(InputNode, PinRecords, CandidateReadabilityPositions);
 			RerouteEdge.bExistingGeneratedRoute = Edge.bExistingGeneratedRoute;
 			// Input wires may cross nodes, so they get no new reroutes; their paths still reserve space.
+			// An authored lane chain was placed on its lane already; the router must not add to it.
 			RerouteEdge.bReservationOnly = !Scope.Contains(OutputNode) || !Scope.Contains(InputNode)
-										|| (!Edge.bExistingGeneratedRoute && IsInputWire(*Edge.OutputPin, *Edge.InputPin));
+										|| (!Edge.bExistingGeneratedRoute && IsInputWire(*Edge.OutputPin, *Edge.InputPin))
+										|| AuthoredLaneKnots.Contains(OutputNode)
+										|| AuthoredLaneKnots.Contains(InputNode);
 			if (Edge.bExistingGeneratedRoute)
 			{
 				RerouteEdge.PreferredWaypoints = !Edge.PlannedRouteWaypoints.IsEmpty() ? Edge.PlannedRouteWaypoints
@@ -5809,6 +8012,13 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		return RerouteSettings;
 	};
 
+	// Document has no fallback (Docs/FORMATTING_STYLES.md, Style 1): a comparison with the authored
+	// drawing is a report, never a veto. Tidy keeps the authored-graph gate and its fallback.
+	if (!bPreserveHumanLayout && !ReadabilityRegression.IsEmpty())
+	{
+		Result.Diagnostics.Add(FString::Printf(TEXT("Report: compared with the authored graph, %s."), *ReadabilityRegression));
+		ReadabilityRegression.Reset();
+	}
 	const FString PrimaryReadabilityRegression = ReadabilityRegression;
 	const bool bPrimaryLayoutRejected = !PrimaryReadabilityRegression.IsEmpty();
 	if (bPrimaryLayoutRejected)
@@ -5893,7 +8103,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			{
 				const UEdGraphNode* Candidate = CandidatePointer.Get();
 				if (Candidate != nullptr && !ValidatedGeneratedKnots.Contains(Candidate)
-					&& IsOriginalCommentMember(Graph, Geometry, *Comment, *Candidate))
+					&& IsCommentMember(*Comment, *Candidate))
 				{
 					Record.Members.Add(Candidate);
 				}
@@ -6152,7 +8362,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			{
 				for (UEdGraphNode* AffectedNode : AffectedNodes)
 				{
-					if (AffectedNode != nullptr && IsOriginalCommentMember(Graph, Geometry, *Comment, *AffectedNode))
+					if (AffectedNode != nullptr && IsCommentMember(*Comment, *AffectedNode))
 					{
 						bAffected = true;
 						break;
@@ -6256,6 +8466,130 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		ComputeCommentBounds(CommentIndex);
 	}
 
+	// Document (owner, 2026-11-29): a comment whose members end up in separate slices, with other
+	// nodes between them, becomes one comment per slice when that encloses fewer non-members.
+	struct FCommentSplit
+	{
+		UEdGraphNode_Comment* Source = nullptr;
+		TArray<UEdGraphNode*> Members;
+		FBox2D Bounds = FBox2D(EForceInit::ForceInit);
+		TArray<const UEdGraphNode*> NonMembers;
+		FName Name;
+	};
+	TArray<FCommentSplit> CommentSplits;
+	if (!bPreserveHumanLayout)
+	{
+
+		const auto PlannedBox = [&](const UEdGraphNode& Node)
+		{
+			const FVector2D* Position = FinalNodePositions.Find(&Node);
+			const FVector2D* Size = PlannedNodeSizes.Find(&Node);
+			return Position != nullptr && Size != nullptr ? MakeNodeBox(*Position, *Size)
+														  : ResolveCurrentNodeBounds(Node, Geometry);
+		};
+		const auto SnapBox = [GridSize](FBox2D Box)
+		{
+			Box.Min.X = FMath::FloorToDouble(Box.Min.X / GridSize) * GridSize;
+			Box.Min.Y = FMath::FloorToDouble(Box.Min.Y / GridSize) * GridSize;
+			Box.Max.X = FMath::CeilToDouble(Box.Max.X / GridSize) * GridSize;
+			Box.Max.Y = FMath::CeilToDouble(Box.Max.Y / GridSize) * GridSize;
+			return Box;
+		};
+		const auto CountEnclosed = [&](const FBox2D& Bounds, const TArray<UEdGraphNode*>& Members)
+		{
+			int32 Count = 0;
+			for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+			{
+				const UEdGraphNode* Candidate = Pointer.Get();
+				if (Candidate == nullptr || Candidate->IsA<UEdGraphNode_Comment>()
+					|| ValidatedGeneratedKnots.Contains(Candidate) || Members.Contains(Candidate))
+				{
+					continue;
+				}
+				Count += StrictlyContains(Bounds, PlannedBox(*Candidate)) ? 1 : 0;
+			}
+			return Count;
+		};
+		const double Padding = static_cast<double>(Settings.K2CommentPadding);
+		const double SliceGap = 2.0 * LayoutCellSize;
+		TArray<UEdGraphNode*> SplitNodes;
+		TArray<FBox2D> SplitBoxes;
+		TArray<bool> SplitCounted;
+		TMap<const UEdGraphNode*, int32> SplitIndices;
+		for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+		{
+			UEdGraphNode* Candidate = Pointer.Get();
+			if (Candidate == nullptr) { continue; }
+			SplitIndices.Add(Candidate, SplitNodes.Add(Candidate));
+			SplitBoxes.Add(PlannedBox(*Candidate));
+			SplitCounted.Add(!Candidate->IsA<UEdGraphNode_Comment>() && !ValidatedGeneratedKnots.Contains(Candidate));
+		}
+		for (FCommentRecord& Record : CommentRecords)
+		{
+			// A nested comment may split: its parent's bounds already cover every piece.
+			if (Record.Members.Num() < 2) { continue; }
+			const bool bSimple = !Record.Members.ContainsByPredicate(
+				[&FinalNodePositions, &SplitIndices](const UEdGraphNode* Member)
+				{
+					return Member->IsA<UEdGraphNode_Comment>() || !FinalNodePositions.Contains(Member)
+						|| !SplitIndices.Contains(Member);
+				}
+			);
+			if (!bSimple) { continue; }
+			TArray<int32> MemberIndices;
+			for (const UEdGraphNode* Member : Record.Members)
+			{
+				MemberIndices.Add(SplitIndices.FindChecked(Member));
+			}
+			const TArray<TArray<int32>> Slices =
+				SplitCommentSlices(SplitBoxes, SplitCounted, MemberIndices, Padding, GridSize, SliceGap);
+
+			if (Slices.Num() < 2) { continue; }
+			TArray<TArray<UEdGraphNode*>> Clusters;
+			for (const TArray<int32>& Slice : Slices)
+			{
+				TArray<UEdGraphNode*>& Cluster = Clusters.AddDefaulted_GetRef();
+				for (const int32 Index : Slice)
+				{
+					Cluster.Add(SplitNodes[Index]);
+				}
+			}
+			TArray<FBox2D> ClusterBounds;
+			int32 SplitEnclosed = 0;
+			for (const TArray<UEdGraphNode*>& Cluster : Clusters)
+			{
+				FBox2D Content(EForceInit::ForceInit);
+				for (const UEdGraphNode* Member : Cluster)
+				{
+					Content += PlannedBox(*Member);
+				}
+				ClusterBounds.Add(SnapBox(InflateBox(Content, Padding)));
+				SplitEnclosed += CountEnclosed(ClusterBounds.Last(), Cluster);
+			}
+			const int32 WholeEnclosed = CountEnclosed(SnapBox(Record.PlannedBounds), Record.Members);
+			if (SplitEnclosed >= WholeEnclosed) { continue; }
+			Result.Diagnostics.Add(
+				FString::Printf(
+					TEXT("Comment split: '%s' became %d comments, one per slice of its members (%d enclosed non-members -> %d)."),
+					*Record.Comment->GetName(),
+					Clusters.Num(),
+					WholeEnclosed,
+					SplitEnclosed
+				)
+			);
+			Record.Members = Clusters[0];
+			Record.PlannedBounds = ClusterBounds[0];
+			for (int32 Index = 1; Index < Clusters.Num(); ++Index)
+			{
+				FCommentSplit& Split = CommentSplits.Emplace_GetRef();
+				Split.Source = Record.Comment;
+				Split.Members = Clusters[Index];
+				Split.Bounds = ClusterBounds[Index];
+				Split.Name = MakeUniqueObjectName(&Graph, UEdGraphNode_Comment::StaticClass());
+			}
+		}
+	}
+
 	TArray<FCommentBoundsChange> CommentChanges;
 	for (const int32 CommentIndex : CommentApplicationOrder)
 	{
@@ -6271,15 +8605,156 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		if (bPositionChanged || bSizeChanged) { CommentChanges.Add({ Record.Comment, Record.PlannedBounds }); }
 	}
 
-	// A group comment's membership is geometric and Unreal refreshes it from containment. Reject a
-	// plan that would silently capture unrelated nodes or manufacture a new non-nested comment
-	// overlap. This is evaluated before the transaction, so unsafe comment layouts are atomic no-ops.
-	for (const FCommentRecord& Record : CommentRecords)
+	// C1 is a layout constraint, met or reported (Docs/FORMATTING_STYLES.md). Membership is the graph
+	// as it is (owner, 2026-11-29), so a node this format leaves inside a comment is a member on the
+	// next press. The comment is drawn around it now, as that press would draw it, and press one
+	// reports it.
+	const auto FinalBounds = [&](const UEdGraphNode& Node)
+	{
+		if (const UEdGraphNode_Comment* NodeComment = Cast<UEdGraphNode_Comment>(&Node))
+		{
+			if (const int32* Index = CommentRecordIndices.Find(NodeComment))
+			{
+				return CommentRecords[*Index].PlannedBounds;
+			}
+		}
+		const FVector2D* Position = FinalNodePositions.Find(&Node);
+		const FVector2D* Size = PlannedNodeSizes.Find(&Node);
+		return Position != nullptr && Size != nullptr ? MakeNodeBox(*Position, *Size)
+													  : ResolveCurrentNodeBounds(Node, Geometry);
+	};
+	const auto SnapToGrid = [GridSize](FBox2D Box)
+	{
+		Box.Min.X = FMath::FloorToDouble(Box.Min.X / GridSize) * GridSize;
+		Box.Min.Y = FMath::FloorToDouble(Box.Min.Y / GridSize) * GridSize;
+		Box.Max.X = FMath::CeilToDouble(Box.Max.X / GridSize) * GridSize;
+		Box.Max.Y = FMath::CeilToDouble(Box.Max.Y / GridSize) * GridSize;
+		return Box;
+	};
+	const double CommentPadding = static_cast<double>(Settings.K2CommentPadding);
+	const auto AbsorbEnclosed = [&](const UEdGraphNode* Self,
+									const TArray<UEdGraphNode*>& Members,
+									FBox2D& Bounds,
+									TArray<const UEdGraphNode*>& NonMembers)
+	{
+		for (bool bGrew = true; bGrew;)
+		{
+			bGrew = false;
+			for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+			{
+				const UEdGraphNode* Candidate = Pointer.Get();
+				if (Candidate == nullptr || Candidate == Self || Members.Contains(Candidate)
+					|| NonMembers.Contains(Candidate) || ValidatedGeneratedKnots.Contains(Candidate))
+				{
+					continue;
+				}
+				const FBox2D CandidateBounds = FinalBounds(*Candidate);
+				if (!StrictlyContains(Bounds, CandidateBounds)) { continue; }
+				NonMembers.Add(Candidate);
+				const FBox2D Grown = SnapToGrid(Bounds + InflateBox(CandidateBounds, CommentPadding));
+				bGrew |= !(Grown == Bounds);
+				Bounds = Grown;
+			}
+		}
+	};
+	for (FCommentRecord& Record : CommentRecords)
+	{
+		AbsorbEnclosed(Record.Comment, Record.Members, Record.PlannedBounds, Record.NonMembers);
+	}
+	for (FCommentSplit& Split : CommentSplits)
+	{
+		AbsorbEnclosed(nullptr, Split.Members, Split.Bounds, Split.NonMembers);
+	}
+	// The next press reads every absorbed node as a member and plans with it. Plan again with that
+	// membership now, before any edit, so press one draws what press two would draw.
+	constexpr int32 MaximumMembershipPasses = 4;
+	if (MembershipPass < MaximumMembershipPasses)
+	{
+		FAbsorbedCommentMembers NextAbsorbed = AbsorbedMembers;
+		bool bAbsorbedNew = false;
+		const auto AddAbsorbed = [&](const UEdGraphNode* Comment, const TArray<const UEdGraphNode*>& NonMembers)
+		{
+			for (const UEdGraphNode* NonMember : NonMembers)
+			{
+				bool bAlreadyAbsorbed = false;
+				NextAbsorbed.FindOrAdd(Comment).Add(NonMember, &bAlreadyAbsorbed);
+				bAbsorbedNew |= !bAlreadyAbsorbed;
+			}
+		};
+		for (const FCommentRecord& Record : CommentRecords)
+		{
+			AddAbsorbed(Record.Comment, Record.NonMembers);
+		}
+		for (const FCommentSplit& Split : CommentSplits)
+		{
+			AddAbsorbed(Split.Source, Split.NonMembers);
+		}
+		if (bAbsorbedNew)
+		{
+			return FormatInternal(
+				GraphEditor, Graph, Geometry, Scope, bRouteWires, Settings, NextAbsorbed, MembershipPass + 1, TidyPinnedPositions
+			);
+		}
+	}
+	{
+		TArray<FString> GrowthDiagnostics;
+		for (const TPair<const UEdGraphNode*, TSet<const UEdGraphNode*>>& Absorbed : AbsorbedMembers)
+		{
+			for (const UEdGraphNode* Node : Absorbed.Value)
+			{
+				GrowthDiagnostics.Add(
+					FString::Printf(
+						TEXT("Comment growth: comment '%s' now encloses '%s', which was outside it before this format."),
+						*Absorbed.Key->GetName(),
+						*Node->GetName()
+					)
+				);
+			}
+		}
+		GrowthDiagnostics.Sort();
+		Result.Diagnostics.Append(GrowthDiagnostics);
+	}
+	CommentChanges.Reset();
+	for (const int32 CommentIndex : CommentApplicationOrder)
+	{
+		const FCommentRecord& Record = CommentRecords[CommentIndex];
+		const FIntRect Current(
+			Record.Comment->NodePosX,
+			Record.Comment->NodePosY,
+			Record.Comment->NodePosX + Record.Comment->NodeWidth,
+			Record.Comment->NodePosY + Record.Comment->NodeHeight
+		);
+		const FIntRect Planned(
+			FMath::RoundToInt(Record.PlannedBounds.Min.X),
+			FMath::RoundToInt(Record.PlannedBounds.Min.Y),
+			FMath::RoundToInt(Record.PlannedBounds.Max.X),
+			FMath::RoundToInt(Record.PlannedBounds.Max.Y)
+		);
+		if (Current != Planned) { CommentChanges.Add({ Record.Comment, Record.PlannedBounds }); }
+	}
+	const auto WasAbsorbed = [&AbsorbedMembers](const UEdGraphNode* Comment, const UEdGraphNode* Node)
+	{
+		const TSet<const UEdGraphNode*>* Absorbed = AbsorbedMembers.Find(Comment);
+		return Absorbed != nullptr && Absorbed->Contains(Node);
+	};
+	for (FCommentRecord& Record : CommentRecords)
 	{
 		TSet<const UEdGraphNode*> OriginalMembers;
 		for (UEdGraphNode* Member : Record.Members)
 		{
 			OriginalMembers.Add(Member);
+		}
+		for (const UEdGraphNode* NonMember : Record.NonMembers)
+		{
+			OriginalMembers.Add(NonMember);
+			if (WasAbsorbed(Record.Comment, NonMember)) { continue; }
+			Result.Diagnostics.Add(
+				FString::Printf(
+					TEXT("C1: comment '%s' encloses non-member '%s'; a later format reads it as a member."),
+					*Record.Comment->GetName(),
+					*NonMember->GetName()
+				)
+			);
 		}
 		for (const TObjectPtr<UEdGraphNode>& GraphNodePointer : Graph.Nodes)
 		{
@@ -6289,52 +8764,38 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			{
 				continue;
 			}
-
-			FBox2D CandidateBounds = ResolveCurrentNodeBounds(*Candidate, Geometry);
-			if (const FVector2D* Position = FinalNodePositions.Find(Candidate))
-			{
-				if (const FVector2D* Size = PlannedNodeSizes.Find(Candidate))
-				{
-					CandidateBounds = MakeNodeBox(*Position, *Size);
-				}
-			}
-			if (const UEdGraphNode_Comment* CandidateComment = Cast<UEdGraphNode_Comment>(Candidate))
-			{
-				if (const int32* CandidateIndex = CommentRecordIndices.Find(CandidateComment))
-				{
-					CandidateBounds = CommentRecords[*CandidateIndex].PlannedBounds;
-				}
-			}
-
-			const FBox2D OriginalCandidateBounds = ResolveCurrentNodeBounds(*Candidate, Geometry);
-			const bool bNewCapture = StrictlyContains(Record.PlannedBounds, CandidateBounds)
-								  && !StrictlyContains(Record.OriginalBounds, OriginalCandidateBounds);
-			if (bNewCapture)
-			{
-				Result.Status = EK2FormatStatus::LayoutFailed;
-				Result.Message = FString::Printf(
-					TEXT("Formatting '%s' would capture unrelated node '%s'; no graph state was changed."),
-					*Record.Comment->GetName(),
-					*Candidate->GetName()
-				);
-				return Result;
-			}
+			const FBox2D CandidateBounds = FinalBounds(*Candidate);
 
 			const UEdGraphNode_Comment* OtherComment = Cast<UEdGraphNode_Comment>(Candidate);
 			if (OtherComment == nullptr) { continue; }
-			const bool bPlannedNested = StrictlyContains(Record.PlannedBounds, CandidateBounds)
-									 || StrictlyContains(CandidateBounds, Record.PlannedBounds);
-			const bool bOriginallyOverlapped = Record.OriginalBounds.Intersect(OriginalCandidateBounds);
-			if (Record.PlannedBounds.Intersect(CandidateBounds) && !bPlannedNested && !bOriginallyOverlapped)
+			const bool bPlannedNested = StrictlyContains(CandidateBounds, Record.PlannedBounds);
+			const bool bReportedByOther = CommentRecordIndices.Contains(OtherComment)
+									   && OtherComment->GetName() < Record.Comment->GetName();
+			if (Record.PlannedBounds.Intersect(CandidateBounds) && !bPlannedNested && !bReportedByOther)
 			{
-				Result.Status = EK2FormatStatus::LayoutFailed;
-				Result.Message = FString::Printf(
-					TEXT("Formatting '%s' would create an ambiguous overlap with comment '%s'; no graph state was changed."),
-					*Record.Comment->GetName(),
-					*OtherComment->GetName()
+				Result.Diagnostics.Add(
+					FString::Printf(
+						TEXT("C1: comment '%s' partly overlaps comment '%s'."),
+						*Record.Comment->GetName(),
+						*OtherComment->GetName()
+					)
 				);
-				return Result;
 			}
+		}
+	}
+
+	for (const FCommentSplit& Split : CommentSplits)
+	{
+		for (const UEdGraphNode* NonMember : Split.NonMembers)
+		{
+			if (WasAbsorbed(Split.Source, NonMember)) { continue; }
+			Result.Diagnostics.Add(
+				FString::Printf(
+					TEXT("C1: comment '%s' encloses non-member '%s'; a later format reads it as a member."),
+					*Split.Name.ToString(),
+					*NonMember->GetName()
+				)
+			);
 		}
 	}
 
@@ -6347,7 +8808,120 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	{
 		const FReadabilityMetrics PreRoutingReadability = CandidateReadability;
 		const FPhysicalWireNodeMetrics PreRoutingPhysicalWireNodes = CandidatePhysicalWireNodes;
-		ReroutePlan = FK2RerouteRouter::Plan(RerouteEdges, RerouteObstacles, Scope, MakeRerouteSettings(), GridSize);
+		const FRerouteSettings LaneSettings = MakeRerouteSettings();
+		TArray<FPlannedReroute> LaneRoutes;
+		if (!bPreserveHumanLayout)
+		{
+			// Owner reroute rules (Docs/FORMATTING_STYLES.md): a forward wire whose drawn path passes
+			// under a node goes onto a lane instead. The router keeps the wires this leaves.
+			TMap<UEdGraphNode*, FBox2D> LaneObstacles;
+			for (const TPair<UEdGraphNode*, FVector2D>& Planned : CandidateReadabilityPositions)
+			{
+				UEdGraphNode* Node = Planned.Key;
+				if (Node == nullptr || Node->IsA<UK2Node_Knot>() || Node->IsA<UEdGraphNode_Comment>()) { continue; }
+				const FVector2D* Size = PlannedNodeSizes.Find(Node);
+				LaneObstacles.Add(
+					Node, Size != nullptr ? MakeNodeBox(Planned.Value, *Size) : ResolveCurrentNodeBounds(*Node, Geometry)
+				);
+			}
+			TArray<int32> LaneOrder;
+			for (int32 Index = 0; Index < RerouteEdges.Num(); ++Index)
+			{
+				LaneOrder.Add(Index);
+			}
+			LaneOrder.Sort(
+				[&RerouteEdges](const int32 A, const int32 B)
+				{
+					const FRerouteEdge& Left = RerouteEdges[A];
+					const FRerouteEdge& Right = RerouteEdges[B];
+					if (Left.bExecution != Right.bExecution) { return Left.bExecution; }
+					return Left.StableKey < Right.StableKey;
+				}
+			);
+			// A lane an earlier format placed stays occupied, so a second format picks the same lanes.
+			for (const FRerouteEdge& Edge : RerouteEdges)
+			{
+				if (!Edge.bExistingGeneratedRoute || Edge.PreferredWaypoints.IsEmpty()) { continue; }
+				const double LaneY = Edge.PreferredWaypoints[0].Y;
+				const bool bOneRow = Algo::AllOf(
+					Edge.PreferredWaypoints,
+					[LaneY](const FVector2D& Waypoint) { return FMath::IsNearlyEqual(Waypoint.Y, LaneY); }
+				);
+				if (!bOneRow) { continue; }
+				double Left = FMath::Min(Edge.OutputAnchor.X, Edge.InputAnchor.X);
+				double Right = FMath::Max(Edge.OutputAnchor.X, Edge.InputAnchor.X);
+				for (const FVector2D& Waypoint : Edge.PreferredWaypoints)
+				{
+					Left = FMath::Min(Left, Waypoint.X - RerouteKnotWidth * 0.5);
+					Right = FMath::Max(Right, Waypoint.X + RerouteKnotWidth * 0.5);
+				}
+				DocumentLanes.Add(FRerouteLane{ LaneY, Left, Right });
+			}
+			for (const int32 Index : LaneOrder)
+			{
+				FRerouteEdge& Edge = RerouteEdges[Index];
+				if (Edge.bReservationOnly || Edge.bExistingGeneratedRoute || Edge.OutputPin == nullptr
+					|| Edge.InputPin == nullptr || (!Edge.bExecution && !LaneSettings.bRouteDataWires)
+					|| Edge.InputPin->LinkedTo.Num() != 1)
+				{
+					continue;
+				}
+				UEdGraphNode* OutputNode = Edge.OutputPin->GetOwningNodeUnchecked();
+				UEdGraphNode* InputNode = Edge.InputPin->GetOwningNodeUnchecked();
+				if (OutputNode->IsA<UK2Node_Knot>() || InputNode->IsA<UK2Node_Knot>()
+					|| Edge.InputAnchor.X < Edge.OutputAnchor.X + 2.0 * LayoutCellSize)
+				{
+					continue;
+				}
+				const TArray<FVector2D> Direct =
+					FK2RerouteRouter::BuildRenderedPolyline(TArray<FVector2D>{ Edge.OutputAnchor, Edge.InputAnchor });
+				bool bUnderNode = false;
+				for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : LaneObstacles)
+				{
+					if (Obstacle.Key == OutputNode || Obstacle.Key == InputNode) { continue; }
+					for (int32 Point = 1; Point < Direct.Num() && !bUnderNode; ++Point)
+					{
+						bUnderNode = SegmentIntersectsBoxInterior(Direct[Point - 1], Direct[Point], Obstacle.Value);
+					}
+					if (bUnderNode) { break; }
+				}
+
+				if (!bUnderNode) { continue; }
+				FLaneRequest Request;
+				Request.Key = Edge.StableKey;
+				Request.Source = Edge.OutputAnchor;
+				Request.Target = Edge.InputAnchor;
+				Request.SourceNode = OutputNode;
+				Request.TargetNode = InputNode;
+				Request.bAbove = Edge.InputPin->PinName == UEdGraphSchema_K2::PN_Self;
+				bool bClear = false;
+				TArray<FVector2D> Centres = PlanRerouteLane(
+					Request,
+					LaneObstacles,
+					DocumentLanes,
+					LayoutCellSize,
+					GridSize,
+					Style.bColumnReroutes,
+					LaneSettings.MaxKnotsPerWire,
+					false,
+					bClear
+				);
+
+				if (Centres.IsEmpty()) { continue; }
+				FPlannedReroute& Planned = LaneRoutes.AddDefaulted_GetRef();
+				Planned.Edge = Edge;
+				Planned.Waypoints = Centres;
+				Planned.OutputNode = OutputNode;
+				Planned.InputNode = InputNode;
+				Planned.OutputPinId = Edge.OutputPin->PinId;
+				Planned.InputPinId = Edge.InputPin->PinId;
+				// The router reserves the lane and leaves this wire alone.
+				Edge.bExistingGeneratedRoute = true;
+				Edge.PreferredWaypoints = MoveTemp(Centres);
+			}
+		}
+		ReroutePlan = FK2RerouteRouter::Plan(RerouteEdges, RerouteObstacles, Scope, LaneSettings, GridSize);
+		ReroutePlan.Routes.Append(MoveTemp(LaneRoutes));
 		for (const FPlannedReroute& PlannedRoute : ReroutePlan.Routes)
 		{
 			FAdapterEdgeRecord* ReadabilityEdge =
@@ -6375,6 +8949,13 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			!PhysicalRegression.IsEmpty())
 		{
 			ReadabilityRegression = PhysicalRegression;
+		}
+		if (!bPreserveHumanLayout && !ReadabilityRegression.IsEmpty())
+		{
+			Result.Diagnostics.Add(
+				FString::Printf(TEXT("Report: compared with the authored graph, the routed layout %s."), *ReadabilityRegression)
+			);
+			ReadabilityRegression.Reset();
 		}
 		if (!ReadabilityRegression.IsEmpty())
 		{
@@ -6427,6 +9008,18 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	// Rolling back is only safe when this is the outermost transaction; applying a nested one
 	// would also revert the caller's earlier edits.
 	const bool bOwnsOutermostTransaction = GEditor != nullptr && !GEditor->IsTransactionActive();
+	if (bRouteWires && !bOwnsOutermostTransaction)
+	{
+		// H3: only reroute installation can fail fatally, and inside a caller's transaction that failure
+		// could not be rolled back alone. Refuse before editing anything.
+		Result.Status = EK2FormatStatus::LayoutFailed;
+		Result.Message = TEXT(
+			"Format with wire routing was refused because it was called inside another transaction, where a "
+			"routing failure could not be rolled back on its own. Nothing was changed."
+		);
+		if (GraphEditor != nullptr) { RestoreSelection(*GraphEditor, OriginalSelection); }
+		return Result;
+	}
 	TOptional<FScopedTransaction> Transaction;
 	Transaction.Emplace(TransactionDescription);
 	Graph.Modify(false);
@@ -6446,6 +9039,52 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			static_cast<float>(Change.Bounds.Max.Y)
 		));
 	}
+	TSet<UEdGraphNode_Comment*> SplitSources;
+	for (const FCommentSplit& Split : CommentSplits)
+	{
+		UEdGraphNode_Comment* const Source = Split.Source;
+		if (!SplitSources.Contains(Source))
+		{
+			SplitSources.Add(Source);
+			Source->ClearNodesUnderComment();
+			for (UEdGraphNode* Member : CommentRecords[CommentRecordIndices.FindChecked(Source)].Members)
+			{
+				Source->AddNodeUnderComment(Member);
+			}
+		}
+		EObjectFlags ObjectFlags = RF_Transactional;
+		if (Graph.HasAnyFlags(RF_Transient)) { ObjectFlags |= RF_Transient; }
+		UEdGraphNode_Comment* Piece = NewObject<UEdGraphNode_Comment>(&Graph, Split.Name, ObjectFlags);
+		Graph.Nodes.Add(Piece);
+		Piece->CreateNewGuid();
+		Piece->PostPlacedNewNode();
+		Piece->AllocateDefaultPins();
+		Piece->NodeComment = Source->NodeComment;
+		Piece->CommentColor = Source->CommentColor;
+		Piece->FontSize = Source->FontSize;
+		Piece->bCommentBubbleVisible_InDetailsPanel = Source->bCommentBubbleVisible_InDetailsPanel;
+		Piece->bColorCommentBubble = Source->bColorCommentBubble;
+		Piece->bCommentBubbleVisible = Source->bCommentBubbleVisible;
+		Piece->bCommentBubblePinned = Source->bCommentBubblePinned;
+		Piece->MoveMode = Source->MoveMode;
+		Piece->CommentDepth = Source->CommentDepth;
+		Piece->SetBounds(FSlateRect(
+			static_cast<float>(Split.Bounds.Min.X),
+			static_cast<float>(Split.Bounds.Min.Y),
+			static_cast<float>(Split.Bounds.Max.X),
+			static_cast<float>(Split.Bounds.Max.Y)
+		));
+		for (UEdGraphNode* Member : Split.Members)
+		{
+			Piece->AddNodeUnderComment(Member);
+		}
+		if (GraphPackage != nullptr)
+		{
+			FMetaData& MetaData = GraphPackage->GetMetaData();
+			MetaData.SetValue(Piece, CommentSplitOfMetadataKey, *Source->NodeGuid.ToString(EGuidFormats::Digits));
+		}
+	}
+	Result.CreatedCommentCount = CommentSplits.Num();
 
 	FRerouteResult RerouteResult;
 	if (bRouteWires)
@@ -6469,6 +9108,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		Result.Status = EK2FormatStatus::LayoutFailed;
 		Result.RoutedWireCount = 0;
 		Result.CreatedKnotCount = 0;
+		Result.CreatedCommentCount = 0;
 		Result.Message =
 			bRolledBack
 				? TEXT("A reroute boundary failed and its original direct link could not be restored; the whole format was rolled back.")
@@ -6501,6 +9141,18 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		return Result;
 	}
 
+	for (const FCommentRecord& Record : CommentRecords)
+	{
+		UPackage* const CommentPackage = Record.Comment->GetOutermost();
+		if (CommentPackage == nullptr) { continue; }
+		// Retired stored non-member sets (written before 2026-11-29) no longer apply.
+		FMetaData& MetaData = CommentPackage->GetMetaData();
+		if (MetaData.HasValue(Record.Comment, CommentNonMembersMetadataKey))
+		{
+			MetaData.RemoveValue(Record.Comment, CommentNonMembersMetadataKey);
+		}
+	}
+
 	if (UBlueprint* Blueprint = FBlueprintEditorUtils::FindBlueprintForGraph(&Graph))
 	{
 		FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
@@ -6513,12 +9165,12 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	if (GraphEditor != nullptr) { RestoreSelection(*GraphEditor, OriginalSelection); }
 	if (RerouteResult.HasFatalError())
 	{
-		// Nested inside a caller's transaction (or no transaction system): rolling back here would
-		// revert the caller's work too, so the caller's single Undo remains the recovery path.
+		// Reached only when the transaction system did not record this format (nested routed formats
+		// are refused before editing), so there is nothing to roll back automatically.
 		Result.Status = EK2FormatStatus::LayoutFailed;
 		Result.Message = TEXT(
-			"A reroute boundary failed and its original direct link could not be restored. "
-			"The format ran inside another transaction and was not rolled back; undo it immediately."
+			"A reroute boundary failed and its original direct link could not be restored, and no transaction "
+			"was recorded to roll back. Check the graph and use Undo if available."
 		);
 		return Result;
 	}

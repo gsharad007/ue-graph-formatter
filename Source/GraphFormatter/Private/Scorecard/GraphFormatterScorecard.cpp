@@ -25,6 +25,7 @@
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/K2ExecutionSpine.h"
 #include "K2/K2GraphFormatter.h"
 #include "K2/K2InputWire.h"
 #include "K2/K2RerouteRouter.h"
@@ -147,20 +148,7 @@ FVector2D ResolvePinAnchor(const UEdGraphPin& Pin)
 
 [[nodiscard]]
 bool IsPreferredExecutionPin(const UEdGraphPin& Pin)
-{
-	if (!IsExecutionPin(Pin) || Pin.LinkedTo.IsEmpty()) { return false; }
-	const UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
-	if (Node == nullptr) { return false; }
-	for (const UEdGraphPin* Candidate : Node->Pins)
-	{
-		if (Candidate != nullptr && Candidate->Direction == Pin.Direction && IsExecutionPin(*Candidate)
-			&& !Candidate->LinkedTo.IsEmpty())
-		{
-			return Candidate == &Pin;
-		}
-	}
-	return false;
-}
+{ return K2::IsSpineExecutionPin(Pin); }
 
 [[nodiscard]]
 bool TryAverageLinkedAnchor(const UEdGraphPin& Pin, FVector2D& OutAverage)
@@ -507,6 +495,7 @@ void RunScorecard(const TArray<FString>& Arguments)
 	FString ModeValue = TEXT("canonical");
 	int32 Limit = 0;
 	int32 RouteOverride = -1;
+	int32 RoutingBudget = 1000000;
 	FParse::Value(*Line, TEXT("Out="), OutDirectory, false);
 	FParse::Value(*Line, TEXT("Paths="), PathsValue, false);
 	FParse::Value(*Line, TEXT("Assets="), AssetsValue, false);
@@ -514,6 +503,7 @@ void RunScorecard(const TArray<FString>& Arguments)
 	FParse::Value(*Line, TEXT("Rules="), RulesValue, false);
 	FParse::Value(*Line, TEXT("Limit="), Limit);
 	FParse::Value(*Line, TEXT("Route="), RouteOverride);
+	FParse::Value(*Line, TEXT("RoutingBudget="), RoutingBudget);
 	FParse::Value(*Line, TEXT("Geometry="), GeometryValue);
 	FParse::Value(*Line, TEXT("Mode="), ModeValue);
 	const bool bPreserveMode = ModeValue == TEXT("preserve");
@@ -604,7 +594,7 @@ void RunScorecard(const TArray<FString>& Arguments)
 										   : EGraphFormatterK2LayoutMode::FullReflow;
 	Settings->K2LayoutCellSize = 128;
 	Settings->K2OrderingSweeps = 8;
-	Settings->K2RoutingPlanningWorkBudget = 1000000;
+	Settings->K2RoutingPlanningWorkBudget = FMath::Clamp(RoutingBudget, 1000, 100000000);
 	Settings->K2HorizontalSpacing = 160;
 	Settings->K2VerticalSpacing = 96;
 	Settings->K2BranchSpacing = 96;
@@ -693,8 +683,10 @@ void RunScorecard(const TArray<FString>& Arguments)
 				TEXT("benchmark_before"), MetricsToJson(Benchmark::MeasureGraphQuality(*Graph, Geometry, Baseline, 16.0))
 			);
 
+			const double FormatStart = FPlatformTime::Seconds();
 			const K2::FK2FormatResult First =
 				K2::FK2GraphFormatter::Format(*Graph, Geometry, Scope, bRouteWires, *Settings);
+			Record->SetNumberField(TEXT("format_seconds"), FPlatformTime::Seconds() - FormatStart);
 			Record->SetObjectField(TEXT("result"), ResultToJson(First));
 			Record->SetObjectField(TEXT("after"), CaptureState(*Graph, &Geometry));
 

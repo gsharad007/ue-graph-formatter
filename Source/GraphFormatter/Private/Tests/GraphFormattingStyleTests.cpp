@@ -39,7 +39,7 @@ bool FGraphFormattingProjectStyleTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("subsection bounds start on the major grid"), Style.bAlignSubsectionBounds);
 	TestTrue(TEXT("a whole-graph format starts at the origin"), Style.bDocumentOrigin);
 	TestTrue(TEXT("inputs stack from the consumer top"), Style.bStackInputsFromConsumerTop);
-	TestEqual(TEXT("branch slices use the subsection gap"), Style.BranchSliceGapCells, Style.SubsectionGapCells);
+	TestEqual(TEXT("branch slices are one cell apart"), Style.BranchSliceGapCells, 1);
 	TestTrue(TEXT("routed wires get column reroutes"), Style.bColumnReroutes);
 	TestTrue(TEXT("the knot cap fits column reroutes"), Style.MaxRerouteKnotsPerWire >= 16);
 	TestTrue(TEXT("lifecycle bands are explicit"), !Style.EntryOrder.IsEmpty());
