@@ -1697,6 +1697,12 @@ TAutoConsoleVariable<int32> CVarExperimentRerouteStaysInComment(
 	TEXT("Document: an authored reroute whose wire ends are all in one comment stays in that comment's rows and out of the comments nested in it that hold none of the ends. 0 turns it off.")
 );
 
+TAutoConsoleVariable<int32> CVarExperimentSplitDropsRerouteOnlyPieces(
+	TEXT("GraphFormatter.Experiment.SplitDropsRerouteOnlyPieces"),
+	1,
+	TEXT("Document: when a comment splits, a slice that holds only reroutes does not become a new comment; those reroutes leave the comment. 0 turns it off.")
+);
+
 TAutoConsoleVariable<int32> CVarExperimentTidyFromDocument(
 	TEXT("GraphFormatter.Experiment.TidyFromDocument"),
 	1,
@@ -8572,6 +8578,9 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		FName Name;
 	};
 	TArray<FCommentSplit> CommentSplits;
+	TArray<UEdGraphNode_Comment*> MembershipRewrites;
+	TMap<const UEdGraphNode_Comment*, FBox2D> SplitCoverage;
+	const bool bDropRerouteOnlyPieces = CVarExperimentSplitDropsRerouteOnlyPieces.GetValueOnGameThread() != 0;
 	if (!bPreserveHumanLayout)
 	{
 
@@ -8663,6 +8672,45 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			}
 			const int32 WholeEnclosed = CountEnclosed(SnapBox(Record.PlannedBounds), Record.Members);
 			if (SplitEnclosed >= WholeEnclosed) { continue; }
+			if (bDropRerouteOnlyPieces)
+			{
+				TArray<TArray<UEdGraphNode*>> KeptClusters;
+				TArray<FBox2D> KeptBounds;
+				for (int32 Index = 0; Index < Clusters.Num(); ++Index)
+				{
+					if (Algo::AllOf(
+							Clusters[Index], [](const UEdGraphNode* Member) { return Member->IsA<UK2Node_Knot>(); }
+						))
+					{
+						continue;
+					}
+					KeptClusters.Add(Clusters[Index]);
+					KeptBounds.Add(ClusterBounds[Index]);
+				}
+				if (!KeptClusters.IsEmpty() && KeptClusters.Num() < Clusters.Num())
+				{
+					Result.Diagnostics.Add(
+						FString::Printf(
+							TEXT("Comment split: '%s' dropped %d slice(s) that held only reroutes."),
+							*Record.Comment->GetName(),
+							Clusters.Num() - KeptClusters.Num()
+						)
+					);
+					Clusters = MoveTemp(KeptClusters);
+					ClusterBounds = MoveTemp(KeptBounds);
+					MembershipRewrites.Add(Record.Comment);
+					FBox2D Kept(EForceInit::ForceInit);
+					for (const TArray<UEdGraphNode*>& Cluster : Clusters)
+					{
+						for (const UEdGraphNode* Member : Cluster)
+						{
+							Kept += PlannedBox(*Member);
+						}
+					}
+					SplitCoverage.Add(Record.Comment, InflateBox(Kept, Padding));
+				}
+			}
+			SplitCoverage.FindOrAdd(Record.Comment, Record.PlannedBounds);
 			Result.Diagnostics.Add(
 				FString::Printf(
 					TEXT("Comment split: '%s' became %d comments, one per slice of its members (%d enclosed non-members -> %d)."),
@@ -8681,6 +8729,44 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 				Split.Members = Clusters[Index];
 				Split.Bounds = ClusterBounds[Index];
 				Split.Name = MakeUniqueObjectName(&Graph, UEdGraphNode_Comment::StaticClass());
+			}
+		}
+		// A parent's bounds came from its child's bounds before the split, which still cover the
+		// dropped reroutes; size the parents again from what the child's pieces now cover.
+		TSet<const UEdGraphNode*> Resized;
+		for (const UEdGraphNode_Comment* Comment : MembershipRewrites)
+		{
+			Resized.Add(Comment);
+		}
+		for (const int32 CommentIndex : CommentApplicationOrder)
+		{
+			if (Resized.IsEmpty()) { break; }
+			FCommentRecord& Record = CommentRecords[CommentIndex];
+			if (SplitCoverage.Contains(Record.Comment)
+				|| !Record.Members.ContainsByPredicate([&Resized](const UEdGraphNode* Member)
+													   { return Resized.Contains(Member); }))
+			{
+				continue;
+			}
+			FBox2D Content(EForceInit::ForceInit);
+			for (const UEdGraphNode* Member : Record.Members)
+			{
+				const UEdGraphNode_Comment* MemberComment = Cast<UEdGraphNode_Comment>(Member);
+				const int32* MemberIndex = MemberComment != nullptr ? CommentRecordIndices.Find(MemberComment) : nullptr;
+				if (const FBox2D* Coverage = MemberComment != nullptr ? SplitCoverage.Find(MemberComment) : nullptr)
+				{
+					Content += *Coverage;
+				}
+				else if (MemberIndex != nullptr) { Content += CommentRecords[*MemberIndex].PlannedBounds; }
+				else
+				{
+					Content += PlannedBox(*Member);
+				}
+			}
+			if (Content.bIsValid)
+			{
+				Record.PlannedBounds = InflateBox(Content, Padding);
+				Resized.Add(Record.Comment);
 			}
 		}
 	}
@@ -9135,6 +9221,17 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		));
 	}
 	TSet<UEdGraphNode_Comment*> SplitSources;
+	for (UEdGraphNode_Comment* const Source : MembershipRewrites)
+	{
+		if (SplitSources.Contains(Source)) { continue; }
+		SplitSources.Add(Source);
+		Source->Modify();
+		Source->ClearNodesUnderComment();
+		for (UEdGraphNode* Member : CommentRecords[CommentRecordIndices.FindChecked(Source)].Members)
+		{
+			Source->AddNodeUnderComment(Member);
+		}
+	}
 	for (const FCommentSplit& Split : CommentSplits)
 	{
 		UEdGraphNode_Comment* const Source = Split.Source;

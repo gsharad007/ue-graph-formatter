@@ -279,6 +279,23 @@ GUID), then pin order. Never by authored position in Document.
   (`DS_HoveredActor.SetNewHoveredObject`, Tidy bent +5). TESTED-PASS:
   `K2Corpus.RerouteStaysInComment.TheLight` (3 with the switch off, 0 on, press two stable). Suite
   255 pass, the same 9 fail.
+- No reroute-only comment pieces (Document, 2026-12-03, owner "apply"). Correction to the "not
+  covered" list above: all 7 remaining cases had one cause. An authored reroute was a member of a comment
+  (by its rectangle or its member list) and moved next to its other wire end; the comment split then
+  made a new comment holding only that reroute (`VisitFeature`: "`Comment_0` became 2 comments",
+  piece `Comment_4` 176x160 around `K2Node_Knot_1`). (9) A split slice that holds only reroutes does
+  not become a comment: those reroutes leave the comment's members (the stored member list is
+  rewritten), and the parent comments are sized again from what the kept slices cover, else the parent
+  shrinks 64 units on press two (seen in run64). Switch
+  `GraphFormatter.Experiment.SplitDropsRerouteOnlyPieces`, default 1. run65 against run63 (OBSERVED,
+  2,471 graphs): reroutes in a box holding none of their ends 7 -> 0; every scorecard report total
+  identical; comments 670 -> 665; partial comment overlaps 0; only 5 graphs change, comment boxes only;
+  press two reports a change only in `BP_AdvInt_Dial.EventGraph`, as in run63. Tidy
+  (`tidy_v2y_default`): identical to `tidy_v2x_default`, block rule 538/538. TESTED-PASS:
+  `K2Corpus.SplitDropsRerouteOnlyPieces.VisitFeature` (1 with the switch off, 0 on, press two changes
+  no node and no comment box). `RerouteStaysInComment.TheLight` now turns this switch off, because
+  this rule alone also removes its defect. Suite 255 pass, 10 fail (the 9 known plus `TheLight`
+  before that fix; the 9 have the same assertion lines); `TheLight` then passed alone.
 - `run27` stopped at asset 411 of 986: the editor ran out of memory (page file full; two `clangd`
   processes held 55 GB). run28 is the rerun of that build.
 
