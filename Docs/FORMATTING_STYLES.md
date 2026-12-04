@@ -633,6 +633,80 @@ Scorecard, 392 graphs / 60 assets (`touched_3mo/assets_tidy.txt`), OBSERVED:
 - Mapping `PreserveHumanLayout` to Tidy does **not** keep Preserve's behaviour: Tidy enforces the
   layout constraints that Preserve skipped.
 
+## Experiment switches (2026-12-04, all default 0, not promoted)
+
+Corpus: 2,471 Document graphs, 392 Tidy graphs (`Saved/Scorecard/touched_3mo`). Each run adds
+one switch to the set before it. Penalty, crossings, wires under nodes (OBSERVED, scorecard).
+
+| `GraphFormatter.Experiment.*` | Status | Evidence |
+|---|---|---|
+| `RankLoopBodies=1`, `ExecRerouteInstall=1`, `LaneRetry=1` | TESTED-PASS | corpus + tests |
+| `DeepInputsGrowLeft=4` | test passes | widths up to +50%; depth 2-3 worse |
+| `MergeReroutes=1` | TESTED-PASS (Document) | off in Tidy (WORKAROUND, press-two shift) |
+| `StackFootprintAnchors=1` | TESTED-PASS | `K2Corpus.StackFootprintAnchors` overlaps 3 → 0 |
+| `WideInputsGrowLeft=2` | TESTED-PASS | run88 penalty 11,668 (3 was worse) |
+| `LeftInputsAlignToPins=1` | corpus only | run85 vs run87 better |
+| `NestedCommentsGrowParents=1` | TESTED-PASS | `K2Corpus.NestedCommentsGrowParents.Dial` |
+| `BoundEventsFollowBinder=1` | TESTED-PASS | run92 penalty 10,819; delegate rise 48,566 → 17,846 |
+| `KnotNetOtherSide=1` (exec guard) | corpus only | run94 penalty 10,633; under 569 → 524 |
+| `LanesNearerSide=2` | TESTED-PASS | run98 below |
+| `TidyKeepsAuthoredFrames=1` | TESTED-PASS (Tidy) | tidy_v2ah below |
+| `LeftInputsExtraGapCells`, `ReadersFollowProviders`, `BranchSlicesMoveTowardSpine` | REJECTED / leave 0 | run86 +83; small; TESTED-FAIL |
+| `SharedInputsAtFork=1` | REJECTED / leave 0 | run100 below |
+| `LaneChainsStraightFirst=1` | TESTED-PASS | run108 below |
+| `StubsClearEndpoints`, `StraightExecStays` | TESTED-FAIL, code removed | run106; run109-110 |
+| `UnwiredNodesShareRow=1` | corpus only, no test yet | run116 below |
+
+Scorecard-only switch `CollapseUserReroutes` (0-3) replaces user reroute nets by direct links in
+the scorecard copy before formatting. It measures what user reroutes cost; it is not a formatter
+rule. Debug `GraphFormatter.Debug.RouteTrace=<stable-key text>` reports every route candidate of
+the matching wires and the node or route that blocked each one.
+
+## Experiment results (2026-12-04)
+
+- `LanesNearerSide` (run98 vs run94): a generated lane also tries the rows above its ends and wins
+  when it crosses fewer wires, else as many with less travel. Penalty 10,633 → 10,221, crossings
+  12,476 → 11,969, under 524 → 467, 19 graphs worse (max +1.5), 129 better; press two 0; C1 0;
+  13.0 s vs 12.2 s for the corpus. Mode 1 (wired-pin count, run97) was worse: 10,305, 30 worse.
+  **It breaks the owner rule "the lane runs below its ends"**: `reroute_lane_wrong_side` 404 → 615.
+  Needs the owner's decision. Test `K2Corpus.LanesNearerSide.PushCommands`.
+- `TidyKeepsAuthoredFrames` (tidy_v2ah vs tidy_v2af): a comment around one kept block moves with
+  it; each side is the tighter of the user's edge and the padded edge, grown only to hold members.
+  Comment overlaps created by Tidy 6 → 0; nodes unchanged; press two 0. The first version (user box
+  as drawn, tidy_v2ag) made 4 new overlaps. Test `K2Corpus.TidyKeepsAuthoredFrames.Notifications`.
+- Tidy with both (tidy_v2ai vs tidy_v2ah): under 89 → 78, crossings 1,218 → 1,210, bent +2.
+- `SharedInputsAtFork` (run100 vs run98): an input read by readers on several branches stacks at
+  the fork, not under the first reader. Penalty 10,221 → 10,270, crossings 11,969 → 12,100, under
+  467 → 454; backward shared-input wires 445 → 330. Renders: getters land left of or under their
+  event; `BP_KeeperPawn` InputHandling crossings 61 → 118. Rejected; code stays, default 0.
+- `LaneChainsStraightFirst` (run108 vs run98): an authored data reroute chain first tries a run on
+  its reader's pin row and keeps it when no knot sits on a node and no drawn wire passes under one.
+  Penalty 10,221 → 10,076, crossings 11,969 → 11,894, under 467 → 440, 65 graphs changed, 4 worse
+  (max +0.8), 31 better; press two 0. run111 (current code) reproduces run108 exactly. Tidy
+  (tidy_v2aj): no graph changes. Test `K2Corpus.LaneChainsStraightFirst.PickRandomGridLocation`.
+- `StubsClearEndpoints` (run106): bent main wires 328 → 395. `StraightExecStays` (run109 = run108,
+  run110 worse). Both removed from the code.
+- `CollapseUserReroutes` (harness): penalty 10,221 → 9,281 (mode 2), 9,123 (mode 3); under
+  467 → 314 / 284. User reroutes are the author's intent; this is a ceiling, not a proposal.
+- Suite (2026-12-04 09:15): 268 pass, the 9 known failures, error lines 112 = baseline.
+- `UnwiredNodesShareRow` (run116 vs run111): subsections in a row that hold only unwired nodes (often
+  the default `Event Tick` / `Event ActorBeginOverlap`) share one row. 186 graphs change, penalty
+  10,076 → 10,079 (`Lever_3` +1 wire under a node), press two 0; height below the wired nodes
+  82k → 69k. Not in the suite run above.
+
+## Findings for the owner (2026-12-04, not implemented)
+
+- Scorecard counts Target-wire crossings into the same reader (3,387 of 11,969 in run98); the
+  gate exempts them (owner convention above). PROPOSED: report them as a separate, exempt count.
+- Wires under nodes in run98: 467. 229 end at a multi-link user reroute the router keeps; 145
+  end at a user reroute with no diagnostic; 59 hit the routing work budget (106 in run94); 29 no
+  diagnostic (mostly staircase graphs); 5 have no channel.
+- Terminal staircase (owner "B") puts later Return nodes on the row their wire passes, e.g.
+  `BPA_GravityAnchor.CanInteract` penalty 4 → 12. Accepted when chosen; reported, not changed.
+- I1 stacks a reader's direct inputs in one column under it; nine inputs of `VectorSpringInterp`
+  (`BP_HyperspaceAnomalyInteraction.CalculateSprintAction`) loop back up and cross 27 times. A
+  left column for direct inputs, as `WideInputsGrowLeft` does for inputs of inputs, is an option.
+
 ## Partial selections (owner, review)
 
 - The selection anchor (snapped top-left of the selected semantic nodes) overrides the style

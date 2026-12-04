@@ -32,6 +32,16 @@ struct FRerouteSettings
 	 * stays direct when no such route is safe.
 	 */
 	bool bColumnReroutes = false;
+	/**
+	 * Install a route whose source pin is exclusive (an exec output) when that pin's only link is the
+	 * wire being replaced. Off: the schema's break-others answer for such a source rejects the route.
+	 */
+	bool bReplaceExclusiveSourceLink = false;
+	/**
+	 * Install a route into an exec input that other wires also reach (a merge). The other links stay;
+	 * only the routed one is replaced. Off: a route needs an input with exactly one link.
+	 */
+	bool bAllowMergeInputs = false;
 };
 
 struct FRerouteEdge
@@ -90,6 +100,10 @@ struct FReroutePlan
 	TArray<FString> RequiredRouteKeys;
 	int32 SkippedWires = 0;
 	bool bPlanningBudgetExhausted = false;
+	/** FRerouteSettings::bReplaceExclusiveSourceLink of the settings the plan was made with. */
+	bool bReplaceExclusiveSourceLink = false;
+	/** FRerouteSettings::bAllowMergeInputs of the settings the plan was made with. */
+	bool bAllowMergeInputs = false;
 	TArray<FString> Diagnostics;
 };
 

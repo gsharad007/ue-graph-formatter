@@ -141,6 +141,7 @@ struct FCommentRecord
 	FBox2D PlannedBounds = FBox2D(EForceInit::ForceInit);
 	TArray<UEdGraphNode*> Members;
 	TArray<const UEdGraphNode*> NonMembers;
+	TOptional<FVector2D> KeptBlockShift;
 	uint8 VisitState = 0;
 };
 
@@ -1697,6 +1698,123 @@ TAutoConsoleVariable<int32> CVarExperimentRerouteStaysInComment(
 	TEXT("Document: an authored reroute whose wire ends are all in one comment stays in that comment's rows and out of the comments nested in it that hold none of the ends. 0 turns it off.")
 );
 
+TAutoConsoleVariable<int32> CVarExperimentRankLoopBodies(
+	TEXT("GraphFormatter.Experiment.RankLoopBodies"),
+	0,
+	TEXT("Document: the nodes of an execution cycle take columns in exec order from the cycle's entry, so only the edges that close the cycle point backward. 0 (default): a cycle shares one column.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentBranchSlicesMoveTowardSpine(
+	TEXT("GraphFormatter.Experiment.BranchSlicesMoveTowardSpine"),
+	0,
+	TEXT("Document: a branch arm also moves back toward its spine until it is the slice gap clear of what it overlaps in X. 0 (default): arms only move away from the spine.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentExecRerouteInstall(
+	TEXT("GraphFormatter.Experiment.ExecRerouteInstall"),
+	0,
+	TEXT("Routing: install a planned route from an exec output, whose only link is the wire being replaced. 0 (default): the schema's break-others answer for an exec output rejects every such route.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentDeepInputsGrowLeft(
+	TEXT("GraphFormatter.Experiment.DeepInputsGrowLeft"),
+	0,
+	TEXT("Document: for readers whose input tree is at least this many levels deep (own inputs are level 1; values below 2 mean 2), the inputs of a stacked input sit in a column to its left, top-aligned with it, and the gap before the reader's column widens to fit them. 0 (default): inputs of inputs stack below their own reader.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentReadersFollowProviders(
+	TEXT("GraphFormatter.Experiment.ReadersFollowProviders"),
+	0,
+	TEXT("Document: within a lifecycle band, a subsection whose exec nodes read a value from another subsection's exec node comes after it. 1: the provider moves up to just before its first reader. 2: also, readers follow right after their provider. 0 (default): band, then entry name.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentLaneChainsStraightFirst(
+	TEXT("GraphFormatter.Experiment.LaneChainsStraightFirst"),
+	0,
+	TEXT("Document: an authored data reroute chain first tries a run on its reader's pin row (knots evenly spread when the ")
+		TEXT("pins share a row, else grouped before the reader) and takes it when its knots sit on no node and its drawn ")
+			TEXT("wire passes under none. 0 (default): always a lane below its ends.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentKnotNetOtherSide(
+	TEXT("GraphFormatter.Experiment.KnotNetOtherSide"),
+	0,
+	TEXT("Document: an authored reroute net whose lanes on its side (below; above for Target values) all leave wires under nodes also tries the lanes on the other side, and takes one only with fewer such wires. 0 (default): its side only.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentBoundEventsFollowBinder(
+	TEXT("GraphFormatter.Experiment.BoundEventsFollowBinder"),
+	0,
+	TEXT("Document: an event whose delegate pin feeds a Bind node in another subsection is read right after that subsection and moves right until it ends one cell left of the Bind node. 0 (default): band and name order.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentSharedInputsAtFork(
+	TEXT("GraphFormatter.Experiment.SharedInputsAtFork"),
+	0,
+	TEXT("Document: an input read in two or more slices of one branching node (a Sequence or Branch output each), and not in that node's own slice, stacks under that node instead of its first reader, so its wires run forward into every slice. 0 (default): it stacks under its earliest reader (R6).")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentUnwiredNodesShareRow(
+	TEXT("GraphFormatter.Experiment.UnwiredNodesShareRow"),
+	0,
+	TEXT("Document: subsections that follow each other and hold only nodes with no wire share one row, left to right. ")
+		TEXT("0 (default): each is its own slice, a subsection gap apart.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentLanesNearerSide(
+	TEXT("GraphFormatter.Experiment.LanesNearerSide"),
+	0,
+	TEXT("Document lanes: a generated lane for a wire that is not a Target wire also tries the rows above its ends. 1: the upper row wins when it needs less travel up and down and passes no more wired pins on the wire's two nodes. 2: the upper row wins when it crosses fewer wires, or as many and needs less travel. 0 (default): such lanes run below the ends.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentTidyKeepsAuthoredFrames(
+	TEXT("GraphFormatter.Experiment.TidyKeepsAuthoredFrames"),
+	0,
+	TEXT("Tidy: a comment whose members all belong to one kept subsection moves with the block, and each side is the tighter of the user's edge and the padded edge, grown only as far as its members need. 0 (default): the box is fitted around its members with the full comment padding, which can overlap a neighbouring box the user drew close.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentNestedCommentsGrowParents(
+	TEXT("GraphFormatter.Experiment.NestedCommentsGrowParents"),
+	0,
+	TEXT("Comments: a nested comment that grows around nodes it encloses is handled before its parent, and the parent keeps its padding around it. 0 (default): comments in key order; a parent can end flush with a grown child until the next format.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentWideInputsGrowLeft(
+	TEXT("GraphFormatter.Experiment.WideInputsGrowLeft"),
+	0,
+	TEXT("Document: a stacked input with at least this many stacked inputs of its own (values below 2 mean 2) puts them in a column to its left, and the gap before the reader's column widens to fit them. 0 (default): off.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentLeftInputsAlignToPins(
+	TEXT("GraphFormatter.Experiment.LeftInputsAlignToPins"),
+	0,
+	TEXT("Document: in a column of inputs left of their reader, each input moves down until its output pin is level with the pin it feeds; inputs sit one microgrid apart. 0 (default): one input per grid line, the first top-aligned.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentLeftInputsExtraGapCells(
+	TEXT("GraphFormatter.Experiment.LeftInputsExtraGapCells"),
+	0,
+	TEXT("Document: extra grid cells before a column whose inputs grow left, for wires that pass it. 0 (default): none.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentStackFootprintAnchors(
+	TEXT("GraphFormatter.Experiment.StackFootprintAnchors"),
+	0,
+	TEXT("Layout: an input that nothing placed reads (an unread value, a pure-data cycle) is placed where its whole input stack is clear of other nodes. 0 (default): only its own box is checked.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentMergeReroutes(
+	TEXT("GraphFormatter.Experiment.MergeReroutes"),
+	0,
+	TEXT("Routing: an exec wire into an input that other wires also reach (a merge) may get reroutes; the other links stay. 0 (default): only inputs with one link are routed.")
+);
+
+TAutoConsoleVariable<int32> CVarExperimentLaneRetry(
+	TEXT("GraphFormatter.Experiment.LaneRetry"),
+	0,
+	TEXT("Document: a wire that found no reroute lane tries again after the other wires took theirs, until a pass adds no lane, as a second format would. 0 (default): one pass.")
+);
+
 TAutoConsoleVariable<int32> CVarExperimentSplitDropsRerouteOnlyPieces(
 	TEXT("GraphFormatter.Experiment.SplitDropsRerouteOnlyPieces"),
 	1,
@@ -2383,6 +2501,8 @@ struct FLaneRequest
 	FVector2D Target = FVector2D::ZeroVector;
 	const UEdGraphNode* SourceNode = nullptr;
 	const UEdGraphNode* TargetNode = nullptr;
+	const UEdGraphPin* SourcePin = nullptr;
+	const UEdGraphPin* TargetPin = nullptr;
 	/** The wire carries a Target (`self`) value, so its lane runs above. */
 	bool bAbove = false;
 	/** An authored chain keeps its knot count, spread evenly; 0 places knots on column edges. */
@@ -2391,7 +2511,47 @@ struct FLaneRequest
 	TOptional<FVector2D> Rows;
 	/** With Rows: boxes of comments that hold neither end; no knot centre may land in one. */
 	TArray<FBox2D> ForeignBoxes;
+	/** The drawn paths of the other wires, with their bounds, for counting the crossings of a lane. */
+	TArray<TPair<FBox2D, TArray<FVector2D>>> OtherWires;
 };
+
+/** Crossings between a drawn path and other drawn paths; segments that only touch do not count. */
+[[nodiscard]]
+int32 CountPolylineCrossings(TConstArrayView<FVector2D> Path, TConstArrayView<TPair<FBox2D, TArray<FVector2D>>> Others)
+{
+	const auto Cross = [](const FVector2D A, const FVector2D B, const FVector2D C)
+	{ return (B.X - A.X) * (C.Y - A.Y) - (B.Y - A.Y) * (C.X - A.X); };
+	const auto Proper = [&Cross](const FVector2D A, const FVector2D B, const FVector2D C, const FVector2D D)
+	{
+		const double First = Cross(A, B, C);
+		const double Second = Cross(A, B, D);
+		const double Third = Cross(C, D, A);
+		const double Fourth = Cross(C, D, B);
+		return ((First > ReadabilityEpsilon && Second < -ReadabilityEpsilon)
+				|| (First < -ReadabilityEpsilon && Second > ReadabilityEpsilon))
+			&& ((Third > ReadabilityEpsilon && Fourth < -ReadabilityEpsilon)
+				|| (Third < -ReadabilityEpsilon && Fourth > ReadabilityEpsilon));
+	};
+	FBox2D Bounds(EForceInit::ForceInit);
+	for (const FVector2D& Point : Path)
+	{
+		Bounds += Point;
+	}
+	int32 Count = 0;
+	for (const TPair<FBox2D, TArray<FVector2D>>& Other : Others)
+	{
+		if (!Bounds.Intersect(Other.Key)) { continue; }
+		for (int32 Index = 1; Index < Path.Num(); ++Index)
+		{
+			for (int32 OtherIndex = 1; OtherIndex < Other.Value.Num(); ++OtherIndex)
+			{
+				Count += Proper(Path[Index - 1], Path[Index], Other.Value[OtherIndex - 1], Other.Value[OtherIndex]) ? 1
+																													: 0;
+			}
+		}
+	}
+	return Count;
+}
 
 /**
  * Document reroute lanes (Docs/FORMATTING_STYLES.md, owner conventions): knot centres on one grid
@@ -2415,7 +2575,8 @@ TArray<FVector2D> PlanRerouteLane(
 	const bool bColumnEdges,
 	const int32 MaxKnots,
 	const bool bAcceptUnclear,
-	bool& bOutClear
+	bool& bOutClear,
+	const int32 OtherSideMode = 0
 )
 {
 	bOutClear = false;
@@ -2541,26 +2702,125 @@ TArray<FVector2D> PlanRerouteLane(
 	constexpr int32 MaximumLaneSteps = 256;
 	constexpr int32 LanesTried = 4;
 	constexpr int32 ColumnSteps = 4;
-	const double Step = Request.bAbove ? -Cell : Cell;
-	const double StartY = Request.bAbove ? FMath::FloorToDouble(FMath::Min(Source.Y, Target.Y) / Cell) * Cell
+	const auto SearchSide = [&](const bool bAboveSide, TArray<FVector2D>& OutChosen, TArray<FVector2D>& OutFirstFree)
+	{
+		const double Step = bAboveSide ? -Cell : Cell;
+		const double StartY = bAboveSide ? FMath::FloorToDouble(FMath::Min(Source.Y, Target.Y) / Cell) * Cell
 										 : FMath::CeilToDouble(FMath::Max(Source.Y, Target.Y) / Cell) * Cell;
+		int32 FreeLanes = 0;
+		for (int32 LaneStep = 0; LaneStep < MaximumLaneSteps && FreeLanes < LanesTried && OutChosen.IsEmpty(); ++LaneStep)
+		{
+			const double Y = StartY + Step * LaneStep;
+			bool bLaneFree = false;
+			for (int32 Column = 0; Column < ColumnSteps && OutChosen.IsEmpty(); ++Column)
+			{
+				const double LastX = Target.X - Microgrid * static_cast<double>(1 + 2 * Column);
+				TArray<FVector2D> Centres = KnotCentres(LastX, Y);
+				if (!LaneIsFree(Y, SpanOf(Centres))) { continue; }
+				bLaneFree = true;
+				if (OutFirstFree.IsEmpty()) { OutFirstFree = Centres; }
+				if (RouteIsClear(Centres)) { OutChosen = MoveTemp(Centres); }
+			}
+			FreeLanes += bLaneFree ? 1 : 0;
+		}
+	};
 	TArray<FVector2D> Chosen;
 	TArray<FVector2D> FirstFree;
-	int32 FreeLanes = 0;
-	for (int32 LaneStep = 0; LaneStep < MaximumLaneSteps && FreeLanes < LanesTried && Chosen.IsEmpty(); ++LaneStep)
+	if (Request.KnotCount > 0 && CVarExperimentLaneChainsStraightFirst.GetValueOnAnyThread() != 0)
 	{
-		const double Y = StartY + Step * LaneStep;
-		bool bLaneFree = false;
-		for (int32 Column = 0; Column < ColumnSteps && Chosen.IsEmpty(); ++Column)
+		const double LastX = FMath::FloorToDouble((Target.X - KnotHalf.X - Microgrid) / Microgrid) * Microgrid;
+		TArray<FVector2D> Straight;
+		if (FMath::Abs(Source.Y - Target.Y) <= ReadabilityEpsilon) { Straight = KnotCentres(LastX, Target.Y); }
+		else
 		{
-			const double LastX = Target.X - Microgrid * static_cast<double>(1 + 2 * Column);
-			TArray<FVector2D> Centres = KnotCentres(LastX, Y);
-			if (!LaneIsFree(Y, SpanOf(Centres))) { continue; }
-			bLaneFree = true;
-			if (FirstFree.IsEmpty()) { FirstFree = Centres; }
-			if (RouteIsClear(Centres)) { Chosen = MoveTemp(Centres); }
+			const double Pitch = FMath::CeilToDouble((RerouteKnotWidth + Microgrid) / Microgrid) * Microgrid;
+			for (int32 Index = Request.KnotCount - 1; Index >= 0; --Index)
+			{
+				Straight.Add(FVector2D(LastX - Pitch * static_cast<double>(Index), Target.Y));
+			}
 		}
-		FreeLanes += bLaneFree ? 1 : 0;
+		const bool bFits = !Straight.IsEmpty() && Straight[0].X - KnotHalf.X >= Source.X + Microgrid;
+		const FVector2D Span = bFits ? SpanOf(Straight) : FVector2D::ZeroVector;
+		const bool bLaneTaken =
+			bFits
+			&& Lanes.ContainsByPredicate(
+				[&Straight, Span](const FRerouteLane& Lane)
+				{ return FMath::IsNearlyEqual(Lane.Y, Straight[0].Y) && Lane.Right >= Span.X && Lane.Left <= Span.Y; }
+			);
+		const bool bOnNode = bFits
+						  && Straight.ContainsByPredicate(
+							  [&](const FVector2D& Centre)
+							  {
+								  const FBox2D Knot(Centre - KnotHalf, Centre + KnotHalf);
+								  for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+								  {
+									  if (Obstacle.Value.Intersect(Knot)) { return true; }
+								  }
+								  return Request.ForeignBoxes.ContainsByPredicate([&Centre](const FBox2D& Box)
+																				  { return Box.IsInside(Centre); });
+							  }
+						  );
+		if (bFits && !bLaneTaken && !bOnNode && RouteIsClear(Straight))
+		{
+			bOutClear = true;
+			Lanes.Add(FRerouteLane{ Straight[0].Y, Span.X, Span.Y });
+			return Straight;
+		}
+	}
+	SearchSide(Request.bAbove, Chosen, FirstFree);
+	// A clear lane on the other side wins when the wire travels less far up and down to reach it and
+	// passes no more wired pins on its two nodes (mode 1), or crosses fewer wires, else as many and
+	// travels less (mode 2).
+	if (OtherSideMode != 0 && !Request.bAbove && Request.KnotCount == 0)
+	{
+		TArray<FVector2D> OtherChosen;
+		TArray<FVector2D> OtherFirstFree;
+		SearchSide(true, OtherChosen, OtherFirstFree);
+		const auto Travel = [&Source, &Target](const TArray<FVector2D>& Centres)
+		{ return FMath::Abs(Centres[0].Y - Source.Y) + FMath::Abs(Centres[0].Y - Target.Y); };
+		// A wire that leaves its pin upward passes in front of the wired pins above it on that node.
+		const auto WiredPinsPassed = [](const UEdGraphPin* Pin, const bool bAboveSide)
+		{
+			const UEdGraphNode* Node = Pin != nullptr ? Pin->GetOwningNodeUnchecked() : nullptr;
+			if (Node == nullptr) { return 0; }
+			int32 Count = 0;
+			bool bBeforePin = true;
+			for (const UEdGraphPin* Other : Node->Pins)
+			{
+				if (Other == Pin)
+				{
+					bBeforePin = false;
+					continue;
+				}
+				if (Other == nullptr || Other->Direction != Pin->Direction || Other->bHidden || Other->LinkedTo.IsEmpty())
+				{
+					continue;
+				}
+				Count += bBeforePin == bAboveSide ? 1 : 0;
+			}
+			return Count;
+		};
+		const auto Crossings = [&](const TArray<FVector2D>& Centres)
+		{
+			TArray<FVector2D> Logical{ Source };
+			Logical.Append(Centres);
+			Logical.Add(Target);
+			return CountPolylineCrossings(FK2RerouteRouter::BuildRenderedPolyline(Logical), Request.OtherWires);
+		};
+		bool bTakeOther = !OtherChosen.IsEmpty() && Chosen.IsEmpty();
+		if (!OtherChosen.IsEmpty() && !Chosen.IsEmpty() && OtherSideMode == 1)
+		{
+			const int32 PassedAbove = WiredPinsPassed(Request.SourcePin, true) + WiredPinsPassed(Request.TargetPin, true);
+			const int32 PassedBelow = WiredPinsPassed(Request.SourcePin, false) + WiredPinsPassed(Request.TargetPin, false);
+			bTakeOther = PassedAbove <= PassedBelow && Travel(OtherChosen) < Travel(Chosen);
+		}
+		else if (!OtherChosen.IsEmpty() && !Chosen.IsEmpty())
+		{
+			const int32 Above = Crossings(OtherChosen);
+			const int32 Below = Crossings(Chosen);
+			bTakeOther = Above < Below || (Above == Below && Travel(OtherChosen) < Travel(Chosen));
+		}
+		if (bTakeOther) { Chosen = MoveTemp(OtherChosen); }
 	}
 	// Owner rule: a reroute sits in the comment box of its wire's ends. A lane that leaves the ends'
 	// comment rows is replaced by the clear row inside them nearest the ends, else the nearest row whose
@@ -3144,6 +3404,7 @@ TMap<UEdGraphNode*, FVector2D> PlaceAuthoredKnotNets(
 	TMap<UEdGraphNode*, FVector2D> Moved;
 	constexpr int32 MaximumLaneSteps = 256;
 	constexpr int32 LanesTried = 4;
+	const bool bTryOtherSide = CVarExperimentKnotNetOtherSide.GetValueOnGameThread() != 0;
 	for (UEdGraphNode* Root : Roots)
 	{
 		const FNet& Net = Nets.FindChecked(Root);
@@ -3195,35 +3456,50 @@ TMap<UEdGraphNode*, FVector2D> PlaceAuthoredKnotNets(
 				Best = MoveTemp(Straight);
 			}
 		}
-		int32 FreeLanes = 0;
-		for (int32 LaneStep = 0; LaneStep < MaximumLaneSteps && FreeLanes < LanesTried && BestDefects > 0; ++LaneStep)
+		const auto TryLanes = [&](const double FirstY, const double LaneStepY)
 		{
-			const double Y = StartY + Step * LaneStep;
-			bool bFree = true;
-			for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
+			int32 FreeLanes = 0;
+			for (int32 LaneStep = 0; LaneStep < MaximumLaneSteps && FreeLanes < LanesTried && BestDefects > 0; ++LaneStep)
 			{
-				const FBox2D& Box = Obstacle.Value;
-				if (Box.Max.X < Net.Left || Box.Min.X > Net.Right) { continue; }
-				if (Y < Box.Max.Y + Cell - ReadabilityEpsilon && Y > Box.Min.Y - Cell + ReadabilityEpsilon)
+				const double Y = FirstY + LaneStepY * LaneStep;
+				bool bFree = true;
+				for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : Obstacles)
 				{
-					bFree = false;
-					break;
+					const FBox2D& Box = Obstacle.Value;
+					if (Box.Max.X < Net.Left || Box.Min.X > Net.Right) { continue; }
+					if (Y < Box.Max.Y + Cell - ReadabilityEpsilon && Y > Box.Min.Y - Cell + ReadabilityEpsilon)
+					{
+						bFree = false;
+						break;
+					}
+				}
+				for (const FRerouteLane& Lane : Lanes)
+				{
+					bFree &= !(FMath::IsNearlyEqual(Lane.Y, Y) && Lane.Right >= Net.Left && Lane.Left <= Net.Right);
+				}
+				if (!bFree) { continue; }
+				++FreeLanes;
+				FPlacement Lane = AtRow(Net, Y);
+				const int32 Defects = CountDefects(Net, NetWires, Lane);
+				if (Defects < BestDefects)
+				{
+					BestDefects = Defects;
+					BestY = Y;
+					Best = MoveTemp(Lane);
 				}
 			}
-			for (const FRerouteLane& Lane : Lanes)
-			{
-				bFree &= !(FMath::IsNearlyEqual(Lane.Y, Y) && Lane.Right >= Net.Left && Lane.Left <= Net.Right);
-			}
-			if (!bFree) { continue; }
-			++FreeLanes;
-			FPlacement Lane = AtRow(Net, Y);
-			const int32 Defects = CountDefects(Net, NetWires, Lane);
-			if (Defects < BestDefects)
-			{
-				BestDefects = Defects;
-				BestY = Y;
-				Best = MoveTemp(Lane);
-			}
+		};
+		TryLanes(StartY, Step);
+		// The lanes on the other side win only with fewer defects than every lane on the preferred side. Exec
+		// nets keep their side: their lane is the spine's detour.
+		const bool bExecNet = NetWires.ContainsByPredicate([](const FAdapterEdgeRecord* Edge)
+														   { return IsExecutionPin(*Edge->OutputPin); });
+		if (bTryOtherSide && !bExecNet && BestDefects > 0)
+		{
+			TryLanes(
+				bAbove ? FMath::CeilToDouble(Net.PinBottom / Cell) * Cell : FMath::FloorToDouble(Net.PinTop / Cell) * Cell,
+				-Step
+			);
 		}
 		// A placement that leaves the band or lands in a foreign comment is replaced by the band row with the
 		// fewest defects, then nearest the ends.
@@ -5102,7 +5378,10 @@ bool IsGeneratedRouteTopologyValid(const FAdapterEdgeRecord& Edge, TConstArrayVi
 		}
 		PreviousOutput = KnotOutput;
 	}
-	return PreviousOutput != nullptr && PreviousOutput->LinkedTo.Num() == 1 && Edge.InputPin->LinkedTo.Num() == 1
+	const bool bMergeInput = CVarExperimentMergeReroutes.GetValueOnAnyThread() != 0 && IsExecutionPin(*Edge.InputPin)
+						  && Edge.InputPin->LinkedTo.Num() > 1;
+	return PreviousOutput != nullptr && PreviousOutput->LinkedTo.Num() == 1
+		&& (Edge.InputPin->LinkedTo.Num() == 1 || bMergeInput)
 		&& ArePinsReciprocallyLinked(PreviousOutput, Edge.InputPin);
 }
 
@@ -5509,6 +5788,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			LayoutPort.SemanticOrder = PinRecord.SemanticOrder;
 			LayoutPort.bPreferredExecutionPort = PinRecord.bPreferredExecutionPort;
 			LayoutPort.bSelfTarget = bInput && !bExecution && Pin->PinName == UEdGraphSchema_K2::PN_Self;
+			LayoutPort.bDelegate = !bExecution && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Delegate;
 		}
 	}
 
@@ -6137,6 +6417,17 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	LayoutSettings.bBranchSlicesClearOverlapOnly = CVarExperimentBranchSlicesClearOverlapOnly.GetValueOnAnyThread() != 0;
 	LayoutSettings.bJoinLanesTowardSpine = CVarExperimentJoinLanesTowardSpine.GetValueOnAnyThread() != 0;
 	LayoutSettings.bFloatingStartsBesideReader = CVarExperimentFloatingStartsBesideReader.GetValueOnAnyThread() != 0;
+	LayoutSettings.bRankLoopBodies = CVarExperimentRankLoopBodies.GetValueOnAnyThread() != 0;
+	LayoutSettings.bBranchSlicesMoveTowardSpine = CVarExperimentBranchSlicesMoveTowardSpine.GetValueOnAnyThread() != 0;
+	LayoutSettings.DeepInputsGrowLeftMinDepth = FMath::Max(0, CVarExperimentDeepInputsGrowLeft.GetValueOnAnyThread());
+	LayoutSettings.ReadersFollowProviders = FMath::Clamp(CVarExperimentReadersFollowProviders.GetValueOnAnyThread(), 0, 2);
+	LayoutSettings.bStackFootprintAnchors = CVarExperimentStackFootprintAnchors.GetValueOnAnyThread() != 0;
+	LayoutSettings.bBoundEventsFollowBinder = CVarExperimentBoundEventsFollowBinder.GetValueOnAnyThread() != 0;
+	LayoutSettings.bSharedInputsAtFork = CVarExperimentSharedInputsAtFork.GetValueOnAnyThread() != 0;
+	LayoutSettings.bUnwiredNodesShareRow = CVarExperimentUnwiredNodesShareRow.GetValueOnAnyThread() != 0;
+	LayoutSettings.WideInputsGrowLeftMinInputs = FMath::Max(0, CVarExperimentWideInputsGrowLeft.GetValueOnAnyThread());
+	LayoutSettings.bLeftInputsAlignToPins = CVarExperimentLeftInputsAlignToPins.GetValueOnAnyThread() != 0;
+	LayoutSettings.LeftInputsExtraGapCells = FMath::Max(0, CVarExperimentLeftInputsExtraGapCells.GetValueOnAnyThread());
 	LayoutSettings.bColumnEdgeRouteWaypoints = Style.bColumnReroutes;
 	LayoutSettings.bShiftSubsectionsForDataFlow = Style.bShiftSubsectionsForDataFlow;
 	Result.Diagnostics.Add(
@@ -7006,7 +7297,9 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	// Document (owner, 2026-12-01, "B"): a node whose exec outputs each end at a terminal node (no exec
 	// output, no wired data input), directly or through a reroute fed only by it, reads as a staircase:
 	// each reroute one cell out on its top pin's row, each terminal on that row in the first free spot
-	// from the left. Skipped when a placed box would land on another node.
+	// from the left. Skipped when a placed box would land on another node. Its exec wires stay direct:
+	// a routed one would hide the terminal behind a reroute and the next press would not see a staircase.
+	TSet<FString> StaircaseExecEdgeKeys;
 	if (!bPreserveHumanLayout && CVarExperimentTerminalStaircase.GetValueOnAnyThread() != 0)
 	{
 		struct FStaircaseGroup
@@ -7174,7 +7467,11 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			for (const FAdapterEdgeRecord& Edge : EdgeRecords)
 			{
 				const UEdGraphNode* Owner = Edge.OutputPin->GetOwningNodeUnchecked();
-				if (Owner == Source || Placed.Contains(Owner)) { ExecutionRouteWaypoints.Remove(Edge.Key); }
+				if (Owner == Source || Placed.Contains(Owner))
+				{
+					ExecutionRouteWaypoints.Remove(Edge.Key);
+					if (Edge.bExecution) { StaircaseExecEdgeKeys.Add(Edge.Key); }
+				}
 			}
 			Result.Diagnostics.Add(
 				FString::Printf(
@@ -7932,8 +8229,8 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			// An authored lane chain was placed on its lane already; the router must not add to it.
 			RerouteEdge.bReservationOnly = !Scope.Contains(OutputNode) || !Scope.Contains(InputNode)
 										|| (!Edge.bExistingGeneratedRoute && IsInputWire(*Edge.OutputPin, *Edge.InputPin))
-										|| AuthoredLaneKnots.Contains(OutputNode)
-										|| AuthoredLaneKnots.Contains(InputNode);
+										|| AuthoredLaneKnots.Contains(OutputNode) || AuthoredLaneKnots.Contains(InputNode)
+										|| StaircaseExecEdgeKeys.Contains(Edge.Key);
 			if (Edge.bExistingGeneratedRoute)
 			{
 				RerouteEdge.PreferredWaypoints = !Edge.PlannedRouteWaypoints.IsEmpty() ? Edge.PlannedRouteWaypoints
@@ -8099,7 +8396,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		}
 	};
 
-	const auto MakeRerouteSettings = [&Settings, &Style]()
+	const auto MakeRerouteSettings = [&Settings, &Style, bTidyFromDocument]()
 	{
 		FRerouteSettings RerouteSettings;
 		RerouteSettings.ObstacleClearance = static_cast<double>(Settings.K2ObstacleClearance);
@@ -8110,6 +8407,9 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		RerouteSettings.PlanningWorkBudget = Settings.K2RoutingPlanningWorkBudget;
 		RerouteSettings.bRouteDataWires = Settings.bRouteDataWires;
 		RerouteSettings.bColumnReroutes = Style.bColumnReroutes;
+		RerouteSettings.bReplaceExclusiveSourceLink = CVarExperimentExecRerouteInstall.GetValueOnAnyThread() != 0;
+		// WORKAROUND: Tidy moves these merge lanes one cell on press two (BP_AdvancedInteract, tidy_v2ac).
+		RerouteSettings.bAllowMergeInputs = CVarExperimentMergeReroutes.GetValueOnAnyThread() != 0 && !bTidyFromDocument;
 		return RerouteSettings;
 	};
 
@@ -8515,6 +8815,8 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	}
 
 	TArray<int32> CommentApplicationOrder;
+	const bool bKeepAuthoredFrames = TidyPinnedPositions != nullptr && !TidyPinnedPositions->IsEmpty()
+								  && CVarExperimentTidyKeepsAuthoredFrames.GetValueOnGameThread() != 0;
 	TFunction<bool(int32)> ComputeCommentBounds = [&](const int32 CommentIndex)
 	{
 		FCommentRecord& Record = CommentRecords[CommentIndex];
@@ -8529,6 +8831,13 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 
 		Record.VisitState = 1;
 		FBox2D ContentBounds(EForceInit::ForceInit);
+		bool bAllKept = bKeepAuthoredFrames && !Record.Members.IsEmpty();
+		TOptional<FVector2D> KeptShift;
+		const auto NoteKept = [&bAllKept, &KeptShift](const FVector2D& Shift)
+		{
+			bAllKept &= !KeptShift.IsSet() || KeptShift->Equals(Shift);
+			KeptShift = Shift;
+		};
 		for (UEdGraphNode* Member : Record.Members)
 		{
 			if (UEdGraphNode_Comment* MemberComment = Cast<UEdGraphNode_Comment>(Member))
@@ -8539,10 +8848,23 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 					{
 						ContentBounds += CommentRecords[*MemberCommentIndex].PlannedBounds;
 					}
+					const TOptional<FVector2D>& ChildShift = CommentRecords[*MemberCommentIndex].KeptBlockShift;
+					if (ChildShift.IsSet()) { NoteKept(*ChildShift); }
+					else
+					{
+						bAllKept = false;
+					}
 					continue;
 				}
 			}
 
+			const FVector2D* PinnedPosition = bAllKept ? TidyPinnedPositions->Find(Member) : nullptr;
+			const FVector2D* FinalPosition = FinalNodePositions.Find(Member);
+			if (PinnedPosition != nullptr && FinalPosition != nullptr) { NoteKept(*FinalPosition - *PinnedPosition); }
+			else
+			{
+				bAllKept = false;
+			}
 			if (const FVector2D* Position = FinalNodePositions.Find(Member))
 			{
 				const FVector2D* Size = PlannedNodeSizes.Find(Member);
@@ -8558,6 +8880,36 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		Record.PlannedBounds = ContentBounds.bIsValid
 								 ? InflateBox(ContentBounds, static_cast<double>(Settings.K2CommentPadding))
 								 : Record.OriginalBounds;
+		// Tidy: a comment drawn around one kept block moves with the block. Each side is the tighter of the
+		// user's edge and the padded edge, so the box is never larger than either; it then grows, to the grid,
+		// only where a pushed-apart member left it.
+		if (bAllKept && KeptShift.IsSet() && ContentBounds.bIsValid)
+		{
+			const FBox2D Fitted = Record.PlannedBounds;
+			FBox2D Kept = Record.OriginalBounds.ShiftBy(*KeptShift);
+			Kept.Min.X = FMath::Max(Kept.Min.X, FMath::FloorToDouble(Fitted.Min.X / GridSize) * GridSize);
+			Kept.Min.Y = FMath::Max(Kept.Min.Y, FMath::FloorToDouble(Fitted.Min.Y / GridSize) * GridSize);
+			Kept.Max.X = FMath::Min(Kept.Max.X, FMath::CeilToDouble(Fitted.Max.X / GridSize) * GridSize);
+			Kept.Max.Y = FMath::Min(Kept.Max.Y, FMath::CeilToDouble(Fitted.Max.Y / GridSize) * GridSize);
+			if (ContentBounds.Min.X < Kept.Min.X)
+			{
+				Kept.Min.X = FMath::FloorToDouble(ContentBounds.Min.X / GridSize) * GridSize;
+			}
+			if (ContentBounds.Min.Y < Kept.Min.Y)
+			{
+				Kept.Min.Y = FMath::FloorToDouble(ContentBounds.Min.Y / GridSize) * GridSize;
+			}
+			if (ContentBounds.Max.X > Kept.Max.X)
+			{
+				Kept.Max.X = FMath::CeilToDouble(ContentBounds.Max.X / GridSize) * GridSize;
+			}
+			if (ContentBounds.Max.Y > Kept.Max.Y)
+			{
+				Kept.Max.Y = FMath::CeilToDouble(ContentBounds.Max.Y / GridSize) * GridSize;
+			}
+			Record.PlannedBounds = Kept;
+			Record.KeptBlockShift = KeptShift;
+		}
 		Record.VisitState = 2;
 		CommentApplicationOrder.Add(CommentIndex);
 		return true;
@@ -8631,7 +8983,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		for (FCommentRecord& Record : CommentRecords)
 		{
 			// A nested comment may split: its parent's bounds already cover every piece.
-			if (Record.Members.Num() < 2) { continue; }
+			if (Record.Members.Num() < 2 || Record.KeptBlockShift.IsSet()) { continue; }
 			const bool bSimple = !Record.Members.ContainsByPredicate(
 				[&FinalNodePositions, &SplitIndices](const UEdGraphNode* Member)
 				{
@@ -8742,7 +9094,7 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 		{
 			if (Resized.IsEmpty()) { break; }
 			FCommentRecord& Record = CommentRecords[CommentIndex];
-			if (SplitCoverage.Contains(Record.Comment)
+			if (SplitCoverage.Contains(Record.Comment) || Record.KeptBlockShift.IsSet()
 				|| !Record.Members.ContainsByPredicate([&Resized](const UEdGraphNode* Member)
 													   { return Resized.Contains(Member); }))
 			{
@@ -8775,10 +9127,13 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 	for (const int32 CommentIndex : CommentApplicationOrder)
 	{
 		FCommentRecord& Record = CommentRecords[CommentIndex];
-		Record.PlannedBounds.Min.X = FMath::FloorToDouble(Record.PlannedBounds.Min.X / GridSize) * GridSize;
-		Record.PlannedBounds.Min.Y = FMath::FloorToDouble(Record.PlannedBounds.Min.Y / GridSize) * GridSize;
-		Record.PlannedBounds.Max.X = FMath::CeilToDouble(Record.PlannedBounds.Max.X / GridSize) * GridSize;
-		Record.PlannedBounds.Max.Y = FMath::CeilToDouble(Record.PlannedBounds.Max.Y / GridSize) * GridSize;
+		if (!Record.KeptBlockShift.IsSet())
+		{
+			Record.PlannedBounds.Min.X = FMath::FloorToDouble(Record.PlannedBounds.Min.X / GridSize) * GridSize;
+			Record.PlannedBounds.Min.Y = FMath::FloorToDouble(Record.PlannedBounds.Min.Y / GridSize) * GridSize;
+			Record.PlannedBounds.Max.X = FMath::CeilToDouble(Record.PlannedBounds.Max.X / GridSize) * GridSize;
+			Record.PlannedBounds.Max.Y = FMath::CeilToDouble(Record.PlannedBounds.Max.Y / GridSize) * GridSize;
+		}
 		const bool bPositionChanged = Record.Comment->NodePosX != FMath::RoundToInt(Record.PlannedBounds.Min.X)
 								   || Record.Comment->NodePosY != FMath::RoundToInt(Record.PlannedBounds.Min.Y);
 		const bool bSizeChanged = Record.Comment->NodeWidth != FMath::RoundToInt(Record.PlannedBounds.GetSize().X)
@@ -8838,9 +9193,41 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 			}
 		}
 	};
-	for (FCommentRecord& Record : CommentRecords)
+	if (CVarExperimentNestedCommentsGrowParents.GetValueOnGameThread() != 0)
 	{
-		AbsorbEnclosed(Record.Comment, Record.Members, Record.PlannedBounds, Record.NonMembers);
+		// Inner comments first: a nested comment that grew around enclosed nodes keeps the padding of the
+		// comment around it, as the next press would draw it.
+		TArray<int32> AbsorbOrder = CommentApplicationOrder;
+		for (int32 CommentIndex = 0; CommentIndex < CommentRecords.Num(); ++CommentIndex)
+		{
+			AbsorbOrder.AddUnique(CommentIndex);
+		}
+		for (const int32 CommentIndex : AbsorbOrder)
+		{
+			FCommentRecord& Record = CommentRecords[CommentIndex];
+			for (const UEdGraphNode* Member : Record.Members)
+			{
+				const UEdGraphNode_Comment* MemberComment = Cast<UEdGraphNode_Comment>(Member);
+				const int32* MemberIndex = MemberComment != nullptr ? CommentRecordIndices.Find(MemberComment) : nullptr;
+				if (MemberIndex != nullptr && *MemberIndex != CommentIndex)
+				{
+					Record.PlannedBounds = Record.KeptBlockShift.IsSet()
+											 ? Record.PlannedBounds + CommentRecords[*MemberIndex].PlannedBounds
+											 : SnapToGrid(
+												   Record.PlannedBounds
+												   + InflateBox(CommentRecords[*MemberIndex].PlannedBounds, CommentPadding)
+											   );
+				}
+			}
+			AbsorbEnclosed(Record.Comment, Record.Members, Record.PlannedBounds, Record.NonMembers);
+		}
+	}
+	else
+	{
+		for (FCommentRecord& Record : CommentRecords)
+		{
+			AbsorbEnclosed(Record.Comment, Record.Members, Record.PlannedBounds, Record.NonMembers);
+		}
 	}
 	for (FCommentSplit& Split : CommentSplits)
 	{
@@ -9038,67 +9425,144 @@ FK2FormatResult FK2GraphFormatter::FormatInternal(
 				}
 				DocumentLanes.Add(FRerouteLane{ LaneY, Left, Right });
 			}
-			for (const int32 Index : LaneOrder)
+			// A request that failed can succeed once later lanes exist, which a second format would do.
+			// Retrying until a pass adds no lane makes the first format end where a second one would.
+			const bool bRetryFailedLanes = CVarExperimentLaneRetry.GetValueOnAnyThread() != 0;
+			const int32 LanesNearerSide = CVarExperimentLanesNearerSide.GetValueOnAnyThread();
+			const IConsoleVariable* LaneTraceVariable =
+				IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Debug.RouteTrace"));
+			const FString LaneTraceFilter = LaneTraceVariable != nullptr ? LaneTraceVariable->GetString() : FString();
+			TArray<int32> FailedLaneRequests;
+			for (int32 LanePass = 0; LanePass <= RerouteEdges.Num(); ++LanePass)
 			{
-				FRerouteEdge& Edge = RerouteEdges[Index];
-				if (Edge.bReservationOnly || Edge.bExistingGeneratedRoute || Edge.OutputPin == nullptr
-					|| Edge.InputPin == nullptr || (!Edge.bExecution && !LaneSettings.bRouteDataWires)
-					|| Edge.InputPin->LinkedTo.Num() != 1)
+				const TArray<int32> PassOrder = LanePass == 0 ? LaneOrder : FailedLaneRequests;
+				FailedLaneRequests.Reset();
+				bool bAddedLane = false;
+				for (const int32 Index : PassOrder)
 				{
-					continue;
-				}
-				UEdGraphNode* OutputNode = Edge.OutputPin->GetOwningNodeUnchecked();
-				UEdGraphNode* InputNode = Edge.InputPin->GetOwningNodeUnchecked();
-				if (OutputNode->IsA<UK2Node_Knot>() || InputNode->IsA<UK2Node_Knot>()
-					|| Edge.InputAnchor.X < Edge.OutputAnchor.X + 2.0 * LayoutCellSize)
-				{
-					continue;
-				}
-				const TArray<FVector2D> Direct =
-					FK2RerouteRouter::BuildRenderedPolyline(TArray<FVector2D>{ Edge.OutputAnchor, Edge.InputAnchor });
-				bool bUnderNode = false;
-				for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : LaneObstacles)
-				{
-					if (Obstacle.Key == OutputNode || Obstacle.Key == InputNode) { continue; }
-					for (int32 Point = 1; Point < Direct.Num() && !bUnderNode; ++Point)
+					FRerouteEdge& Edge = RerouteEdges[Index];
+					if (Edge.bReservationOnly || Edge.bExistingGeneratedRoute || Edge.OutputPin == nullptr
+						|| Edge.InputPin == nullptr || (!Edge.bExecution && !LaneSettings.bRouteDataWires)
+						|| (Edge.InputPin->LinkedTo.Num() != 1 && !(Edge.bExecution && LaneSettings.bAllowMergeInputs)))
 					{
-						bUnderNode = SegmentIntersectsBoxInterior(Direct[Point - 1], Direct[Point], Obstacle.Value);
+						continue;
 					}
-					if (bUnderNode) { break; }
+					UEdGraphNode* OutputNode = Edge.OutputPin->GetOwningNodeUnchecked();
+					UEdGraphNode* InputNode = Edge.InputPin->GetOwningNodeUnchecked();
+					if (OutputNode->IsA<UK2Node_Knot>() || InputNode->IsA<UK2Node_Knot>()
+						|| Edge.InputAnchor.X < Edge.OutputAnchor.X + 2.0 * LayoutCellSize)
+					{
+						continue;
+					}
+					const TArray<FVector2D> Direct =
+						FK2RerouteRouter::BuildRenderedPolyline(TArray<FVector2D>{ Edge.OutputAnchor, Edge.InputAnchor });
+					bool bUnderNode = false;
+					for (const TPair<UEdGraphNode*, FBox2D>& Obstacle : LaneObstacles)
+					{
+						if (Obstacle.Key == OutputNode || Obstacle.Key == InputNode) { continue; }
+						for (int32 Point = 1; Point < Direct.Num() && !bUnderNode; ++Point)
+						{
+							bUnderNode = SegmentIntersectsBoxInterior(Direct[Point - 1], Direct[Point], Obstacle.Value);
+						}
+						if (bUnderNode) { break; }
+					}
+
+					const bool bTraceLane = !LaneTraceFilter.IsEmpty() && Edge.StableKey.Contains(LaneTraceFilter);
+					if (bTraceLane)
+					{
+						Result.Diagnostics.Add(
+							FString::Printf(
+								TEXT("Trace lane pass %d: out (%.0f,%.0f) in (%.0f,%.0f) under-node %d, lanes taken %d"),
+								LanePass,
+								Edge.OutputAnchor.X,
+								Edge.OutputAnchor.Y,
+								Edge.InputAnchor.X,
+								Edge.InputAnchor.Y,
+								bUnderNode,
+								DocumentLanes.Num()
+							)
+						);
+						for (const FRerouteLane& Lane : DocumentLanes)
+						{
+							Result.Diagnostics.Add(
+								FString::Printf(TEXT("Trace lane taken: y %.0f x %.0f..%.0f"), Lane.Y, Lane.Left, Lane.Right)
+							);
+						}
+					}
+					if (!bUnderNode) { continue; }
+					FLaneRequest Request;
+					Request.Key = Edge.StableKey;
+					Request.Source = Edge.OutputAnchor;
+					Request.Target = Edge.InputAnchor;
+					Request.SourceNode = OutputNode;
+					Request.TargetNode = InputNode;
+					Request.SourcePin = Edge.OutputPin;
+					Request.TargetPin = Edge.InputPin;
+					Request.bAbove = Edge.InputPin->PinName == UEdGraphSchema_K2::PN_Self;
+					if (LanesNearerSide == 2)
+					{
+						for (int32 OtherIndex = 0; OtherIndex < RerouteEdges.Num(); ++OtherIndex)
+						{
+							const FRerouteEdge& Other = RerouteEdges[OtherIndex];
+							if (OtherIndex == Index || Other.OutputPin == nullptr || Other.InputPin == nullptr)
+							{
+								continue;
+							}
+							TArray<FVector2D> Logical{ Other.OutputAnchor };
+							if (Other.bExistingGeneratedRoute) { Logical.Append(Other.PreferredWaypoints); }
+							Logical.Add(Other.InputAnchor);
+							TArray<FVector2D> Drawn = FK2RerouteRouter::BuildRenderedPolyline(Logical);
+							FBox2D Bounds(EForceInit::ForceInit);
+							for (const FVector2D& Point : Drawn)
+							{
+								Bounds += Point;
+							}
+							Request.OtherWires.Emplace(Bounds, MoveTemp(Drawn));
+						}
+					}
+					bool bClear = false;
+					TArray<FVector2D> Centres = PlanRerouteLane(
+						Request,
+						LaneObstacles,
+						DocumentLanes,
+						LayoutCellSize,
+						GridSize,
+						Style.bColumnReroutes,
+						LaneSettings.MaxKnotsPerWire,
+						false,
+						bClear,
+						LanesNearerSide
+					);
+
+					if (bTraceLane)
+					{
+						FString Text;
+						for (const FVector2D& Centre : Centres)
+						{
+							Text += FString::Printf(TEXT("(%.0f,%.0f)"), Centre.X, Centre.Y);
+						}
+						Result.Diagnostics.Add(
+							FString::Printf(TEXT("Trace lane result: %s"), Text.IsEmpty() ? TEXT("none") : *Text)
+						);
+					}
+					if (Centres.IsEmpty())
+					{
+						FailedLaneRequests.Add(Index);
+						continue;
+					}
+					bAddedLane = true;
+					FPlannedReroute& Planned = LaneRoutes.AddDefaulted_GetRef();
+					Planned.Edge = Edge;
+					Planned.Waypoints = Centres;
+					Planned.OutputNode = OutputNode;
+					Planned.InputNode = InputNode;
+					Planned.OutputPinId = Edge.OutputPin->PinId;
+					Planned.InputPinId = Edge.InputPin->PinId;
+					// The router reserves the lane and leaves this wire alone.
+					Edge.bExistingGeneratedRoute = true;
+					Edge.PreferredWaypoints = MoveTemp(Centres);
 				}
-
-				if (!bUnderNode) { continue; }
-				FLaneRequest Request;
-				Request.Key = Edge.StableKey;
-				Request.Source = Edge.OutputAnchor;
-				Request.Target = Edge.InputAnchor;
-				Request.SourceNode = OutputNode;
-				Request.TargetNode = InputNode;
-				Request.bAbove = Edge.InputPin->PinName == UEdGraphSchema_K2::PN_Self;
-				bool bClear = false;
-				TArray<FVector2D> Centres = PlanRerouteLane(
-					Request,
-					LaneObstacles,
-					DocumentLanes,
-					LayoutCellSize,
-					GridSize,
-					Style.bColumnReroutes,
-					LaneSettings.MaxKnotsPerWire,
-					false,
-					bClear
-				);
-
-				if (Centres.IsEmpty()) { continue; }
-				FPlannedReroute& Planned = LaneRoutes.AddDefaulted_GetRef();
-				Planned.Edge = Edge;
-				Planned.Waypoints = Centres;
-				Planned.OutputNode = OutputNode;
-				Planned.InputNode = InputNode;
-				Planned.OutputPinId = Edge.OutputPin->PinId;
-				Planned.InputPinId = Edge.InputPin->PinId;
-				// The router reserves the lane and leaves this wire alone.
-				Edge.bExistingGeneratedRoute = true;
-				Edge.PreferredWaypoints = MoveTemp(Centres);
+				if (!bRetryFailedLanes || !bAddedLane || FailedLaneRequests.IsEmpty()) { break; }
 			}
 		}
 		ReroutePlan = FK2RerouteRouter::Plan(RerouteEdges, RerouteObstacles, Scope, LaneSettings, GridSize);

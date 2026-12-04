@@ -23,6 +23,7 @@
 #include "K2/GraphGeometrySnapshot.h"
 #include "K2/K2ExecutionSpine.h"
 #include "K2/K2LayoutCore.h"
+#include "K2/K2RerouteRouter.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_ExecutionSequence.h"
@@ -1549,6 +1550,79 @@ bool FK2ContractPartialSelectionTest::RunTest(const FString& Parameters)
 	TestTrue(
 		TEXT("press two changes nothing"), First.Positions.OrderIndependentCompareEqual(Capture(*Fixture.Graph).Positions)
 	);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractExecRouteInstallTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.Routing.ExecRouteInstall",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractExecRouteInstallTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	// A backward exec wire needs a route. Its source is an exec output, which holds one link, so the
+	// schema answers "break others" for the first knot.
+	const auto RouteOnce = [this](const bool bReplaceExclusiveSourceLink, const TCHAR* Label)
+	{
+		FFixture Fixture;
+		UK2Node_CustomEvent* Start = Fixture.AddEvent(TEXT("Start"), FVector2D(600.0, 0.0));
+		UK2Node_CallFunction* Print =
+			Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(0.0, 0.0));
+		if (!TestTrue(
+				TEXT("the wire is linked"),
+				Fixture.Connect(*Start, UEdGraphSchema_K2::PN_Then, *Print, UEdGraphSchema_K2::PN_Execute)
+			))
+		{
+			return;
+		}
+		UEdGraphPin* Then = Start->FindPin(UEdGraphSchema_K2::PN_Then, EGPD_Output);
+		UEdGraphPin* Execute = Print->FindPin(UEdGraphSchema_K2::PN_Execute, EGPD_Input);
+		FRerouteEdge Edge;
+		Edge.OutputPin = Then;
+		Edge.InputPin = Execute;
+		Edge.OutputAnchor = FVector2D(700.0, 40.0);
+		Edge.InputAnchor = FVector2D(0.0, 40.0);
+		Edge.StableKey = TEXT("ExecRouteInstall.Edge");
+		Edge.bExecution = true;
+		FRerouteSettings Settings;
+		Settings.bReplaceExclusiveSourceLink = bReplaceExclusiveSourceLink;
+		const TSet<UEdGraphNode*> Scope = { Start, Print };
+		const FReroutePlan Plan =
+			FK2RerouteRouter::Plan(MakeArrayView(&Edge, 1), TConstArrayView<FRerouteObstacle>(), Scope, Settings, 16.0);
+		if (!TestEqual(*FString::Printf(TEXT("%s: one route is planned"), Label), Plan.Routes.Num(), 1)) { return; }
+		const FRerouteResult Result = FK2RerouteRouter::ApplyPlan(*Fixture.Graph, Plan);
+		TestFalse(*FString::Printf(TEXT("%s: topology intact"), Label), Result.HasFatalError());
+		TestEqual(*FString::Printf(TEXT("%s: the exec output keeps one link"), Label), Then->LinkedTo.Num(), 1);
+		// Follow the chain from the exec output: it must end at the print's exec input.
+		const UEdGraphPin* Current = Then->LinkedTo.IsEmpty() ? nullptr : Then->LinkedTo[0];
+		int32 Knots = 0;
+		while (Current != nullptr && Current->GetOwningNode()->IsA<UK2Node_Knot>() && Knots < 16)
+		{
+			++Knots;
+			const UEdGraphPin* KnotOutput = CastChecked<UK2Node_Knot>(Current->GetOwningNode())->GetOutputPin();
+			Current = KnotOutput->LinkedTo.Num() == 1 ? KnotOutput->LinkedTo[0] : nullptr;
+		}
+		TestTrue(*FString::Printf(TEXT("%s: the chain ends at the print"), Label), Current == Execute);
+		if (bReplaceExclusiveSourceLink)
+		{
+			TestTrue(
+				TEXT("with the setting on the route is installed"), Result.CreatedKnots > 0 && Knots == Result.CreatedKnots
+			);
+		}
+		else
+		{
+			TestEqual(TEXT("with the setting off the schema rejects the route"), Result.CreatedKnots, 0);
+			TestTrue(
+				TEXT("with the setting off the rejection is reported"),
+				Result.Diagnostics.ContainsByPredicate([](const FString& Line)
+													   { return Line.Contains(TEXT("schema rejected")); })
+			);
+		}
+	};
+	RouteOnce(false, TEXT("off"));
+	RouteOnce(true, TEXT("on"));
 	return true;
 }
 } // namespace GraphFormatter::K2::Tests::StyleContract

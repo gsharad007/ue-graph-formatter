@@ -104,6 +104,8 @@ struct FPortSnapshot
 	bool bPreferredExecutionPort{ false };
 	// The node's Target input (UEdGraphSchema_K2::PN_Self). Inputs feeding it are placed above the node.
 	bool bSelfTarget{ false };
+	// A delegate pin, such as the output of a custom event that a Bind node reads.
+	bool bDelegate{ false };
 };
 
 /** Kind of execution entry point a node represents, as classified by the graph adapter. */
@@ -261,6 +263,67 @@ struct FLayoutSettings
 	 * not the first column. Entry nodes have no exec input and stay in the first column.
 	 */
 	bool bFloatingStartsBesideReader{ false };
+	/**
+	 * Experiment: the nodes of an execution cycle take columns in exec order from the cycle's entry,
+	 * so only the edges that close the cycle point backward. Off: a cycle shares one column.
+	 */
+	bool bRankLoopBodies{ false };
+	/**
+	 * Experiment: a branch slice also moves back toward its spine until it is the slice gap clear of
+	 * what it overlaps in X. Off: slices only move away from the spine.
+	 */
+	bool bBranchSlicesMoveTowardSpine{ false };
+	/**
+	 * Experiment: the inputs of a stacked input sit in a column to its left, top-aligned with it, and
+	 * the gap before the reader's column widens to fit them, for readers whose input tree is at least
+	 * this many levels deep (a reader's own inputs are level 1). A reader's own inputs still stack below
+	 * it. 0: off, inputs of inputs stack below their own reader (I2).
+	 */
+	int32 DeepInputsGrowLeftMinDepth{ 0 };
+	/**
+	 * Experiment: a stacked input with at least this many stacked inputs of its own puts them in a column
+	 * to its left, as DeepInputsGrowLeftMinDepth does, whatever the depth. 0: off.
+	 */
+	int32 WideInputsGrowLeftMinInputs{ 0 };
+	/**
+	 * Experiment: in a column of inputs to the left of their reader, each input moves down until its
+	 * output pin is level with the pin it feeds, and inputs sit one microgrid apart instead of one per
+	 * grid line, and the column keeps a cell clear of the reader when a wire from outside the column also
+	 * feeds it. Off: the first input is top-aligned with the reader, the next ones one per grid line.
+	 */
+	bool bLeftInputsAlignToPins{ false };
+	/** Experiment: extra grid cells before a column whose inputs grow left, for wires that pass it. */
+	int32 LeftInputsExtraGapCells{ 0 };
+	/**
+	 * Experiment (Document): within a lifecycle band, a subsection whose exec nodes read a value from
+	 * another subsection's exec node comes after it. 1: the provider moves up to just before its
+	 * first reader. 2: also, each reader follows its provider right after it. 0: off.
+	 */
+	int32 ReadersFollowProviders{ 0 };
+	/**
+	 * Experiment: an input with no placed reader (a value nothing reads, or a pure-data cycle) is placed
+	 * where its whole input stack is clear of other nodes, not only its own box. Off: only the input's
+	 * own box is checked, so its stack may land on another stack.
+	 */
+	bool bStackFootprintAnchors{ false };
+	/**
+	 * Experiment (Document): an event whose delegate pin feeds a node in another subsection (a Bind
+	 * node) is read right after that subsection. When nothing but other events it binds sits between
+	 * them, the event moves right until it ends one cell left of that node, so the delegate wire is
+	 * short and runs forward. Off: subsections keep band and name order.
+	 */
+	bool bBoundEventsFollowBinder{ false };
+	/**
+	 * Experiment (Document): an input whose execution readers, direct or through other inputs, sit in two
+	 * or more slices of one branching node, and none in that node's own slice, stacks under that node
+	 * instead of under its first reader, so its wires run forward into every slice. Off: R6 (earliest reader).
+	 */
+	bool bSharedInputsAtFork{ false };
+	/**
+	 * Experiment (Document): subsections that follow each other and hold only nodes with no wire share one
+	 * row, left to right, instead of one slice each. Off: every subsection is its own slice.
+	 */
+	bool bUnwiredNodesShareRow{ false };
 	/** Emit planned waypoints at the input and output edge of every column a long execution edge spans. */
 	bool bColumnEdgeRouteWaypoints{ false };
 	/**

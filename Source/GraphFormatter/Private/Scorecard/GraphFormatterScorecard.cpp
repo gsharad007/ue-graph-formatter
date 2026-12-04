@@ -423,6 +423,79 @@ bool BuildScope(UEdGraph& Graph, TSet<UEdGraphNode*>& OutScope)
 	return RealNodes >= 2;
 }
 
+TAutoConsoleVariable<int32> CVarCollapseUserReroutes(
+	TEXT("GraphFormatter.Experiment.CollapseUserReroutes"),
+	0,
+	TEXT("Scorecard only: before formatting the transient copy, replace user reroute nets by direct links ")
+		TEXT("from their source pins to their reader pins. 0: off; 1: every net; 2: nets with one source and one ")
+			TEXT("reader; 3: nets with one reader.")
+);
+
+/** Replaces user reroute nets with direct links; returns the number of knots removed. */
+int32 CollapseUserReroutes(UEdGraph& Graph, const int32 Mode)
+{
+	TArray<UK2Node_Knot*> Knots;
+	for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+	{
+		UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Pointer.Get());
+		if (Knot != nullptr && !K2::FK2RerouteRouter::IsGeneratedRerouteNode(Knot) && Knot->GetInputPin() != nullptr
+			&& Knot->GetOutputPin() != nullptr)
+		{
+			Knots.Add(Knot);
+		}
+	}
+	TSet<UK2Node_Knot*> Visited;
+	int32 Removed = 0;
+	for (UK2Node_Knot* Start : Knots)
+	{
+		if (Visited.Contains(Start)) { continue; }
+		TArray<UK2Node_Knot*> Net;
+		TArray<UK2Node_Knot*> Pending{ Start };
+		Visited.Add(Start);
+		TArray<UEdGraphPin*> Sources;
+		TArray<UEdGraphPin*> Readers;
+		bool bKeep = false;
+		while (!Pending.IsEmpty())
+		{
+			UK2Node_Knot* Knot = Pending.Pop(EAllowShrinking::No);
+			Net.Add(Knot);
+			bKeep |= !Knot->NodeComment.IsEmpty() || K2::FK2RerouteRouter::IsGeneratedRerouteNode(Knot);
+			for (UEdGraphPin* Pin : { Knot->GetInputPin(), Knot->GetOutputPin() })
+			{
+				for (UEdGraphPin* Linked : Pin->LinkedTo)
+				{
+					UK2Node_Knot* Other = Linked != nullptr ? Cast<UK2Node_Knot>(Linked->GetOwningNode()) : nullptr;
+					if (Other != nullptr)
+					{
+						if (!Visited.Contains(Other))
+						{
+							Visited.Add(Other);
+							Pending.Add(Other);
+						}
+					}
+					else if (Linked != nullptr) { (Pin == Knot->GetInputPin() ? Sources : Readers).AddUnique(Linked); }
+				}
+			}
+		}
+		if (bKeep || Sources.IsEmpty() || Readers.IsEmpty() || (Sources.Num() > 1 && Readers.Num() > 1)) { continue; }
+		if ((Mode == 2 && (Sources.Num() > 1 || Readers.Num() > 1)) || (Mode == 3 && Readers.Num() > 1)) { continue; }
+		for (UK2Node_Knot* Knot : Net)
+		{
+			Knot->BreakAllNodeLinks();
+			Graph.RemoveNode(Knot);
+			++Removed;
+		}
+		for (UEdGraphPin* Source : Sources)
+		{
+			for (UEdGraphPin* Reader : Readers)
+			{
+				if (!Source->LinkedTo.Contains(Reader)) { Source->MakeLinkTo(Reader, false); }
+			}
+		}
+	}
+	return Removed;
+}
+
 [[nodiscard]]
 UEdGraph* FindDuplicatedGraph(UBlueprint& Duplicate, const UEdGraph& Source)
 {
@@ -683,12 +756,19 @@ void RunScorecard(const TArray<FString>& Arguments)
 				TEXT("benchmark_before"), MetricsToJson(Benchmark::MeasureGraphQuality(*Graph, Geometry, Baseline, 16.0))
 			);
 
+			K2::FGraphGeometrySnapshot FormatGeometry = Geometry;
+			if (const int32 CollapseMode = CVarCollapseUserReroutes.GetValueOnAnyThread();
+				CollapseMode != 0 && CollapseUserReroutes(*Graph, CollapseMode) > 0)
+			{
+				if (!BuildScope(*Graph, Scope)) { continue; }
+				FormatGeometry = MeasureGraph(*Graph);
+			}
 			const double FormatStart = FPlatformTime::Seconds();
 			const K2::FK2FormatResult First =
-				K2::FK2GraphFormatter::Format(*Graph, Geometry, Scope, bRouteWires, *Settings);
+				K2::FK2GraphFormatter::Format(*Graph, FormatGeometry, Scope, bRouteWires, *Settings);
 			Record->SetNumberField(TEXT("format_seconds"), FPlatformTime::Seconds() - FormatStart);
 			Record->SetObjectField(TEXT("result"), ResultToJson(First));
-			Record->SetObjectField(TEXT("after"), CaptureState(*Graph, &Geometry));
+			Record->SetObjectField(TEXT("after"), CaptureState(*Graph, &FormatGeometry));
 
 			// When the gate rejected or trimmed the full layout, show what it proposed: a fresh copy of
 			// the source graph with the candidate positions applied, without routing.

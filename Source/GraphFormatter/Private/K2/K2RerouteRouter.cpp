@@ -35,6 +35,12 @@ constexpr double SplineFlatteningTolerance = 0.5;
 constexpr int32 MaximumSplineSubdivisionDepth = 12;
 constexpr double MinimumParallelCosine = 0.9396926207859084; // cos(20 degrees)
 
+TAutoConsoleVariable<FString> CVarDebugRouteTrace(
+	TEXT("GraphFormatter.Debug.RouteTrace"),
+	TEXT(""),
+	TEXT("Debug: a wire whose stable key contains this text reports every route candidate and why it was rejected. Empty (default) is off.")
+);
+
 struct FRoutePlanningBudget
 {
 	int32 RemainingComparisons = 0;
@@ -471,7 +477,8 @@ bool CandidateKnotBoundsCollide(
 	const FRouteGeometry& Candidate,
 	TConstArrayView<FRerouteObstacle> Obstacles,
 	TConstArrayView<FReservedRoute> ReservedRoutes,
-	FRoutePlanningBudget& Budget
+	FRoutePlanningBudget& Budget,
+	FString* OutHit = nullptr
 )
 {
 	for (int32 FirstIndex = 0; FirstIndex < Candidate.KnotBounds.Num(); ++FirstIndex)
@@ -481,6 +488,7 @@ bool CandidateKnotBoundsCollide(
 			if (!Budget.TryConsume()) { return false; }
 			if (BoxesOverlapWithPositiveArea(Candidate.KnotBounds[FirstIndex], Candidate.KnotBounds[SecondIndex]))
 			{
+				if (OutHit != nullptr) { *OutHit = TEXT("own knots"); }
 				return true;
 			}
 		}
@@ -498,7 +506,19 @@ bool CandidateKnotBoundsCollide(
 		for (const FBox2D& CandidateKnot : Candidate.KnotBounds)
 		{
 			if (!Budget.TryConsume()) { return false; }
-			if (BoxesOverlapWithPositiveArea(CandidateKnot, Obstacle.Bounds)) { return true; }
+			if (BoxesOverlapWithPositiveArea(CandidateKnot, Obstacle.Bounds))
+			{
+				if (OutHit != nullptr)
+				{
+					*OutHit = FString::Printf(
+						TEXT("node %s at (%.0f,%.0f)"),
+						Obstacle.Node != nullptr ? *Obstacle.Node->GetName() : TEXT("?"),
+						CandidateKnot.GetCenter().X,
+						CandidateKnot.GetCenter().Y
+					);
+				}
+				return true;
+			}
 		}
 	}
 	for (const FReservedRoute& Reserved : ReservedRoutes)
@@ -512,7 +532,19 @@ bool CandidateKnotBoundsCollide(
 			for (const FBox2D& ReservedKnot : Reserved.KnotBounds)
 			{
 				if (!Budget.TryConsume()) { return false; }
-				if (BoxesOverlapWithPositiveArea(CandidateKnot, ReservedKnot)) { return true; }
+				if (BoxesOverlapWithPositiveArea(CandidateKnot, ReservedKnot))
+				{
+					if (OutHit != nullptr)
+					{
+						*OutHit = FString::Printf(
+							TEXT("route %s at (%.0f,%.0f)"),
+							*Reserved.StableKey.Right(40),
+							CandidateKnot.GetCenter().X,
+							CandidateKnot.GetCenter().Y
+						);
+					}
+					return true;
+				}
 			}
 		}
 	}
@@ -528,7 +560,8 @@ bool RenderedPolylineIntersectsAnyObstacle(
 	const bool bReverseOutputTangent,
 	const bool bReverseInputTangent,
 	const double Clearance,
-	FRoutePlanningBudget& Budget
+	FRoutePlanningBudget& Budget,
+	const UEdGraphNode** OutHitNode = nullptr
 )
 {
 	for (const FRerouteObstacle& Obstacle : Obstacles)
@@ -578,6 +611,7 @@ bool RenderedPolylineIntersectsAnyObstacle(
 					Geometry.RenderedPoints[PointIndex - 1], Geometry.RenderedPoints[PointIndex], EffectiveBounds
 				))
 			{
+				if (OutHitNode != nullptr) { *OutHitNode = Obstacle.Node; }
 				return true;
 			}
 		}
@@ -834,11 +868,23 @@ TArray<FVector2D> BuildRoute(
 	const double GridSize,
 	FRoutePlanningBudget& Budget,
 	bool& bOutRouteRequired,
-	FString& OutFailure
+	FString& OutFailure,
+	TArray<FString>* OutTrace = nullptr
 )
 {
 	bOutRouteRequired = false;
 	OutFailure.Reset();
+	const FString TraceFilter = CVarDebugRouteTrace.GetValueOnAnyThread();
+	const bool bTrace = OutTrace != nullptr && !TraceFilter.IsEmpty() && Edge.StableKey.Contains(TraceFilter);
+	const auto PointsText = [](TConstArrayView<FVector2D> Points)
+	{
+		FString Text;
+		for (const FVector2D& Point : Points)
+		{
+			Text += FString::Printf(TEXT("(%.0f,%.0f)"), Point.X, Point.Y);
+		}
+		return Text;
+	};
 	UEdGraphNode* OutputNode = Edge.OutputPin ? Edge.OutputPin->GetOwningNodeUnchecked() : nullptr;
 	UEdGraphNode* InputNode = Edge.InputPin ? Edge.InputPin->GetOwningNodeUnchecked() : nullptr;
 	const double Clearance = Settings.ObstacleClearance;
@@ -869,8 +915,33 @@ TArray<FVector2D> BuildRoute(
 	// A layout-core hint that reduces to the clear direct connection must never bend a straight
 	// execution wire. Diagonal hints are ignored because generated knot plans are orthogonal.
 	const bool bHasPreferredRoute = PreferredRoute.Num() >= 3 && IsOrthogonalPolyline(PreferredRoute);
-	const bool bColumnRule = Settings.bColumnReroutes && !Edge.ColumnSpans.IsEmpty();
+	// Column knots on a straight exec wire would sit on the line itself and add nothing.
+	const bool bStraightExecution = Edge.bExecution && Settings.bReplaceExclusiveSourceLink
+								 && FMath::IsNearlyEqual(Edge.OutputAnchor.Y, Edge.InputAnchor.Y, 1.0);
+	const bool bColumnRule = Settings.bColumnReroutes && !Edge.ColumnSpans.IsEmpty() && !bStraightExecution;
 	const bool bDefectRoute = bBackward || bObstructed || bWireConflict || bLongData || bHasPreferredRoute;
+	if (bTrace)
+	{
+		OutTrace->Add(
+			FString::Printf(
+				TEXT("Trace %s: out (%.0f,%.0f) in (%.0f,%.0f) backward %d obstructed %d wire-conflict %d long-data %d preferred %d column-rule %d spans %d gutters %d lane %s"),
+				*Edge.StableKey.Right(60),
+				Edge.OutputAnchor.X,
+				Edge.OutputAnchor.Y,
+				Edge.InputAnchor.X,
+				Edge.InputAnchor.Y,
+				bBackward,
+				bObstructed,
+				bWireConflict,
+				bLongData,
+				bHasPreferredRoute,
+				bColumnRule,
+				Edge.ColumnSpans.Num(),
+				Edge.GutterLanesY.Num(),
+				Edge.PreferredLaneY.IsSet() ? *FString::Printf(TEXT("%.0f"), Edge.PreferredLaneY.GetValue()) : TEXT("-")
+			)
+		);
+	}
 	if (!bDefectRoute && !bColumnRule) { return {}; }
 	// The column rule alone is presentation: if no column route is safe the wire stays direct
 	// without being reported as a failed required route.
@@ -907,6 +978,18 @@ TArray<FVector2D> BuildRoute(
 	}
 	TopCandidate = Snap(TopCandidate, GridSize);
 	BottomCandidate = Snap(BottomCandidate, GridSize);
+	if (bTrace)
+	{
+		OutTrace->Add(
+			FString::Printf(
+				TEXT("Trace lanes: top %.0f bottom %.0f channel %.0f reserved %d"),
+				TopCandidate,
+				BottomCandidate,
+				Channel,
+				ReservedRoutes.Num()
+			)
+		);
+	}
 
 	TArray<FVector2D> BestRoute;
 	double BestScore = TNumericLimits<double>::Max();
@@ -919,16 +1002,35 @@ TArray<FVector2D> BuildRoute(
 	{
 		if (Budget.bExhausted) { return; }
 		Candidate = bKeepCollinear ? RemoveRepeatedPoints(MoveTemp(Candidate)) : SimplifyPolyline(MoveTemp(Candidate));
+		const auto TraceReject = [&](const TCHAR* Reason)
+		{
+			if (bTrace)
+			{
+				OutTrace->Add(FString::Printf(TEXT("Trace order %d: %s %s"), Order, Reason, *PointsText(Candidate)));
+			}
+		};
 		if (Candidate.Num() < 3 || !IsOrthogonalPolyline(Candidate)
 			|| !CandidatePreservesEndpointKnotTangents(Candidate, Edge, OutputNode, InputNode))
 		{
+			TraceReject(TEXT("shape"));
 			return;
 		}
 		const FRouteGeometry CandidateGeometry =
 			MakeRouteGeometry(Candidate, Edge.bReverseOutputTangent, Edge.bReverseInputTangent);
-		if (RenderedPolylineSelfIntersects(CandidateGeometry, Budget) || Budget.bExhausted
-			|| CandidateKnotBoundsCollide(CandidateGeometry, Obstacles, ReservedRoutes, Budget) || Budget.bExhausted
-			|| RenderedPolylineIntersectsAnyObstacle(
+		if (RenderedPolylineSelfIntersects(CandidateGeometry, Budget) || Budget.bExhausted)
+		{
+			TraceReject(TEXT("self-crossing"));
+			return;
+		}
+		FString KnotHit;
+		if (CandidateKnotBoundsCollide(CandidateGeometry, Obstacles, ReservedRoutes, Budget, bTrace ? &KnotHit : nullptr)
+			|| Budget.bExhausted)
+		{
+			TraceReject(*FString::Printf(TEXT("knot-collision %s"), *KnotHit));
+			return;
+		}
+		const UEdGraphNode* HitNode = nullptr;
+		if (RenderedPolylineIntersectsAnyObstacle(
 				CandidateGeometry,
 				Candidate,
 				Obstacles,
@@ -937,17 +1039,23 @@ TArray<FVector2D> BuildRoute(
 				Edge.bReverseOutputTangent,
 				Edge.bReverseInputTangent,
 				Clearance,
-				Budget
+				Budget,
+				&HitNode
 			)
 			|| Budget.bExhausted)
 		{
+			TraceReject(*FString::Printf(TEXT("hits %s"), HitNode != nullptr ? *HitNode->GetName() : TEXT("?")));
 			return;
 		}
 
 		bFoundObstacleClearRoute = true;
 		const int32 RequiredKnots = Candidate.Num() - 2;
 		MinimumRequiredKnots = FMath::Min(MinimumRequiredKnots, RequiredKnots);
-		if (RequiredKnots > Settings.MaxKnotsPerWire) { return; }
+		if (RequiredKnots > Settings.MaxKnotsPerWire)
+		{
+			TraceReject(TEXT("too-many-knots"));
+			return;
+		}
 
 		const TMap<FString, int32> CandidateIntersectionCounts =
 			CollectRouteIntersectionCounts(CandidateGeometry, Edge, ReservedRoutes, Budget);
@@ -960,6 +1068,7 @@ TArray<FVector2D> BuildRoute(
 		}
 		if (AddedCrossings > 0 && !bObstructed)
 		{
+			TraceReject(TEXT("adds-crossings"));
 			bRejectedCrossingRegression = true;
 			return;
 		}
@@ -969,6 +1078,14 @@ TArray<FVector2D> BuildRoute(
 					 + AddedCrossingCost(AddedCrossings);
 		if (Budget.bExhausted) { return; }
 		Score -= Bonus;
+		if (bTrace)
+		{
+			OutTrace->Add(
+				FString::Printf(
+					TEXT("Trace order %d: clear, score %.0f, crossings +%d %s"), Order, Score, AddedCrossings, *PointsText(Candidate)
+				)
+			);
+		}
 		if (Score < BestScore - UE_DOUBLE_SMALL_NUMBER || (FMath::IsNearlyEqual(Score, BestScore) && Order < BestOrder))
 		{
 			BestScore = Score;
@@ -1201,13 +1318,15 @@ bool CanStageDirectConnection(
 	UEdGraphPin& First,
 	UEdGraphPin& Second,
 	const bool bMayReplaceSecondPinLink,
-	ECanCreateConnectionResponse* OutResponse = nullptr
+	ECanCreateConnectionResponse* OutResponse = nullptr,
+	const bool bMayReplaceFirstPinLink = false
 )
 {
 	const FPinConnectionResponse Response = Schema.CanCreateConnection(&First, &Second);
 	if (OutResponse != nullptr) { *OutResponse = Response.Response.GetValue(); }
 	return Response.Response == CONNECT_RESPONSE_MAKE
-		|| (bMayReplaceSecondPinLink && Response.Response == CONNECT_RESPONSE_BREAK_OTHERS_B);
+		|| (bMayReplaceSecondPinLink && Response.Response == CONNECT_RESPONSE_BREAK_OTHERS_B)
+		|| (bMayReplaceFirstPinLink && Response.Response == CONNECT_RESPONSE_BREAK_OTHERS_A);
 }
 
 void RemoveFailedKnots(UEdGraph& Graph, TArray<UK2Node_Knot*>& Knots)
@@ -1266,6 +1385,8 @@ bool InstallRoute(
 	UEdGraph& Graph,
 	const UEdGraphSchema_K2& Schema,
 	const FPlannedReroute& PlannedRoute,
+	const bool bReplaceExclusiveSourceLink,
+	const bool bAllowMergeInputs,
 	TArray<UK2Node_Knot*>& OutKnots,
 	FString& OutFailure,
 	bool& bOutTopologyRestorationFailed
@@ -1281,12 +1402,15 @@ bool InstallRoute(
 	};
 	UEdGraphPin* OutputPin = ResolveLivePin(PlannedRoute.OutputNode, PlannedRoute.OutputPinId);
 	UEdGraphPin* InputPin = ResolveLivePin(PlannedRoute.InputNode, PlannedRoute.InputPinId);
-	if (OutputPin == nullptr || InputPin == nullptr || InputPin->LinkedTo.Num() != 1
+	// A merge input keeps its other links; the count after install must match the count before.
+	const bool bMergeInput = bAllowMergeInputs && Edge.bExecution && InputPin != nullptr && InputPin->LinkedTo.Num() > 1;
+	if (OutputPin == nullptr || InputPin == nullptr || (InputPin->LinkedTo.Num() != 1 && !bMergeInput)
 		|| !HasExactMutualLink(*OutputPin, *InputPin))
 	{
 		OutFailure = TEXT("The original exclusive-input, exact reciprocal direct link no longer exists.");
 		return false;
 	}
+	const int32 OriginalInputLinkCount = InputPin->LinkedTo.Num();
 	const FEdGraphPinType RoutePinType =
 		OutputPin->PinType.PinCategory != UEdGraphSchema_K2::PC_Wildcard ? OutputPin->PinType : InputPin->PinType;
 
@@ -1310,8 +1434,12 @@ bool InstallRoute(
 
 	ECanCreateConnectionResponse SourceResponse = CONNECT_RESPONSE_DISALLOW;
 	ECanCreateConnectionResponse DestinationResponse = CONNECT_RESPONSE_DISALLOW;
-	const bool bCanStageSource =
-		CanStageDirectConnection(Schema, *OutputPin, *OutKnots[0]->GetInputPin(), false, &SourceResponse);
+	// The only link an exclusive source may lose is the one this route replaces.
+	const bool bMayReplaceSourceLink = bReplaceExclusiveSourceLink && OutputPin->LinkedTo.Num() == 1
+									&& OutputPin->LinkedTo[0] == InputPin;
+	const bool bCanStageSource = CanStageDirectConnection(
+		Schema, *OutputPin, *OutKnots[0]->GetInputPin(), false, &SourceResponse, bMayReplaceSourceLink
+	);
 	const bool bCanStageDestination =
 		CanStageDirectConnection(Schema, *OutKnots.Last()->GetOutputPin(), *InputPin, true, &DestinationResponse);
 	if (!bCanStageSource || !bCanStageDestination)
@@ -1380,7 +1508,8 @@ bool InstallRoute(
 	const bool bInstalled = OutputPin != nullptr && InputPin != nullptr
 						 && HasExactMutualLink(*OutputPin, *OutKnots[0]->GetInputPin()) && bInternalChainInstalled
 						 && HasExactMutualLink(*OutKnots.Last()->GetOutputPin(), *InputPin)
-						 && InputPin->LinkedTo.Num() == 1;
+						 && InputPin->LinkedTo.Num() == OriginalInputLinkCount
+						 && !HasExactMutualLink(*OutputPin, *InputPin);
 	if (!bInstalled)
 	{
 		const FString VerificationFailure = FString::Printf(
@@ -1543,6 +1672,8 @@ FReroutePlan FK2RerouteRouter::Plan(
 )
 {
 	FReroutePlan Result;
+	Result.bReplaceExclusiveSourceLink = Settings.bReplaceExclusiveSourceLink;
+	Result.bAllowMergeInputs = Settings.bAllowMergeInputs;
 
 	TArray<FRerouteEdge> SortedEdges;
 	SortedEdges.Reserve(Edges.Num());
@@ -1626,7 +1757,15 @@ FReroutePlan FK2RerouteRouter::Plan(
 		FString PlanningFailure;
 		FRoutePlanningBudget PlanningBudget(PerEdgePlanningBudget);
 		TArray<FVector2D> Waypoints = BuildRoute(
-			Edge, Obstacles, ReservedRoutes, Settings, GridSize, PlanningBudget, bRouteRequired, PlanningFailure
+			Edge,
+			Obstacles,
+			ReservedRoutes,
+			Settings,
+			GridSize,
+			PlanningBudget,
+			bRouteRequired,
+			PlanningFailure,
+			&Result.Diagnostics
 		);
 		if (bRouteRequired) { Result.RequiredRouteKeys.Add(Edge.StableKey); }
 
@@ -1716,7 +1855,9 @@ FRerouteResult FK2RerouteRouter::ApplyPlan(UEdGraph& Graph, const FReroutePlan& 
 		TArray<UK2Node_Knot*> Knots;
 		FString Failure;
 		bool bTopologyRestorationFailed = false;
-		if (InstallRoute(Graph, *Schema, PlannedRoute, Knots, Failure, bTopologyRestorationFailed))
+		if (InstallRoute(
+				Graph, *Schema, PlannedRoute, Plan.bReplaceExclusiveSourceLink, Plan.bAllowMergeInputs, Knots, Failure, bTopologyRestorationFailed
+			))
 		{
 			++Result.RoutedWires;
 			Result.CreatedKnots += Knots.Num();
