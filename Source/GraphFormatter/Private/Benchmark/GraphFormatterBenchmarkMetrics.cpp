@@ -11,6 +11,7 @@
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "K2/K2Geometry.h"
 #include "K2/K2InputWire.h"
 #include "K2/K2RerouteRouter.h"
 #include "K2Node_Knot.h"
@@ -149,106 +150,86 @@ void ResolveLogicalPaths(
 }
 
 [[nodiscard]]
+TArray<FLogicalPath> LogicalPathsFromPin(const UEdGraphPin& Input, const K2::FGraphGeometrySnapshot& Geometry)
+{
+	TSet<const UEdGraphPin*> Traversal;
+	TArray<FVector2D> Waypoints;
+	TArray<FLogicalPath> Paths;
+	ResolveLogicalPaths(Input, Geometry, Traversal, Waypoints, Paths);
+	return Paths;
+}
+
+[[nodiscard]]
+bool IsMeasuredTarget(const FLogicalPath& Path)
+{
+	return Path.Target != nullptr && Path.Target->GetOwningNodeUnchecked() != nullptr
+		&& Path.Target->Direction == EGPD_Input;
+}
+
+[[nodiscard]]
+bool IsWireSourceNode(const UEdGraphNode& Node)
+{ return !Node.IsA<UEdGraphNode_Comment>() && !Node.IsA<UK2Node_Knot>(); }
+
+[[nodiscard]]
+FWireSample CaptureWireSample(const UEdGraphPin& OutputPin, const FLogicalPath& Path, const K2::FGraphGeometrySnapshot& Geometry)
+{
+	const UEdGraphPin& InputPin = *Path.Target;
+	FWireSample Wire;
+	Wire.Source = OutputPin.GetOwningNodeUnchecked();
+	Wire.Target = InputPin.GetOwningNodeUnchecked();
+	Wire.OutputPin = &OutputPin;
+	Wire.InputPin = &InputPin;
+	Wire.Start = ResolvePinAnchor(OutputPin, Geometry);
+	Wire.End = ResolvePinAnchor(InputPin, Geometry);
+	Wire.BendCount = Path.Waypoints.Num();
+	Wire.bExecution = IsExecutionPin(OutputPin) && IsExecutionPin(InputPin);
+	Wire.bPrimaryExecution = Wire.bExecution && IsPrimaryExecutionPin(OutputPin) && IsPrimaryExecutionPin(InputPin);
+	TArray<FVector2D> LogicalPoints;
+	LogicalPoints.Add(Wire.Start);
+	LogicalPoints.Append(Path.Waypoints);
+	LogicalPoints.Add(Wire.End);
+	Wire.RenderedPoints = K2::FK2RerouteRouter::BuildRenderedPolyline(LogicalPoints);
+	return Wire;
+}
+
+void AppendOutputWires(const UEdGraphPin& OutputPin, const K2::FGraphGeometrySnapshot& Geometry, TArray<FWireSample>& Wires)
+{
+	for (const UEdGraphPin* LinkedPin : OutputPin.LinkedTo)
+	{
+		if (LinkedPin == nullptr) { continue; }
+		for (const FLogicalPath& Path : LogicalPathsFromPin(*LinkedPin, Geometry))
+		{
+			if (IsMeasuredTarget(Path)) { Wires.Add(CaptureWireSample(OutputPin, Path, Geometry)); }
+		}
+	}
+}
+
+[[nodiscard]]
 TArray<FWireSample> CaptureWires(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry)
 {
 	TArray<FWireSample> Wires;
 	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
 	{
 		const UEdGraphNode* Node = NodePointer.Get();
-		if (Node == nullptr || Node->IsA<UEdGraphNode_Comment>() || Node->IsA<UK2Node_Knot>()) { continue; }
+		if (Node == nullptr || !IsWireSourceNode(*Node)) { continue; }
 		for (const UEdGraphPin* OutputPin : Node->Pins)
 		{
-			if (OutputPin == nullptr || OutputPin->Direction != EGPD_Output) { continue; }
-			for (const UEdGraphPin* LinkedPin : OutputPin->LinkedTo)
+			if (OutputPin != nullptr && OutputPin->Direction == EGPD_Output)
 			{
-				if (LinkedPin == nullptr) { continue; }
-				TSet<const UEdGraphPin*> Traversal;
-				TArray<FVector2D> Waypoints;
-				TArray<FLogicalPath> Paths;
-				ResolveLogicalPaths(*LinkedPin, Geometry, Traversal, Waypoints, Paths);
-				for (const FLogicalPath& Path : Paths)
-				{
-					const UEdGraphPin* InputPin = Path.Target;
-					const UEdGraphNode* Target = InputPin != nullptr ? InputPin->GetOwningNodeUnchecked() : nullptr;
-					if (InputPin == nullptr || Target == nullptr || InputPin->Direction != EGPD_Input) { continue; }
-					FWireSample& Wire = Wires.AddDefaulted_GetRef();
-					Wire.Source = Node;
-					Wire.Target = Target;
-					Wire.OutputPin = OutputPin;
-					Wire.InputPin = InputPin;
-					Wire.Start = ResolvePinAnchor(*OutputPin, Geometry);
-					Wire.End = ResolvePinAnchor(*InputPin, Geometry);
-					Wire.BendCount = Path.Waypoints.Num();
-					Wire.bExecution = IsExecutionPin(*OutputPin) && IsExecutionPin(*InputPin);
-					Wire.bPrimaryExecution = Wire.bExecution && IsPrimaryExecutionPin(*OutputPin)
-										  && IsPrimaryExecutionPin(*InputPin);
-					TArray<FVector2D> LogicalPoints;
-					LogicalPoints.Add(Wire.Start);
-					LogicalPoints.Append(Path.Waypoints);
-					LogicalPoints.Add(Wire.End);
-					Wire.RenderedPoints = K2::FK2RerouteRouter::BuildRenderedPolyline(LogicalPoints);
-				}
+				AppendOutputWires(*OutputPin, Geometry, Wires);
 			}
 		}
 	}
 	return Wires;
 }
 
-[[nodiscard]]
-bool Overlaps(const UEdGraphNode& First, const UEdGraphNode& Second, const K2::FGraphGeometrySnapshot& Geometry)
-{
-	const FVector2D FirstMin(First.NodePosX, First.NodePosY);
-	const FVector2D SecondMin(Second.NodePosX, Second.NodePosY);
-	const FVector2D FirstMax = FirstMin + ResolveNodeSize(First, Geometry);
-	const FVector2D SecondMax = SecondMin + ResolveNodeSize(Second, Geometry);
-	return FirstMin.X < SecondMax.X - GeometryEpsilon && SecondMin.X < FirstMax.X - GeometryEpsilon
-		&& FirstMin.Y < SecondMax.Y - GeometryEpsilon && SecondMin.Y < FirstMax.Y - GeometryEpsilon;
-}
+static_assert(GeometryEpsilon == K2::BoxInteriorMargin && GeometryEpsilon == K2::CrossProductMargin);
 
 [[nodiscard]]
-double Cross(const FVector2D A, const FVector2D B, const FVector2D C)
-{ return (B.X - A.X) * (C.Y - A.Y) - (B.Y - A.Y) * (C.X - A.X); }
-
-[[nodiscard]]
-bool SegmentsCrossProperly(const FVector2D A, const FVector2D B, const FVector2D C, const FVector2D D)
-{
-	const double First = Cross(A, B, C);
-	const double Second = Cross(A, B, D);
-	const double Third = Cross(C, D, A);
-	const double Fourth = Cross(C, D, B);
-	return ((First > GeometryEpsilon && Second < -GeometryEpsilon)
-			|| (First < -GeometryEpsilon && Second > GeometryEpsilon))
-		&& ((Third > GeometryEpsilon && Fourth < -GeometryEpsilon)
-			|| (Third < -GeometryEpsilon && Fourth > GeometryEpsilon));
-}
-
-[[nodiscard]]
-bool PointInsideNode(const FVector2D Point, const UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry)
+FBox2D BenchmarkNodeBox(const UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry)
 {
 	const FVector2D Minimum(Node.NodePosX, Node.NodePosY);
-	const FVector2D Maximum = Minimum + ResolveNodeSize(Node, Geometry);
-	return Point.X > Minimum.X + GeometryEpsilon && Point.X < Maximum.X - GeometryEpsilon
-		&& Point.Y > Minimum.Y + GeometryEpsilon && Point.Y < Maximum.Y - GeometryEpsilon;
-}
-
-[[nodiscard]]
-bool SegmentPassesThroughNode(
-	const FVector2D Start, const FVector2D End, const UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry
-)
-{
-	const FVector2D Minimum(Node.NodePosX, Node.NodePosY);
-	const FVector2D Maximum = Minimum + ResolveNodeSize(Node, Geometry);
-	if (FMath::Max(Start.X, End.X) <= Minimum.X || FMath::Min(Start.X, End.X) >= Maximum.X
-		|| FMath::Max(Start.Y, End.Y) <= Minimum.Y || FMath::Min(Start.Y, End.Y) >= Maximum.Y)
-	{
-		return false;
-	}
-	if (PointInsideNode((Start + End) * 0.5, Node, Geometry)) { return true; }
-	const FVector2D TopRight(Maximum.X, Minimum.Y);
-	const FVector2D BottomLeft(Minimum.X, Maximum.Y);
-	return SegmentsCrossProperly(Start, End, Minimum, TopRight) || SegmentsCrossProperly(Start, End, TopRight, Maximum)
-		|| SegmentsCrossProperly(Start, End, Maximum, BottomLeft)
-		|| SegmentsCrossProperly(Start, End, BottomLeft, Minimum);
+	return FBox2D(Minimum, Minimum + ResolveNodeSize(Node, Geometry));
 }
 
 [[nodiscard]]
@@ -265,111 +246,150 @@ double MeasureWireLength(const FWireSample& Wire)
 	return Length;
 }
 
-void MeasureNodeMetrics(
-	const TArray<const UEdGraphNode*>& Nodes,
-	const K2::FGraphGeometrySnapshot& Geometry,
-	const FGraphBenchmarkBaseline& Baseline,
-	const double GridSize,
-	FGraphQualityMetrics& Metrics
-)
+struct FQualityInputs
 {
-	FBox2D DrawingBounds(EForceInit::ForceInit);
-	for (const UEdGraphNode* Node : Nodes)
+	const TArray<const UEdGraphNode*>& Nodes;
+	const K2::FGraphGeometrySnapshot& Geometry;
+	double GridSize = 0.0;
+};
+
+void AddNodeGridMetrics(const FVector2D Position, const double GridSize, FGraphQualityMetrics& Metrics)
+{
+	if (GridSize > GeometryEpsilon)
 	{
-		const FVector2D Position(Node->NodePosX, Node->NodePosY);
-		DrawingBounds += Position;
-		DrawingBounds += Position + ResolveNodeSize(*Node, Geometry);
-		if (GridSize > GeometryEpsilon)
-		{
-			Metrics.OffGridXCount += FMath::Abs(FMath::Fmod(Position.X, GridSize)) > GeometryEpsilon ? 1 : 0;
-			Metrics.OffGridYCount += FMath::Abs(FMath::Fmod(Position.Y, GridSize)) > GeometryEpsilon ? 1 : 0;
-		}
-		if (const FVector2D* Before = Baseline.NodePositions.Find(Node->NodeGuid))
-		{
-			const double Movement = FVector2D::Distance(*Before, Position);
-			Metrics.TotalNodeMovement += Movement;
-			Metrics.MaximumNodeMovement = FMath::Max(Metrics.MaximumNodeMovement, Movement);
-			Metrics.MovedSemanticNodeCount += Movement > GeometryEpsilon ? 1 : 0;
-		}
+		Metrics.OffGridXCount += FMath::Abs(FMath::Fmod(Position.X, GridSize)) > GeometryEpsilon ? 1 : 0;
+		Metrics.OffGridYCount += FMath::Abs(FMath::Fmod(Position.Y, GridSize)) > GeometryEpsilon ? 1 : 0;
 	}
-	if (DrawingBounds.bIsValid) { Metrics.DrawingArea = DrawingBounds.GetSize().X * DrawingBounds.GetSize().Y; }
+}
+
+void AddNodeMovementMetrics(const UEdGraphNode& Node, const FGraphBenchmarkBaseline& Baseline, FGraphQualityMetrics& Metrics)
+{
+	const FVector2D* Before = Baseline.NodePositions.Find(Node.NodeGuid);
+	if (Before == nullptr) { return; }
+	const double Movement = FVector2D::Distance(*Before, FVector2D(Node.NodePosX, Node.NodePosY));
+	Metrics.TotalNodeMovement += Movement;
+	Metrics.MaximumNodeMovement = FMath::Max(Metrics.MaximumNodeMovement, Movement);
+	Metrics.MovedSemanticNodeCount += Movement > GeometryEpsilon ? 1 : 0;
+}
+
+void CountNodeOverlaps(const FQualityInputs& Inputs, FGraphQualityMetrics& Metrics)
+{
+	const TArray<const UEdGraphNode*>& Nodes = Inputs.Nodes;
 	for (int32 FirstIndex = 0; FirstIndex < Nodes.Num(); ++FirstIndex)
 	{
 		for (int32 SecondIndex = FirstIndex + 1; SecondIndex < Nodes.Num(); ++SecondIndex)
 		{
-			Metrics.NodeOverlapCount += Overlaps(*Nodes[FirstIndex], *Nodes[SecondIndex], Geometry) ? 1 : 0;
+			const FBox2D First = BenchmarkNodeBox(*Nodes[FirstIndex], Inputs.Geometry);
+			const FBox2D Second = BenchmarkNodeBox(*Nodes[SecondIndex], Inputs.Geometry);
+			Metrics.NodeOverlapCount += K2::HasPositiveAreaIntersection(First, Second, GeometryEpsilon) ? 1 : 0;
 		}
 	}
 }
 
-void MeasureWireMetrics(
-	const TArray<FWireSample>& Wires,
-	const TArray<const UEdGraphNode*>& Nodes,
-	const K2::FGraphGeometrySnapshot& Geometry,
-	const double GridSize,
-	FGraphQualityMetrics& Metrics
-)
+void MeasureNodeMetrics(const FQualityInputs& Inputs, const FGraphBenchmarkBaseline& Baseline, FGraphQualityMetrics& Metrics)
+{
+	FBox2D DrawingBounds(EForceInit::ForceInit);
+	for (const UEdGraphNode* Node : Inputs.Nodes)
+	{
+		const FVector2D Position(Node->NodePosX, Node->NodePosY);
+		DrawingBounds += Position;
+		DrawingBounds += Position + ResolveNodeSize(*Node, Inputs.Geometry);
+		AddNodeGridMetrics(Position, Inputs.GridSize, Metrics);
+		AddNodeMovementMetrics(*Node, Baseline, Metrics);
+	}
+	if (DrawingBounds.bIsValid) { Metrics.DrawingArea = DrawingBounds.GetSize().X * DrawingBounds.GetSize().Y; }
+	CountNodeOverlaps(Inputs, Metrics);
+}
+
+[[nodiscard]]
+bool IsInputWireSample(const FWireSample& Wire)
+{ return Wire.OutputPin != nullptr && Wire.InputPin != nullptr && K2::IsInputWire(*Wire.OutputPin, *Wire.InputPin); }
+
+void AddBackwardWireMetrics(const FWireSample& Wire, FGraphQualityMetrics& Metrics)
+{
+	if (Wire.bExecution && Wire.End.X < Wire.Start.X - GeometryEpsilon) { ++Metrics.BackwardExecutionEdgeCount; }
+	if (Wire.bExecution || IsInputWireSample(Wire)) { return; }
+	const double BackwardDistance = FMath::Max(0.0, Wire.Start.X - Wire.End.X);
+	Metrics.BackwardDataDistance += BackwardDistance;
+	Metrics.BackwardDataEdgeCount += BackwardDistance > GeometryEpsilon ? 1 : 0;
+}
+
+void AddPrimaryExecutionMetrics(const FWireSample& Wire, const FQualityInputs& Inputs, FGraphQualityMetrics& Metrics)
+{
+	if (!Wire.bPrimaryExecution) { return; }
+	const double VerticalError = FMath::Abs(Wire.End.Y - Wire.Start.Y);
+	Metrics.PrimaryExecutionVerticalError += VerticalError;
+	Metrics.NonStraightPrimaryExecutionEdgeCount += VerticalError > GeometryEpsilon ? 1 : 0;
+	const double SourceRight = Wire.Source->NodePosX + ResolveNodeSize(*Wire.Source, Inputs.Geometry).X;
+	const double Gap = static_cast<double>(Wire.Target->NodePosX) - SourceRight;
+	const bool bIsStraight = VerticalError <= GeometryEpsilon;
+	const bool bIsCloserThanOneCell = Gap >= 0.0 && Gap < Inputs.GridSize - GeometryEpsilon;
+	if (bIsStraight && bIsCloserThanOneCell) { ++Metrics.InsufficientExecutionGapCount; }
+}
+
+void AddWiresThroughNodes(const FWireSample& Wire, const FQualityInputs& Inputs, FGraphQualityMetrics& Metrics)
+{
+	if (IsInputWireSample(Wire)) { return; }
+	for (const UEdGraphNode* Node : Inputs.Nodes)
+	{
+		if (Node == Wire.Source || Node == Wire.Target) { continue; }
+		const K2::EPolylineBoxContact Contact =
+			K2::SegmentsContactWithBoxInterior(Wire.RenderedPoints, BenchmarkNodeBox(*Node, Inputs.Geometry));
+		if (Contact == K2::EPolylineBoxContact::EntersInterior) { ++Metrics.WireThroughNodeCount; }
+	}
+}
+
+void AddWireCrossing(const FWireSample& First, const FWireSample& Second, FGraphQualityMetrics& Metrics)
+{
+	TArray<FVector2D, TInlineAllocator<2>> IgnoredTerminals;
+	if (PinsShareTerminal(First.OutputPin, Second.OutputPin)) { IgnoredTerminals.Add(First.Start); }
+	if (PinsShareTerminal(First.InputPin, Second.InputPin)) { IgnoredTerminals.Add(First.End); }
+	if (!K2::FK2RerouteRouter::RenderedPolylinesIntersectExceptAtSharedTerminals(
+			First.RenderedPoints, Second.RenderedPoints, IgnoredTerminals
+		))
+	{
+		return;
+	}
+	if (First.bExecution || Second.bExecution) { ++Metrics.ExecutionCrossingCount; }
+	else
+	{
+		++Metrics.DataCrossingCount;
+	}
+}
+
+void AddWirePairCrossings(const TArray<FWireSample>& Wires, FGraphQualityMetrics& Metrics)
+{
+	for (int32 FirstIndex = 0; FirstIndex < Wires.Num(); ++FirstIndex)
+	{
+		for (int32 SecondIndex = FirstIndex + 1; SecondIndex < Wires.Num(); ++SecondIndex)
+		{
+			AddWireCrossing(Wires[FirstIndex], Wires[SecondIndex], Metrics);
+		}
+	}
+}
+
+void MeasureWireMetrics(const TArray<FWireSample>& Wires, const FQualityInputs& Inputs, FGraphQualityMetrics& Metrics)
 {
 	for (const FWireSample& Wire : Wires)
 	{
 		Metrics.BendCount += Wire.BendCount;
 		Metrics.TotalRenderedWireLength += MeasureWireLength(Wire);
-		if (Wire.bExecution && Wire.End.X < Wire.Start.X - GeometryEpsilon) { ++Metrics.BackwardExecutionEdgeCount; }
-		const bool bInputWire = Wire.OutputPin != nullptr && Wire.InputPin != nullptr
-							 && K2::IsInputWire(*Wire.OutputPin, *Wire.InputPin);
-		if (!Wire.bExecution && !bInputWire)
-		{
-			const double BackwardDistance = FMath::Max(0.0, Wire.Start.X - Wire.End.X);
-			Metrics.BackwardDataDistance += BackwardDistance;
-			Metrics.BackwardDataEdgeCount += BackwardDistance > GeometryEpsilon ? 1 : 0;
-		}
-		if (Wire.bPrimaryExecution)
-		{
-			const double VerticalError = FMath::Abs(Wire.End.Y - Wire.Start.Y);
-			Metrics.PrimaryExecutionVerticalError += VerticalError;
-			Metrics.NonStraightPrimaryExecutionEdgeCount += VerticalError > GeometryEpsilon ? 1 : 0;
-			const double SourceRight = Wire.Source->NodePosX + ResolveNodeSize(*Wire.Source, Geometry).X;
-			const double Gap = static_cast<double>(Wire.Target->NodePosX) - SourceRight;
-			if (VerticalError <= GeometryEpsilon && Gap >= 0.0 && Gap < GridSize - GeometryEpsilon)
-			{
-				++Metrics.InsufficientExecutionGapCount;
-			}
-		}
-		for (const UEdGraphNode* Node : Nodes)
-		{
-			if (bInputWire || Node == Wire.Source || Node == Wire.Target) { continue; }
-			for (int32 Index = 1; Index < Wire.RenderedPoints.Num(); ++Index)
-			{
-				if (SegmentPassesThroughNode(Wire.RenderedPoints[Index - 1], Wire.RenderedPoints[Index], *Node, Geometry))
-				{
-					++Metrics.WireThroughNodeCount;
-					break;
-				}
-			}
-		}
+		AddBackwardWireMetrics(Wire, Metrics);
+		AddPrimaryExecutionMetrics(Wire, Inputs, Metrics);
+		AddWiresThroughNodes(Wire, Inputs, Metrics);
 	}
-	for (int32 FirstIndex = 0; FirstIndex < Wires.Num(); ++FirstIndex)
-	{
-		for (int32 SecondIndex = FirstIndex + 1; SecondIndex < Wires.Num(); ++SecondIndex)
-		{
-			const FWireSample& First = Wires[FirstIndex];
-			const FWireSample& Second = Wires[SecondIndex];
-			TArray<FVector2D, TInlineAllocator<2>> IgnoredTerminals;
-			if (PinsShareTerminal(First.OutputPin, Second.OutputPin)) { IgnoredTerminals.Add(First.Start); }
-			if (PinsShareTerminal(First.InputPin, Second.InputPin)) { IgnoredTerminals.Add(First.End); }
-			if (!K2::FK2RerouteRouter::RenderedPolylinesIntersectExceptAtSharedTerminals(
-					First.RenderedPoints, Second.RenderedPoints, IgnoredTerminals
-				))
-			{
-				continue;
-			}
-			if (First.bExecution || Second.bExecution) { ++Metrics.ExecutionCrossingCount; }
-			else
-			{
-				++Metrics.DataCrossingCount;
-			}
-		}
-	}
+	AddWirePairCrossings(Wires, Metrics);
+}
+
+void AddRerouteNodeMetrics(const UEdGraphNode& Knot, const FGraphBenchmarkBaseline& Baseline, FGraphQualityMetrics& Metrics)
+{
+	++Metrics.RerouteNodeCount;
+	const FVector2D* Before = Baseline.NodePositions.Find(Knot.NodeGuid);
+	if (Before == nullptr) { return; }
+	const double Movement = FVector2D::Distance(*Before, FVector2D(Knot.NodePosX, Knot.NodePosY));
+	Metrics.TotalRerouteNodeMovement += Movement;
+	Metrics.MaximumRerouteNodeMovement = FMath::Max(Metrics.MaximumRerouteNodeMovement, Movement);
+	Metrics.MovedRerouteNodeCount += Movement > GeometryEpsilon ? 1 : 0;
 }
 
 double CalculateCompositePenalty(const FGraphQualityMetrics& Metrics)
@@ -409,26 +429,19 @@ FGraphQualityMetrics MeasureGraphQuality(
 	{
 		const UEdGraphNode* Node = NodePointer.Get();
 		if (Node == nullptr || Node->IsA<UEdGraphNode_Comment>()) { continue; }
-		if (Node->IsA<UK2Node_Knot>())
+		if (Node->IsA<UK2Node_Knot>()) { MetricsPrivate::AddRerouteNodeMetrics(*Node, Baseline, Metrics); }
+		else
 		{
-			++Metrics.RerouteNodeCount;
-			if (const FVector2D* Before = Baseline.NodePositions.Find(Node->NodeGuid))
-			{
-				const double Movement = FVector2D::Distance(*Before, FVector2D(Node->NodePosX, Node->NodePosY));
-				Metrics.TotalRerouteNodeMovement += Movement;
-				Metrics.MaximumRerouteNodeMovement = FMath::Max(Metrics.MaximumRerouteNodeMovement, Movement);
-				Metrics.MovedRerouteNodeCount += Movement > MetricsPrivate::GeometryEpsilon ? 1 : 0;
-			}
-			continue;
+			Nodes.Add(Node);
 		}
-		Nodes.Add(Node);
 	}
 	Metrics.SemanticNodeCount = Nodes.Num();
 	Metrics.AddedRerouteNodeCount = FMath::Max(0, Metrics.RerouteNodeCount - Baseline.RerouteNodeCount);
 	const TArray<MetricsPrivate::FWireSample> Wires = MetricsPrivate::CaptureWires(Graph, Geometry);
 	Metrics.LogicalWireCount = Wires.Num();
-	MetricsPrivate::MeasureNodeMetrics(Nodes, Geometry, Baseline, GridSize, Metrics);
-	MetricsPrivate::MeasureWireMetrics(Wires, Nodes, Geometry, GridSize, Metrics);
+	const MetricsPrivate::FQualityInputs Inputs{ Nodes, Geometry, GridSize };
+	MetricsPrivate::MeasureNodeMetrics(Inputs, Baseline, Metrics);
+	MetricsPrivate::MeasureWireMetrics(Wires, Inputs, Metrics);
 	Metrics.CompositePenalty = MetricsPrivate::CalculateCompositePenalty(Metrics);
 	return Metrics;
 }

@@ -20,6 +20,9 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
  *
  * Author(s):   Michael Wybrow
+ *
+ * Modified by GraphFormatter contributors on 2026-12-12: includes
+ * hyperedge.h for VertexSet so this header compiles on its own.
 */
 
 #ifndef AVOID_MTST_H
@@ -31,6 +34,7 @@
 #include <utility>
 
 #include "libavoid/vertices.h"
+#include "libavoid/hyperedge.h"
 #include "libavoid/hyperedgetree.h"
 
 

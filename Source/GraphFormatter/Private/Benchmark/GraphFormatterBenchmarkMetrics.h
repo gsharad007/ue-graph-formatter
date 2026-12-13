@@ -22,7 +22,6 @@ struct FGraphBenchmarkBaseline
 	int32 RerouteNodeCount = 0;
 };
 
-/** Lower is better for every penalty field and for CompositePenalty. */
 struct FGraphQualityMetrics
 {
 	int32 SemanticNodeCount = 0;

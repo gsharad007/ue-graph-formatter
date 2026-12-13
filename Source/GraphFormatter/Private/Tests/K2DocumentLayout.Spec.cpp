@@ -34,7 +34,6 @@ FBounds Box(std::initializer_list<const TCHAR*> Keys) const { return UnionBounds
 bool RunsForward(const TCHAR* Source, const TCHAR* Target) const
 { return Box(Source).Right + Cell <= Box(Target).Left + Tolerance; }
 
-/** The execution node a pure provider's stack hangs from, following first consumers; scenarios have no shared inputs. */
 FString StackRoot(const FString& Key) const
 {
 	FString Current = Key;
@@ -130,14 +129,14 @@ void FK2DocumentLayoutSpec::Define()
 				   TestFalse(TEXT("alignment blocks are kept"), bRelaxed);
 			   });
 
-			for (const bool bKnots : { false, true })
+			for (const EElseIfArmMerge ArmMerge : { EElseIfArmMerge::Separate, EElseIfArmMerge::IntoKnots })
 				It(FString::Printf(
 					   TEXT("Given an else-if chain with arms above%s when formatted then the chain is one straight line"),
-					   bKnots ? TEXT(" merging into reroutes") : TEXT("")
+					   ArmMerge == EElseIfArmMerge::IntoKnots ? TEXT(" merging into reroutes") : TEXT("")
 				   ),
-				   [this, bKnots]()
+				   [this, ArmMerge]()
 				   {
-					   Format(MakeElseIfChainScenario(bKnots));
+					   Format(MakeElseIfChainScenario(ArmMerge));
 					   const auto ExpectStraight = [this](const TCHAR* From, const double FromPin, const TCHAR* To)
 					   {
 						   const double Out = Box(From).Top + FromPin;
@@ -212,8 +211,6 @@ void FK2DocumentLayoutSpec::Define()
 				   TestTrue(TEXT("custom events above EndPlay"), Box(TEXT("CustomA")).Top < Box(TEXT("EndPlay")).Top);
 			   });
 
-			// Revised deliberately (Docs/FORMATTING_STYLES.md, Document): authored order no longer decides.
-			// CustomB is authored first; with no calls between them the entry names decide.
 			It(TEXT("Given two roots in the same lifecycle band when formatted then they read in entry-name order"),
 			   [this]()
 			   {
@@ -358,10 +355,175 @@ void FK2DocumentLayoutSpec::Define()
 			   {
 				   Snapshot = MakeCrossSubsectionScenario();
 				   FLayoutSettings Settings = MakeDocumentSettings();
-				   Settings.bShiftSubsectionsForDataFlow = false;
+				   Settings.bEventGroupDataFlowShiftsRight = false;
 				   Plan = BuildLayout(Snapshot, Settings);
 				   TestTrue(TEXT("RemoveEvent at X 0"), NearlyEqual(Box(TEXT("RemoveEvent")).Left, 0.0));
 				   TestFalse(TEXT("Create to Close runs backward"), RunsForward(TEXT("Create"), TEXT("Close")));
+			   });
+		}
+	);
+
+	Describe(
+		TEXT("R3 with a minimum gap subsections start on the next subsection-gap line"),
+		[this]()
+		{
+			const auto FormatLifecycle = [this](const int32 MinimumGapCells, const double BeginBodyHeight)
+			{
+				Snapshot = MakeLifecycleScenario();
+				if (FNodeSnapshot* Body = Snapshot.Nodes.FindByPredicate([](const FNodeSnapshot& Node)
+																		 { return Node.Key.Value == TEXT("BeginBody"); }))
+				{
+					Body->Size.Y = BeginBodyHeight;
+				}
+				FLayoutSettings Settings = MakeDocumentSettings();
+				Settings.EventGroupMinGapCells = MinimumGapCells;
+				Plan = BuildLayout(Snapshot, Settings);
+				TestFalse(TEXT("the layout core accepts the scenario"), Plan.HasErrors());
+			};
+
+			It(TEXT("Given a two-cell minimum when formatted then every later slice starts on a four-cell line at least two cells below the previous one"),
+			   [this, FormatLifecycle]()
+			   {
+				   FormatLifecycle(2, 112.0);
+				   TArray<FBounds> Bounds = ComponentBounds(Snapshot, Plan);
+				   Bounds.RemoveAll([](const FBounds& Candidate) { return !Candidate.IsValid(); });
+				   Bounds.Sort([](const FBounds& A, const FBounds& B) { return A.Top < B.Top; });
+				   TestEqual(TEXT("five slices"), Bounds.Num(), 5);
+				   for (int32 Index = 1; Index < Bounds.Num(); ++Index)
+				   {
+					   TestTrue(
+						   *FString::Printf(TEXT("slice %d top on a four-cell line"), Index),
+						   IsOnGrid(Bounds[Index].Top, 4.0 * Cell)
+					   );
+					   const double Gap = Bounds[Index].Top - Bounds[Index - 1].Bottom;
+					   TestTrue(
+						   *FString::Printf(TEXT("slice %d at least two cells below"), Index), Gap + Tolerance >= 2.0 * Cell
+					   );
+					   TestTrue(*FString::Printf(TEXT("slice %d on the first such line"), Index), Gap < 6.0 * Cell);
+				   }
+			   });
+
+			It(TEXT("Given the first subsection grows into its free space when formatted then no later slice moves"),
+			   [this, FormatLifecycle]()
+			   {
+				   FormatLifecycle(2, 112.0);
+				   const double TickTop = Box(TEXT("Tick")).Top;
+				   const double EndTop = Box(TEXT("EndPlay")).Top;
+				   FormatLifecycle(2, 200.0);
+				   TestTrue(TEXT("Tick does not move"), NearlyEqual(Box(TEXT("Tick")).Top, TickTop));
+				   TestTrue(TEXT("EndPlay does not move"), NearlyEqual(Box(TEXT("EndPlay")).Top, EndTop));
+
+				   FormatLifecycle(0, 112.0);
+				   const double FixedTickTop = Box(TEXT("Tick")).Top;
+				   FormatLifecycle(0, 200.0);
+				   TestTrue(TEXT("with a fixed gap Tick moves down"), Box(TEXT("Tick")).Top > FixedTickTop + Tolerance);
+			   });
+
+			It(TEXT("Given the first subsection grows past its free space when formatted then later slices move one four-cell step"),
+			   [this, FormatLifecycle]()
+			   {
+				   FormatLifecycle(2, 112.0);
+				   const double TickTop = Box(TEXT("Tick")).Top;
+				   FormatLifecycle(2, 112.0 + 4.0 * Cell);
+				   TestTrue(TEXT("Tick moves one step"), NearlyEqual(Box(TEXT("Tick")).Top, TickTop + 4.0 * Cell));
+			   });
+		}
+	);
+
+	Describe(
+		TEXT("R3 bound events keep the shared left edge"),
+		[this]()
+		{
+			const auto MakeBoundScenario = []()
+			{
+				FGraphSnapshot Value;
+				Value.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+				Value.Nodes.Add(MakeStatement(TEXT("A"), FVector2D{ 300.0, 0.0 }));
+				Value.Nodes.Add(MakeStatement(TEXT("B"), FVector2D{ 600.0, 0.0 }));
+				Value.Nodes.Add(MakeStatement(TEXT("Bind"), FVector2D{ 900.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+				FNodeSnapshot Event = MakeRoot(TEXT("OnDone"), EntryPointPriority::Event, FVector2D{ 0.0, 600.0 });
+				FPortSnapshot Delegate = MakePort(TEXT("Out"), EPortDirection::Output, EPortKind::Data, 64.0, 1);
+				Delegate.bDelegate = true;
+				Event.Ports.Add(Delegate);
+				Value.Nodes.Add(MoveTemp(Event));
+				Value.Nodes.Add(MakeStatement(TEXT("Handle"), FVector2D{ 300.0, 600.0 }));
+				AddExec(Value, TEXT("BeginPlay"), 0, TEXT("A"));
+				AddExec(Value, TEXT("A"), 0, TEXT("B"));
+				AddExec(Value, TEXT("B"), 0, TEXT("Bind"));
+				AddExec(Value, TEXT("OnDone"), 0, TEXT("Handle"));
+				AddData(Value, TEXT("OnDone"), TEXT("Bind"), 0);
+				return Value;
+			};
+			enum class EBoundEventColumn : uint8
+			{
+				Origin,
+				BeforeBinder
+			};
+			const auto FormatBound = [this, MakeBoundScenario](const EBoundEventColumn Column)
+			{
+				Snapshot = MakeBoundScenario();
+				FLayoutSettings Settings = MakeDocumentSettings();
+				Settings.bBoundEventsFollowBinder = true;
+				Settings.bBoundEventsBeforeBinder = Column == EBoundEventColumn::BeforeBinder;
+				Plan = BuildLayout(Snapshot, Settings);
+				TestFalse(TEXT("the layout core accepts the scenario"), Plan.HasErrors());
+			};
+
+			It(TEXT("Given a bound event read after its binder when formatted then it starts at the origin column"),
+			   [this, FormatBound]()
+			   {
+				   FormatBound(EBoundEventColumn::Origin);
+				   TestTrue(TEXT("OnDone below BeginPlay"), Box(TEXT("OnDone")).Top > Box(TEXT("BeginPlay")).Top);
+				   TestTrue(TEXT("OnDone at X 0"), NearlyEqual(Box(TEXT("OnDone")).Left, 0.0));
+				   TestTrue(TEXT("BeginPlay at X 0"), NearlyEqual(Box(TEXT("BeginPlay")).Left, 0.0));
+			   });
+
+			It(TEXT("Given BoundEventColumn BeforeBinder when formatted then the bound event ends one cell left of the Bind node"),
+			   [this, FormatBound]()
+			   {
+				   FormatBound(EBoundEventColumn::BeforeBinder);
+				   TestTrue(TEXT("OnDone moved right"), Box(TEXT("OnDone")).Left > Tolerance);
+				   TestTrue(TEXT("OnDone ends left of Bind"), Box(TEXT("OnDone")).Right <= Box(TEXT("Bind")).Left + Tolerance);
+				   TestTrue(
+					   TEXT("OnDone ends at most a cell before Bind"),
+					   Box(TEXT("OnDone")).Right + Cell + Tolerance >= Box(TEXT("Bind")).Left
+				   );
+				   TestTrue(TEXT("BeginPlay at X 0"), NearlyEqual(Box(TEXT("BeginPlay")).Left, 0.0));
+			   });
+
+			It(TEXT("Given a wide bound event before its binder when formatted then the binder keeps the origin column"),
+			   [this]()
+			   {
+				   const auto Scenario = []()
+				   {
+					   FGraphSnapshot Value;
+					   FNodeSnapshot Event = MakeRoot(
+						   TEXT("Alpha"), EntryPointPriority::Event, FVector2D{ 0.0, 0.0 }, 1, FVector2D{ 448.0, 96.0 }
+					   );
+					   FPortSnapshot Delegate = MakePort(TEXT("Out"), EPortDirection::Output, EPortKind::Data, 64.0, 1);
+					   Delegate.bDelegate = true;
+					   Event.Ports.Add(Delegate);
+					   Value.Nodes.Add(MoveTemp(Event));
+					   Value.Nodes.Add(MakeStatement(TEXT("Handle"), FVector2D{ 600.0, 0.0 }));
+					   Value.Nodes.Add(MakeRoot(TEXT("Zed"), EntryPointPriority::Event, FVector2D{ 0.0, 600.0 }));
+					   Value.Nodes.Add(
+						   MakeStatement(TEXT("Bind"), FVector2D{ 300.0, 600.0 }, FVector2D{ 224.0, 112.0 }, 1, 1)
+					   );
+					   AddExec(Value, TEXT("Alpha"), 0, TEXT("Handle"));
+					   AddExec(Value, TEXT("Zed"), 0, TEXT("Bind"));
+					   AddData(Value, TEXT("Alpha"), TEXT("Bind"), 0);
+					   return Value;
+				   };
+				   Snapshot = Scenario();
+				   FLayoutSettings Settings = MakeDocumentSettings();
+				   Plan = BuildLayout(Snapshot, Settings);
+				   TestFalse(TEXT("the layout core accepts the scenario"), Plan.HasErrors());
+				   TestTrue(TEXT("Alpha above Zed"), Box(TEXT("Alpha")).Top < Box(TEXT("Zed")).Top);
+				   TestTrue(TEXT("Zed at X 0"), NearlyEqual(Box(TEXT("Zed")).Left, 0.0));
+
+				   Settings.bBoundEventsBeforeBinder = true;
+				   Plan = BuildLayout(Snapshot, Settings);
+				   TestTrue(TEXT("BeforeBinder: Zed moves right of Alpha"), Box(TEXT("Zed")).Left > Tolerance);
 			   });
 		}
 	);
@@ -411,7 +573,6 @@ void FK2DocumentLayoutSpec::Define()
 						   const FBounds B = Box(*RightKey);
 						   const double HorizontalGap = FMath::Max(B.Left - A.Right, A.Left - B.Right);
 						   const double VerticalGap = FMath::Max(B.Top - A.Bottom, A.Top - B.Bottom);
-						   // R6 packs a stack's inputs a microgrid apart and starts it a microgrid below its node.
 						   const bool bSameStack = SharesInputStack(LeftKey, RightKey);
 						   const double Required = bSameStack ? Microgrid : Cell;
 						   TestTrue(
@@ -732,6 +893,20 @@ void FK2DocumentLayoutSpec::Define()
 				   );
 			   });
 
+			for (const ELoopEntry Entry : { ELoopEntry::Included, ELoopEntry::Omitted })
+				It(FString::Printf(
+					   TEXT("Given a branch after a loop%s when formatted then the false slice clears the whole true slice"),
+					   Entry == ELoopEntry::Included ? TEXT("") : TEXT(" selected without its entry")
+				   ),
+				   [this, Entry]()
+				   {
+					   Format(MakeLoopThenBranchScenario(Entry));
+					   const FBounds TrueSlice = Box({ TEXT("Branch"), TEXT("T1"), TEXT("T2") });
+					   const FBounds FalseSlice = Box({ TEXT("F1"), TEXT("FInput") });
+					   TestTrue(TEXT("four cells below"), FalseSlice.Top + Tolerance >= TrueSlice.Bottom + 4.0 * Cell);
+					   TestTrue(TEXT("false slice top on the major grid"), IsOnGrid(FalseSlice.Top));
+				   });
+
 			It(TEXT("Given a branch inside a sequence when formatted then inner and outer slices are both separated"),
 			   [this]()
 			   {
@@ -760,6 +935,128 @@ void FK2DocumentLayoutSpec::Define()
 					   Box(TEXT("F1")).Top + Tolerance >= Box({ TEXT("Branch"), TEXT("T1"), TEXT("Merge") }).Bottom + 4.0 * Cell
 				   );
 			   });
+
+			enum class EUpperArmComment : uint8
+			{
+				Absent,
+				Present
+			};
+			const auto MakeInterlockScenario = [](const EUpperArmComment UpperArmComment)
+			{
+				FGraphSnapshot Value;
+				Value.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+				Value.Nodes.Add(MakeStatement(TEXT("Branch"), FVector2D{ 300.0, 0.0 }, FVector2D{ 176.0, 96.0 }, 2));
+				Value.Nodes.Add(MakeStatement(TEXT("A"), FVector2D{ 600.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+				Value.Nodes.Add(MakeStatement(TEXT("B"), FVector2D{ 900.0, 0.0 }));
+				Value.Nodes.Add(MakeStatement(TEXT("C"), FVector2D{ 600.0, 600.0 }));
+				FNodeSnapshot D = MakeStatement(TEXT("D"), FVector2D{ 900.0, 600.0 }, FVector2D{ 224.0, 112.0 }, 1, 1);
+				MarkSelfTarget(D, TEXT("In0"));
+				Value.Nodes.Add(MoveTemp(D));
+				Value.Nodes.Add(MakeProvider(TEXT("AInput"), FVector2D{ 400.0, 300.0 }, FVector2D{ 160.0, 320.0 }));
+				Value.Nodes.Add(MakeProvider(TEXT("DTarget"), FVector2D{ 700.0, 400.0 }, FVector2D{ 160.0, 320.0 }));
+				AddExec(Value, TEXT("BeginPlay"), 0, TEXT("Branch"));
+				AddExec(Value, TEXT("Branch"), 0, TEXT("A"));
+				AddExec(Value, TEXT("A"), 0, TEXT("B"));
+				AddExec(Value, TEXT("Branch"), 1, TEXT("C"));
+				AddExec(Value, TEXT("C"), 0, TEXT("D"));
+				AddData(Value, TEXT("AInput"), TEXT("A"), 0);
+				AddData(Value, TEXT("DTarget"), TEXT("D"), 0);
+				if (UpperArmComment == EUpperArmComment::Present)
+				{
+					FCommentGroupSnapshot& Group = Value.CommentGroups.AddDefaulted_GetRef();
+					Group.Members = { FNodeKey{ FString{ TEXT("A") } },
+									  FNodeKey{ FString{ TEXT("AInput") } },
+									  FNodeKey{ FString{ TEXT("B") } } };
+				}
+				return Value;
+			};
+			const auto PackingName = [](const EBranchSlicePacking Packing)
+			{ return Packing == EBranchSlicePacking::ColumnsAndWires ? TEXT("columns and wires") : TEXT("columns"); };
+			const auto FitSettings = [](const EBranchSlicePacking Fit, const double CommentPadding)
+			{
+				FLayoutSettings Settings = MakeDocumentSettings();
+				Settings.BranchPathGapCells = 2;
+				Settings.bBranchSlicesClearOverlapOnly = true;
+				Settings.BranchSlicePacking = Fit;
+				Settings.CommentPadding = CommentPadding;
+				return Settings;
+			};
+			for (const EBranchSlicePacking Fit : { EBranchSlicePacking::ColumnsAndWires, EBranchSlicePacking::Columns })
+				It(FString::Printf(
+					   TEXT("Given arms whose inputs sit in different columns when fitted by pieces (%s) then the inputs share rows and nothing overlaps"),
+					   PackingName(Fit)
+				   ),
+				   [this, Fit, MakeInterlockScenario, FitSettings]()
+				   {
+					   Snapshot = MakeInterlockScenario(EUpperArmComment::Absent);
+					   const FLayoutSettings Settings = FitSettings(Fit, 0.0);
+					   Plan = BuildLayout(Snapshot, Settings);
+					   TestFalse(TEXT("the layout core accepts the scenario"), Plan.HasErrors());
+					   for (int32 A = 0; A < Snapshot.Nodes.Num(); ++A)
+					   {
+						   for (int32 B = A + 1; B < Snapshot.Nodes.Num(); ++B)
+						   {
+							   const FBounds First = Box(*Snapshot.Nodes[A].Key.Value);
+							   const FBounds Second = Box(*Snapshot.Nodes[B].Key.Value);
+							   TestFalse(
+								   *FString::Printf(
+									   TEXT("%s overlaps %s"), *Snapshot.Nodes[A].Key.Value, *Snapshot.Nodes[B].Key.Value
+								   ),
+								   First.Left < Second.Right - Tolerance && First.Right > Second.Left + Tolerance
+									   && First.Top < Second.Bottom - Tolerance && First.Bottom > Second.Top + Tolerance
+							   );
+						   }
+					   }
+					   TestTrue(TEXT("A to B straight"), NearlyEqual(Box(TEXT("A")).Top, Box(TEXT("B")).Top));
+					   TestTrue(TEXT("C to D straight"), NearlyEqual(Box(TEXT("C")).Top, Box(TEXT("D")).Top));
+					   TestTrue(
+						   TEXT("C two cells below AInput"),
+						   Box(TEXT("C")).Top + Tolerance >= Box(TEXT("AInput")).Bottom + 2.0 * Cell
+					   );
+					   TestTrue(
+						   TEXT("DTarget two cells below B"),
+						   Box(TEXT("DTarget")).Top + Tolerance >= Box(TEXT("B")).Bottom + 2.0 * Cell
+					   );
+					   TestTrue(
+						   TEXT("DTarget and AInput share rows"),
+						   Box(TEXT("DTarget")).Top < Box(TEXT("AInput")).Bottom - Tolerance
+					   );
+					   const FLayoutPlan Whole = BuildLayout(Snapshot, FitSettings(EBranchSlicePacking::WholeSlice, 0.0));
+					   TestTrue(
+						   TEXT("rule off: DTarget clears the whole upper arm"),
+						   NodeBounds(Snapshot, Whole, TEXT("DTarget")).Top + Tolerance
+							   >= NodeBounds(Snapshot, Whole, TEXT("AInput")).Bottom + 2.0 * Cell
+					   );
+					   TestTrue(
+						   TEXT("the fitted lower arm is higher"),
+						   Box(TEXT("C")).Top < NodeBounds(Snapshot, Whole, TEXT("C")).Top - Tolerance
+					   );
+					   const FLayoutPlan Again = BuildLayout(WithPlanAsAuthored(Snapshot, Plan), Settings);
+					   for (const FPlannedNodePosition& Node : Plan.Nodes)
+					   {
+						   const FPlannedNodePosition* Moved = FindNode(Again, *Node.Node.Value);
+						   TestTrue(
+							   *FString::Printf(TEXT("%s stays put on a second format"), *Node.Node.Value),
+							   Moved != nullptr && Moved->Position.Equals(Node.Position, Tolerance)
+						   );
+					   }
+				   });
+
+			for (const EBranchSlicePacking Fit : { EBranchSlicePacking::ColumnsAndWires, EBranchSlicePacking::Columns })
+				It(FString::Printf(
+					   TEXT("Given a comment over the upper arm when fitted by pieces (%s) then the lower arm clears the comment box"),
+					   PackingName(Fit)
+				   ),
+				   [this, Fit, MakeInterlockScenario, FitSettings]()
+				   {
+					   Snapshot = MakeInterlockScenario(EUpperArmComment::Present);
+					   Plan = BuildLayout(Snapshot, FitSettings(Fit, 64.0));
+					   TestFalse(TEXT("the layout core accepts the scenario"), Plan.HasErrors());
+					   TestTrue(
+						   TEXT("DTarget two cells below the comment box"),
+						   Box(TEXT("DTarget")).Top + Tolerance >= Box(TEXT("AInput")).Bottom + 64.0 + 2.0 * Cell
+					   );
+				   });
 		}
 	);
 
@@ -767,9 +1064,12 @@ void FK2DocumentLayoutSpec::Define()
 		TEXT("C1 a comment's data-only island stays beside its members"),
 		[this]()
 		{
-			// BeginPlay -> A -> B -> Apply -> Destroy; a comment over Apply, its input, Destroy and an
-			// unconnected getter Loose. Tick follows as a second subsection.
-			const auto MakeScenario = [](const bool bLooseHasNonMemberReader)
+			enum class ELooseReader : uint8
+			{
+				None,
+				NonMember
+			};
+			const auto MakeScenario = [](const ELooseReader LooseReader)
 			{
 				FGraphSnapshot Scenario;
 				Scenario.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
@@ -793,7 +1093,7 @@ void FK2DocumentLayoutSpec::Define()
 					AddData(Scenario, *Input, Reader, 0);
 				}
 				Scenario.Nodes.Add(MakeProvider(TEXT("Loose"), FVector2D{ -900.0, 3000.0 }, FVector2D{ 160.0, 64.0 }, 1));
-				if (bLooseHasNonMemberReader)
+				if (LooseReader == ELooseReader::NonMember)
 				{
 					Scenario.Nodes.Add(
 						MakeProvider(TEXT("LooseReader"), FVector2D{ -600.0, 3000.0 }, FVector2D{ 160.0, 64.0 }, 1)
@@ -811,7 +1111,7 @@ void FK2DocumentLayoutSpec::Define()
 			It(TEXT("Given an unconnected comment member when formatted then the comment's member bounds enclose no other node"),
 			   [this, MakeScenario]()
 			   {
-				   Format(MakeScenario(false));
+				   Format(MakeScenario(ELooseReader::None));
 				   const FPlannedNodePosition* Loose = FindNode(Plan, TEXT("Loose"));
 				   const FPlannedNodePosition* Apply = FindNode(Plan, TEXT("Apply"));
 				   if (!TestNotNull(TEXT("Loose planned"), Loose) || !TestNotNull(TEXT("Apply planned"), Apply))
@@ -847,7 +1147,7 @@ void FK2DocumentLayoutSpec::Define()
 			It(TEXT("Given an island that also holds a non-member when formatted then it keeps its own slice"),
 			   [this, MakeScenario]()
 			   {
-				   Format(MakeScenario(true));
+				   Format(MakeScenario(ELooseReader::NonMember));
 				   const FPlannedNodePosition* Loose = FindNode(Plan, TEXT("Loose"));
 				   const FPlannedNodePosition* Apply = FindNode(Plan, TEXT("Apply"));
 				   if (!TestNotNull(TEXT("Loose planned"), Loose) || !TestNotNull(TEXT("Apply planned"), Apply))
@@ -864,8 +1164,6 @@ void FK2DocumentLayoutSpec::Define()
 		TEXT("C1 branch slices keep comment boxes apart"),
 		[this]()
 		{
-			// R7 branch slice scenario: comment A over the true arm (T1, tall T2), comment B over the false
-			// arm (F1, FInput). Slices one cell apart, comment boxes 64 units around their members.
 			const auto MakeScenario = []()
 			{
 				FGraphSnapshot Scenario = MakeBranchSliceScenario();
@@ -875,11 +1173,16 @@ void FK2DocumentLayoutSpec::Define()
 				Lower.Members = { FNodeKey{ FString{ TEXT("F1") } }, FNodeKey{ FString{ TEXT("FInput") } } };
 				return Scenario;
 			};
-			const auto FormatWith = [this](const bool bOverlapOnly, const double CommentPadding)
+			enum class ESliceClearance : uint8
+			{
+				WholeSlice,
+				OverlapOnly
+			};
+			const auto FormatWith = [this](const ESliceClearance Clearance, const double CommentPadding)
 			{
 				FLayoutSettings Settings = MakeDocumentSettings();
-				Settings.BranchSliceGapCells = 1;
-				Settings.bBranchSlicesClearOverlapOnly = bOverlapOnly;
+				Settings.BranchPathGapCells = 1;
+				Settings.bBranchSlicesClearOverlapOnly = Clearance == ESliceClearance::OverlapOnly;
 				Settings.CommentPadding = CommentPadding;
 				return BuildLayout(Snapshot, Settings);
 			};
@@ -890,27 +1193,27 @@ void FK2DocumentLayoutSpec::Define()
 			};
 			const auto Touch = [](const FBounds& A, const FBounds& B)
 			{ return A.Left <= B.Right && B.Left <= A.Right && A.Top <= B.Bottom && B.Top <= A.Bottom; };
-			const auto ExpectApart = [this, FormatWith, CommentBox, Touch](const bool bOverlapOnly)
+			const auto ExpectApart = [this, FormatWith, CommentBox, Touch](const ESliceClearance Clearance)
 			{
-				const FLayoutPlan Without = FormatWith(bOverlapOnly, 0.0);
+				const FLayoutPlan Without = FormatWith(Clearance, 0.0);
 				const FBounds UpperWithout = CommentBox(Without, { TEXT("T1"), TEXT("T2") });
 				const FBounds LowerWithout = CommentBox(Without, { TEXT("F1"), TEXT("FInput") });
 				TestTrue(
 					TEXT("precondition: without the comment margin the boxes are less than one cell apart"),
 					Touch(UpperWithout, LowerWithout) || LowerWithout.Top < UpperWithout.Bottom + Cell - Tolerance
 				);
-				Plan = FormatWith(bOverlapOnly, 64.0);
+				Plan = FormatWith(Clearance, 64.0);
 				TestFalse(TEXT("the layout core accepts the scenario"), Plan.HasErrors());
 				const FBounds Upper = CommentBox(Plan, { TEXT("T1"), TEXT("T2") });
 				const FBounds Lower = CommentBox(Plan, { TEXT("F1"), TEXT("FInput") });
 				TestFalse(TEXT("the comment boxes are apart"), Touch(Upper, Lower));
 				TestTrue(TEXT("the boxes are at least one cell apart"), Lower.Top + Tolerance >= Upper.Bottom + Cell);
 				TestTrue(TEXT("F1 on grid"), IsOnGrid(Box(TEXT("F1")).Top));
-				const FLayoutSettings Settings = [bOverlapOnly]()
+				const FLayoutSettings Settings = [Clearance]()
 				{
 					FLayoutSettings Value = MakeDocumentSettings();
-					Value.BranchSliceGapCells = 1;
-					Value.bBranchSlicesClearOverlapOnly = bOverlapOnly;
+					Value.BranchPathGapCells = 1;
+					Value.bBranchSlicesClearOverlapOnly = Clearance == ESliceClearance::OverlapOnly;
 					Value.CommentPadding = 64.0;
 					return Value;
 				}();
@@ -927,14 +1230,14 @@ void FK2DocumentLayoutSpec::Define()
 			   [this, MakeScenario, ExpectApart]()
 			   {
 				   Snapshot = MakeScenario();
-				   ExpectApart(false);
+				   ExpectApart(ESliceClearance::WholeSlice);
 			   });
 
 			It(TEXT("Given an arm that clears only overlapping nodes when it sits under another comment then it moves below that comment's box"),
 			   [this, MakeScenario, ExpectApart]()
 			   {
 				   Snapshot = MakeScenario();
-				   ExpectApart(true);
+				   ExpectApart(ESliceClearance::OverlapOnly);
 				   const FBounds Upper = UnionBounds(Snapshot, Plan, { TEXT("T1"), TEXT("T2") });
 				   TestTrue(TEXT("F1 is below T2, not beside it"), Box(TEXT("F1")).Top + Tolerance >= Upper.Bottom + 64.0);
 			   });
@@ -948,8 +1251,8 @@ void FK2DocumentLayoutSpec::Define()
 				   {
 					   Shared.Members.Add(FNodeKey{ FString{ Member } });
 				   }
-				   const FLayoutPlan Without = FormatWith(false, 0.0);
-				   Plan = FormatWith(false, 64.0);
+				   const FLayoutPlan Without = FormatWith(ESliceClearance::WholeSlice, 0.0);
+				   Plan = FormatWith(ESliceClearance::WholeSlice, 64.0);
 				   const FPlannedNodePosition* Before = FindNode(Without, TEXT("F1"));
 				   const FPlannedNodePosition* After = FindNode(Plan, TEXT("F1"));
 				   TestTrue(

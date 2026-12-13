@@ -1,4 +1,4 @@
-﻿/*---------------------------------------------------------------------------------------------
+/*---------------------------------------------------------------------------------------------
  *  Copyright (c) Howaajin. All rights reserved.
  *  Licensed under the MIT License. See License in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
@@ -221,8 +221,12 @@ void fas_positioning_strategy_t::do_vertical_alignment()
 						auto& median_node = adjacencies[m];
 						bool is_marked = conflict_marks.find(median_node) != conflict_marks.end()
 									  && conflict_marks[median_node] == node;
-						float max_weight = median_node->get_max_weight(!is_upper_dir);
-						float link_weight = node->get_max_weight_to_node(median_node, is_upper_dir);
+						float max_weight = median_node->get_max_weight(
+							is_upper_dir ? link_direction_t::outgoing : link_direction_t::incoming
+						);
+						float link_weight = node->get_max_weight_to_node(
+							median_node, is_upper_dir ? link_direction_t::incoming : link_direction_t::outgoing
+						);
 						const auto median_node_pos = index_map[median_node];
 						bool guide_accepted = is_left_dir ? median_node_pos > guide : median_node_pos < guide;
 						if (!is_marked)
@@ -259,10 +263,16 @@ void fas_positioning_strategy_t::calculate_inner_shift()
 				auto lower_node = align_map[root_node];
 				while (true)
 				{
-					const float upper_position =
-						upper_node->get_linked_position_to_node(lower_node, !is_upper_dir, is_horizontal_dir);
-					const float lower_position =
-						lower_node->get_linked_position_to_node(upper_node, is_upper_dir, is_horizontal_dir);
+					const float upper_position = upper_node->get_linked_position_to_node(
+						lower_node,
+						is_upper_dir ? link_direction_t::outgoing : link_direction_t::incoming,
+						is_horizontal_dir ? layout_direction_t::horizontal : layout_direction_t::vertical
+					);
+					const float lower_position = lower_node->get_linked_position_to_node(
+						upper_node,
+						is_upper_dir ? link_direction_t::incoming : link_direction_t::outgoing,
+						is_horizontal_dir ? layout_direction_t::horizontal : layout_direction_t::vertical
+					);
 					const float shift = inner_shift_map[upper_node] + upper_position - lower_position;
 					inner_shift_map[lower_node] = shift;
 					left = std::min(left, shift);
@@ -545,15 +555,15 @@ pin_t* node_t::add_pin(pin_type_t type)
 	return pin;
 }
 
-vector<edge_t*> node_t::get_edges_linked_to_layer(const std::vector<node_t*>& layer, bool is_in) const
+vector<edge_t*> node_t::get_edges_linked_to_layer(const std::vector<node_t*>& layer, link_direction_t direction) const
 {
 	vector<edge_t*> result;
-	auto edges = is_in ? in_edges : out_edges;
+	auto edges = direction == link_direction_t::incoming ? in_edges : out_edges;
 	for (auto e : edges)
 	{
 		for (auto layer_node : layer)
 		{
-			auto n = is_in ? e->tail->owner : e->head->owner;
+			auto n = direction == link_direction_t::incoming ? e->tail->owner : e->head->owner;
 			if (n == layer_node) { result.push_back(e); }
 		}
 	}
@@ -562,7 +572,7 @@ vector<edge_t*> node_t::get_edges_linked_to_layer(const std::vector<node_t*>& la
 
 bool node_t::is_crossing_inner_segment(const vector<node_t*>& lower_layer, const vector<node_t*>& upper_layer) const
 {
-	auto edges_linked_to_upper = get_edges_linked_to_layer(upper_layer, true);
+	auto edges_linked_to_upper = get_edges_linked_to_layer(upper_layer, link_direction_t::incoming);
 	auto edges_between_layers = connected_graph_t::get_edges_between_two_layers(lower_layer, upper_layer, this);
 	for (auto edge_linked_to_upper : edges_linked_to_upper)
 	{
@@ -577,14 +587,14 @@ bool node_t::is_crossing_inner_segment(const vector<node_t*>& lower_layer, const
 	return false;
 }
 
-float node_t::get_barycenter_in_layer(const std::vector<node_t*>& layer, bool is_in) const
+float node_t::get_barycenter_in_layer(const std::vector<node_t*>& layer, link_direction_t direction) const
 {
-	auto edges = get_edges_linked_to_layer(layer, is_in);
+	auto edges = get_edges_linked_to_layer(layer, direction);
 	if (edges.empty()) { return -1.0f; }
 	float sum = 0.0f;
 	for (auto e : edges)
 	{
-		sum += static_cast<float>(is_in ? e->tail->index_in_layer : e->head->index_in_layer);
+		sum += static_cast<float>(direction == link_direction_t::incoming ? e->tail->index_in_layer : e->head->index_in_layer);
 	}
 	return sum / static_cast<float>(edges.size());
 }
@@ -659,9 +669,9 @@ vector<node_t*> node_t::get_lowers() const
 	return vector(lower_nodes.begin(), lower_nodes.end());
 }
 
-float node_t::get_max_weight(bool is_in) const
+float node_t::get_max_weight(link_direction_t direction) const
 {
-	auto& edges = is_in ? in_edges : out_edges;
+	auto& edges = direction == link_direction_t::incoming ? in_edges : out_edges;
 	float max_weight = -FLT_MAX;
 	for (auto e : edges)
 	{
@@ -670,30 +680,30 @@ float node_t::get_max_weight(bool is_in) const
 	return max_weight;
 }
 
-float node_t::get_max_weight_to_node(const node_t* node, bool is_in) const
+float node_t::get_max_weight_to_node(const node_t* node, link_direction_t direction) const
 {
-	auto& edges = is_in ? in_edges : out_edges;
+	auto& edges = direction == link_direction_t::incoming ? in_edges : out_edges;
 	float max_weight = -FLT_MAX;
 	for (auto e : edges)
 	{
-		auto node_to_check = is_in ? e->tail->owner : e->head->owner;
+		auto node_to_check = direction == link_direction_t::incoming ? e->tail->owner : e->head->owner;
 		if (node_to_check == node && max_weight < e->weight) { max_weight = e->weight; }
 	}
 	return max_weight;
 }
 
-float node_t::get_linked_position_to_node(const node_t* node, bool is_in, bool is_horizontal_dir) const
+float node_t::get_linked_position_to_node(const node_t* node, link_direction_t direction, layout_direction_t layout) const
 {
-	auto& edges = is_in ? in_edges : out_edges;
+	auto& edges = direction == link_direction_t::incoming ? in_edges : out_edges;
 	float median_position = 0.0f;
 	int count = 0;
 	for (auto Edge : edges)
 	{
-		auto pin = is_in ? Edge->head : Edge->tail;
-		auto pin_to_check = is_in ? Edge->tail : Edge->head;
+		auto pin = direction == link_direction_t::incoming ? Edge->head : Edge->tail;
+		auto pin_to_check = direction == link_direction_t::incoming ? Edge->tail : Edge->head;
 		if (pin_to_check->owner == node)
 		{
-			if (is_horizontal_dir) { median_position += pin->offset.y; }
+			if (layout == layout_direction_t::horizontal) { median_position += pin->offset.y; }
 			else
 			{
 				median_position += pin->offset.x;
@@ -868,7 +878,7 @@ void connected_graph_t::set_node_in_rank_slot(node_t* node, rank_slot_t rank_slo
 			{
 				if (n == node) { continue; }
 				pin_t* dummy_pin_in = n->add_pin(pin_type_t::in);
-				edge_t* dummy_edge = add_edge(dummy_pin_out, dummy_pin_in);
+				add_edge(dummy_pin_out, dummy_pin_in);
 			}
 		}
 		break;
@@ -881,7 +891,7 @@ void connected_graph_t::set_node_in_rank_slot(node_t* node, rank_slot_t rank_slo
 			{
 				if (n == node) { continue; }
 				pin_t* dummy_pin_out = n->add_pin(pin_type_t::out);
-				edge_t* dummy_edge = add_edge(dummy_pin_out, dummy_pin_in);
+				add_edge(dummy_pin_out, dummy_pin_in);
 			}
 		}
 		break;
@@ -1323,11 +1333,11 @@ void connected_graph_t::ordering()
 {
 	auto order = layers;
 	auto best = layers;
-	size_t best_crossing = crossing(best, true);
+	size_t best_crossing = crossing(best, pin_index_update_t::recalculate);
 	for (size_t i = 0; i < max_iterations; i++)
 	{
-		sort_layers(order, i % 2 == 0);
-		const size_t new_crossing = crossing(order, true);
+		sort_layers(order, i % 2 == 0 ? sweep_direction_t::down : sweep_direction_t::up);
+		const size_t new_crossing = crossing(order, pin_index_update_t::recalculate);
 		if (new_crossing < best_crossing)
 		{
 			best = order;
@@ -1420,13 +1430,13 @@ std::vector<rect_t> connected_graph_t::get_layers_bound() const
 	return layers_bound;
 }
 
-void connected_graph_t::sort_layers(std::vector<std::vector<node_t*>>& layer_vec, bool is_down) const
+void connected_graph_t::sort_layers(std::vector<std::vector<node_t*>>& layer_vec, sweep_direction_t direction) const
 {
 	int max_rank = static_cast<int>(layer_vec.size());
 	if (max_rank < 2) { return; }
-	const int start = is_down ? 1 : max_rank - 2;
-	const int end = is_down ? max_rank : -1;
-	const int step = is_down ? 1 : -1;
+	const int start = direction == sweep_direction_t::down ? 1 : max_rank - 2;
+	const int end = direction == sweep_direction_t::down ? max_rank : -1;
+	const int step = direction == sweep_direction_t::down ? 1 : -1;
 	int i = start;
 	auto& first_layer = layer_vec[i - step];
 	calculate_pins_index_in_layer(first_layer);
@@ -1436,7 +1446,9 @@ void connected_graph_t::sort_layers(std::vector<std::vector<node_t*>>& layer_vec
 		auto& free_layer = layer_vec[i];
 		for (auto n : free_layer)
 		{
-			n->layer_order = n->get_barycenter_in_layer(fixed_layer, is_down);
+			n->layer_order = n->get_barycenter_in_layer(
+				fixed_layer, direction == sweep_direction_t::down ? link_direction_t::incoming : link_direction_t::outgoing
+			);
 		}
 		stable_sort(
 			free_layer.begin(),
@@ -1483,16 +1495,16 @@ std::vector<edge_t*> connected_graph_t::get_edges_between_two_layers(
 	for (auto n : lower)
 	{
 		if (excluded_node == n) { continue; }
-		auto layer_edges = n->get_edges_linked_to_layer(upper, true);
+		auto layer_edges = n->get_edges_linked_to_layer(upper, link_direction_t::incoming);
 		result.insert(result.end(), layer_edges.begin(), layer_edges.end());
 	}
 	return result;
 }
 
-size_t connected_graph_t::crossing(const vector<vector<node_t*>>& order, bool calculate_pins_index)
+size_t connected_graph_t::crossing(const vector<vector<node_t*>>& order, pin_index_update_t pin_index_update)
 {
 	size_t crossing_value = 0;
-	if (calculate_pins_index)
+	if (pin_index_update == pin_index_update_t::recalculate)
 	{
 		for (auto& layer : order)
 		{
@@ -1819,11 +1831,11 @@ void tree_t::reset_head_or_tail() const
 void tree_t::split_to_head_tail(edge_t* edge)
 {
 	reset_head_or_tail();
-	mark_head_or_tail(edge->tail->owner, edge, false);
-	mark_head_or_tail(edge->head->owner, edge, true);
+	mark_head_or_tail(edge->tail->owner, edge, cut_side_t::tail);
+	mark_head_or_tail(edge->head->owner, edge, cut_side_t::head);
 }
 
-void tree_t::mark_head_or_tail(node_t* n, edge_t* cut_edge, bool is_head)
+void tree_t::mark_head_or_tail(node_t* n, edge_t* cut_edge, cut_side_t side)
 {
 	set<node_t*> visited_nodes;
 	vector<node_t*> stack;
@@ -1833,7 +1845,7 @@ void tree_t::mark_head_or_tail(node_t* n, edge_t* cut_edge, bool is_head)
 		auto node = stack.back();
 		stack.pop_back();
 		visited_nodes.insert(node);
-		if (is_head) { node->belongs_to_head = true; }
+		if (side == cut_side_t::head) { node->belongs_to_head = true; }
 		else
 		{
 			node->belongs_to_tail = true;
@@ -1920,80 +1932,4 @@ std::set<void*> connected_graph_t::get_user_pointers()
 	return result;
 }
 
-void connected_graph_t::test()
-{
-	connected_graph_t g;
-	auto node_K2Node_CallFunction_18 = g.add_node("K2Node_CallFunction_18");
-	auto pin_K2Node_CallFunction_18_in0 = node_K2Node_CallFunction_18->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_18_in1 = node_K2Node_CallFunction_18->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_18_in2 = node_K2Node_CallFunction_18->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_18_out3 = node_K2Node_CallFunction_18->add_pin(pin_type_t::out);
-
-	auto node_K2Node_CallFunction_14 = g.add_node("K2Node_CallFunction_14");
-	auto pin_K2Node_CallFunction_14_in0 = node_K2Node_CallFunction_14->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_14_in1 = node_K2Node_CallFunction_14->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_14_in2 = node_K2Node_CallFunction_14->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_14_out3 = node_K2Node_CallFunction_14->add_pin(pin_type_t::out);
-
-	auto node_K2Node_AddComponent_2 = g.add_node("K2Node_AddComponent_2");
-	auto pin_K2Node_AddComponent_2_in0 = node_K2Node_AddComponent_2->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_2_in1 = node_K2Node_AddComponent_2->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_2_in2 = node_K2Node_AddComponent_2->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_2_in3 = node_K2Node_AddComponent_2->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_2_in4 = node_K2Node_AddComponent_2->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_2_in5 = node_K2Node_AddComponent_2->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_2_in6 = node_K2Node_AddComponent_2->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_2_out7 = node_K2Node_AddComponent_2->add_pin(pin_type_t::out);
-	auto pin_K2Node_AddComponent_2_out8 = node_K2Node_AddComponent_2->add_pin(pin_type_t::out);
-
-	auto node_K2Node_SwitchEnum_0 = g.add_node("K2Node_SwitchEnum_0");
-	auto pin_K2Node_SwitchEnum_0_in0 = node_K2Node_SwitchEnum_0->add_pin(pin_type_t::in);
-	auto pin_K2Node_SwitchEnum_0_in1 = node_K2Node_SwitchEnum_0->add_pin(pin_type_t::in);
-	auto pin_K2Node_SwitchEnum_0_in2 = node_K2Node_SwitchEnum_0->add_pin(pin_type_t::in);
-	auto pin_K2Node_SwitchEnum_0_out3 = node_K2Node_SwitchEnum_0->add_pin(pin_type_t::out);
-	auto pin_K2Node_SwitchEnum_0_out4 = node_K2Node_SwitchEnum_0->add_pin(pin_type_t::out);
-	auto pin_K2Node_SwitchEnum_0_out5 = node_K2Node_SwitchEnum_0->add_pin(pin_type_t::out);
-
-	auto node_K2Node_CallFunction_16 = g.add_node("K2Node_CallFunction_16");
-	auto pin_K2Node_CallFunction_16_in0 = node_K2Node_CallFunction_16->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_16_in1 = node_K2Node_CallFunction_16->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_16_in2 = node_K2Node_CallFunction_16->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_16_in3 = node_K2Node_CallFunction_16->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_16_out4 = node_K2Node_CallFunction_16->add_pin(pin_type_t::out);
-	auto pin_K2Node_CallFunction_16_out5 = node_K2Node_CallFunction_16->add_pin(pin_type_t::out);
-
-	auto node_K2Node_CallFunction_13 = g.add_node("K2Node_CallFunction_13");
-	auto pin_K2Node_CallFunction_13_in0 = node_K2Node_CallFunction_13->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_13_in1 = node_K2Node_CallFunction_13->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_13_in2 = node_K2Node_CallFunction_13->add_pin(pin_type_t::in);
-	auto pin_K2Node_CallFunction_13_out3 = node_K2Node_CallFunction_13->add_pin(pin_type_t::out);
-
-	auto node_K2Node_AddComponent_4 = g.add_node("K2Node_AddComponent_4");
-	auto pin_K2Node_AddComponent_4_in0 = node_K2Node_AddComponent_4->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_4_in1 = node_K2Node_AddComponent_4->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_4_in2 = node_K2Node_AddComponent_4->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_4_in3 = node_K2Node_AddComponent_4->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_4_in4 = node_K2Node_AddComponent_4->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_4_in5 = node_K2Node_AddComponent_4->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_4_in6 = node_K2Node_AddComponent_4->add_pin(pin_type_t::in);
-	auto pin_K2Node_AddComponent_4_out7 = node_K2Node_AddComponent_4->add_pin(pin_type_t::out);
-	auto pin_K2Node_AddComponent_4_out8 = node_K2Node_AddComponent_4->add_pin(pin_type_t::out);
-
-	g.add_edge(pin_K2Node_SwitchEnum_0_out4, pin_K2Node_AddComponent_2_in0);
-	g.add_edge(pin_K2Node_AddComponent_2_out8, pin_K2Node_CallFunction_18_in1);
-	g.add_edge(pin_K2Node_AddComponent_2_out7, pin_K2Node_CallFunction_18_in2);
-	g.add_edge(pin_K2Node_AddComponent_2_out8, pin_K2Node_CallFunction_14_in1);
-	g.add_edge(pin_K2Node_AddComponent_4_out8, pin_K2Node_CallFunction_16_in1);
-	g.add_edge(pin_K2Node_AddComponent_4_out8, pin_K2Node_CallFunction_13_in1);
-	g.add_edge(pin_K2Node_CallFunction_16_out5, pin_K2Node_CallFunction_18_in2);
-	g.add_edge(pin_K2Node_CallFunction_13_out3, pin_K2Node_CallFunction_16_in0);
-	g.add_edge(pin_K2Node_CallFunction_14_out3, pin_K2Node_CallFunction_18_in0);
-
-	g.set_node_in_rank_slot(node_K2Node_AddComponent_4, rank_slot_t::min);
-	g.acyclic();
-	g.rank();
-	g.add_dummy_nodes(nullptr);
-	g.assign_layers();
-	g.ordering();
-}
 } // namespace graph_layout

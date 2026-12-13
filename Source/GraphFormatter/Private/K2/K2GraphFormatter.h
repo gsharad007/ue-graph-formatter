@@ -10,11 +10,45 @@
 class SGraphEditor;
 class UEdGraph;
 class UEdGraphNode;
-class UFormatterSettings;
+class UEdGraphNode_Comment;
+
+namespace GraphFormatter
+{
+struct FGraphFormattingStyle;
+} // namespace GraphFormatter
+
+namespace GraphFormatter::K2Layout
+{
+struct FGraphSnapshot;
+struct FLayoutPlan;
+} // namespace GraphFormatter::K2Layout
 
 namespace GraphFormatter::K2
 {
 struct FGraphGeometrySnapshot;
+
+enum class EExecutionRootKind : uint8
+{
+	NotRoot,
+	Root,
+};
+
+[[nodiscard]]
+EExecutionRootKind ClassifyExecutionRoot(const UEdGraphNode& Node);
+
+[[nodiscard]]
+TArray<const UEdGraphNode_Comment*> CommentsInStableOrder(const UEdGraph& Graph);
+
+[[nodiscard]]
+TOptional<K2Layout::FGraphSnapshot> SnapshotAtPlannedPositions(
+	const K2Layout::FGraphSnapshot& Snapshot, const K2Layout::FLayoutPlan& Plan
+);
+
+enum class EK2WireRouting : uint8
+{
+	Keep,
+	Route,
+};
 
 enum class EK2FormatStatus : uint8
 {
@@ -25,31 +59,55 @@ enum class EK2FormatStatus : uint8
 	LayoutFailed,
 };
 
+enum class EK2FallbackOutcome : uint8
+{
+	NotTried,
+	Adopted,
+	Rejected,
+	BudgetExhausted,
+};
+
+enum class EK2TransactionOwner : uint8
+{
+	Format,
+	Caller,
+};
+
 struct FK2FormatResult
 {
 	EK2FormatStatus Status = EK2FormatStatus::NoChanges;
 	int32 MovedNodeCount = 0;
 	int32 ResizedCommentCount = 0;
-	/** Comments added by splitting one whose members ended up in separate slices (Document). */
 	int32 CreatedCommentCount = 0;
 	int32 RoutedWireCount = 0;
 	int32 CreatedKnotCount = 0;
 	int32 SkippedRerouteWireCount = 0;
+	int32 PlannedRerouteWireCount = 0;
+	int32 RemovedKnotCount = 0;
+	EK2FallbackOutcome ConservativeFallback = EK2FallbackOutcome::NotTried;
+	int32 FallbackEvaluatedStepCount = 0;
 	bool bSafetyRejected = false;
+	bool bCallerMustRollBack = false;
 	FString Message;
 	TArray<FString> Diagnostics;
-	/**
-	 * Measurement only: the full layout's node positions, by node object name, before the safety
-	 * gate judged it. Names survive DuplicateObject; node GUIDs do not.
-	 */
+	TOptional<double> AuthoredReadabilityPenalty;
+	TOptional<double> PlannedReadabilityPenalty;
+	TOptional<double> FormattedReadabilityPenalty;
+	TOptional<int32> StartWiresUnderNodes;
+	TOptional<int32> WiresUnderNodesBeforeCleanup;
+
+	[[nodiscard]]
+	bool ScoresWorseThanAuthored() const;
 	TMap<FName, FVector2D> PrimaryCandidatePositions;
 
 	[[nodiscard]]
 	bool WasModified() const noexcept
-	{ return MovedNodeCount > 0 || ResizedCommentCount > 0 || CreatedCommentCount > 0 || CreatedKnotCount > 0; }
+	{
+		return MovedNodeCount > 0 || ResizedCommentCount > 0 || CreatedCommentCount > 0 || CreatedKnotCount > 0
+			|| RemovedKnotCount > 0;
+	}
 };
 
-/** Bridges measured Blueprint graph state to the deterministic, engine-independent K2 layout core. */
 class FK2GraphFormatter
 {
 public:
@@ -62,39 +120,44 @@ public:
 		UEdGraph& Graph,
 		const FGraphGeometrySnapshot& Geometry,
 		const TSet<UEdGraphNode*>& Scope,
-		bool bRouteWires,
-		const UFormatterSettings& Settings
+		EK2WireRouting WireRouting
 	);
 
-	/**
-	 * Formats a graph without an attached Slate editor. This is intended for commandlets and
-	 * transient automation-test copies; it performs the same atomic layout work but has no
-	 * editor selection to preserve.
-	 */
 	[[nodiscard]]
 	static FK2FormatResult Format(
-		UEdGraph& Graph,
-		const FGraphGeometrySnapshot& Geometry,
-		const TSet<UEdGraphNode*>& Scope,
-		bool bRouteWires,
-		const UFormatterSettings& Settings
+		UEdGraph& Graph, const FGraphGeometrySnapshot& Geometry, const TSet<UEdGraphNode*>& Scope, EK2WireRouting WireRouting
 	);
 
 private:
-	/** Nodes a comment grows around during planning, by comment; read as members on a re-plan. */
 	using FAbsorbedCommentMembers = TMap<const UEdGraphNode*, TSet<const UEdGraphNode*>>;
 
+	struct FFormatRequest
+	{
+		SGraphEditor* GraphEditor = nullptr;
+		UEdGraph* Graph = nullptr;
+		const FGraphGeometrySnapshot* Geometry = nullptr;
+		const TSet<UEdGraphNode*>* Scope = nullptr;
+		EK2WireRouting WireRouting = EK2WireRouting::Keep;
+		const FAbsorbedCommentMembers* AbsorbedMembers = nullptr;
+		int32 MembershipPass = 0;
+		const TMap<UEdGraphNode*, FVector2D>* TidyPinnedPositions = nullptr;
+		const FGraphFormattingStyle* Style = nullptr;
+		EK2TransactionOwner TransactionOwner = EK2TransactionOwner::Format;
+	};
+
+	class FFormatRun;
+
 	[[nodiscard]]
-	static FK2FormatResult FormatInternal(
+	static FK2FormatResult FormatWithRerouteCleanup(
 		SGraphEditor* GraphEditor,
 		UEdGraph& Graph,
 		const FGraphGeometrySnapshot& Geometry,
 		const TSet<UEdGraphNode*>& Scope,
-		bool bRouteWires,
-		const UFormatterSettings& Settings,
-		const FAbsorbedCommentMembers& AbsorbedMembers,
-		int32 MembershipPass,
-		const TMap<UEdGraphNode*, FVector2D>* TidyPinnedPositions = nullptr
+		EK2WireRouting WireRouting,
+		const FGraphFormattingStyle& Style
 	);
+
+	[[nodiscard]]
+	static FK2FormatResult FormatInternal(const FFormatRequest& Request);
 };
 } // namespace GraphFormatter::K2

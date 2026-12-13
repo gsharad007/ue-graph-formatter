@@ -7,12 +7,13 @@
 
 #include "CoreMinimal.h"
 #include "FormatterSettings.h"
+#include "Internationalization/Regex.h"
+#include "Templates/ValueOrError.h"
 
 class UEdGraph;
 
 namespace GraphFormatter
 {
-/** How an entry point is classified when matching EntryOrder patterns ("Kind:Name"). */
 enum class EGraphEntryKind : uint8
 {
 	None,
@@ -22,93 +23,180 @@ enum class EGraphEntryKind : uint8
 	Other,
 };
 
-/** One EntryOrder line: a case-insensitive regex, or the catch-all "*" band. */
+enum class EGraphBranchPathPacking : uint8
+{
+	WholePath = 0,
+	ColumnsAndWires = 1,
+	Columns = 2,
+};
+
+enum class EGraphLaneBundles : uint8
+{
+	Off = 0,
+	Together = 1,
+	TogetherBelow = 2,
+};
+
+enum class EGraphReservedRows : uint8
+{
+	Off = 0,
+	On = 1,
+	RowsOnly = 2,
+};
+
+enum class EGraphWireDrawing : uint8
+{
+	Editor,
+	Straight
+};
+
 struct FGraphEntryOrderRule
 {
 	FString Pattern;
 	bool bCatchAll{ false };
+	TOptional<FRegexPattern> Compiled;
 };
 
-/**
- * Project-owned formatting policy resolved from .graphformatter files.
- *
- * Lookup mirrors .clang-format: the nearest file between an asset's folder and the project
- * directory applies. A file with InheritParentConfig = true is applied over the next file up;
- * otherwise it replaces the parents entirely. DisableFormat = true turns formatting off for its
- * folder and every subfolder that does not re-enable it.
- *
- * Safety and topology invariants intentionally are not configurable. The style file controls
- * aesthetic policy only, in the same spirit as a checked-in .clang-format file.
- */
 struct FGraphFormattingStyle
 {
 	EGraphFormatterK2LayoutMode LayoutMode{ EGraphFormatterK2LayoutMode::FullReflow };
-	int32 MinimumColumnGapCells{ 1 };
-	int32 MinimumProviderGapCells{ 1 };
-	int32 SubsectionGapCells{ 4 };
+	bool bPreserveRebuildsEachGroup{ true };
+	int32 CellSize{ 128 };
+	int32 ColumnGap{ 160 };
+	int32 DataNodeGapCells{ 1 };
+	int32 EventGroupGridCells{ 4 };
+	bool bKeepExecPinsInLine{ true };
 	bool bRouteWiresOnFormat{ false };
-	bool bRequireFixedPoint{ true };
-	bool bAllowSequenceInsertion{ false };
+	bool bRequireStableResult{ true };
+	int32 CrossingReductionSweeps{ 8 };
+	int32 WorkBudgetPerPass{ 1000000 };
+	int32 CommentPadding{ 64 };
+	int32 ObstacleClearance{ 48 };
+	int32 RouteSearchStep{ 32 };
+	bool bRouteDataWires{ true };
+	int32 LongDataWireColumns{ 3 };
 
-	// Document rules (Docs/DOCUMENT_LAYOUT_RULES.md). All default to the legacy behaviour.
-	bool bLifecycleSubsectionOrder{ false };
-	bool bAlignSubsectionBounds{ false };
-	bool bDocumentOrigin{ false };
-	bool bStackInputsFromConsumerTop{ false };
-	int32 BranchSliceGapCells{ 0 };
+	bool bLifecycleEventGroupOrder{ false };
+	bool bAlignEventGroupBounds{ false };
+	bool bStartAtGraphOrigin{ false };
+	bool bStackInputsBelowReader{ false };
+	int32 BranchPathGapCells{ 0 };
 	bool bColumnReroutes{ false };
-	/** Zero keeps the per-user K2MaxGeneratedKnots setting. */
-	int32 MaxRerouteKnotsPerWire{ 0 };
-	/** SubsectionDataFlow = ShiftRight: a subsection moves right of data it reads from another one. */
-	bool bShiftSubsectionsForDataFlow{ false };
-	/** Ordered lifecycle bands; empty uses the built-in Begin, Tick, events, End order. */
+	int32 MaxReroutesPerWire{ 6 };
+	bool bLaneBranchRerouteAtPreviousExit{ true };
+	bool bLaneReroutesAtBranches{ false };
+	bool bReplaceAuthoredReroutes{ false };
+	bool bEventGroupDataFlowShiftsRight{ false };
+	int32 EventGroupMinGapCells{ 0 };
+	bool bBoundEventsBeforeBinder{ false };
+	bool bBoundEventsFollowBinder{ true };
+	bool bStraightWireModel{ false };
+	double LaneRowSpacing{ 0.0 };
+
+	bool bBranchPathClearsOverlapsOnly{ true };
+	EGraphBranchPathPacking BranchPathPacking{ EGraphBranchPathPacking::Columns };
+	bool bJoinedNodesOnMainLineSide{ true };
+	bool bUnwiredExecInputBesideReader{ true };
+	bool bEndNodesOnPinRows{ true };
+	bool bNestedCommentsGrowParents{ true };
+	bool bCommentSplitSkipsRerouteOnlyParts{ true };
+	bool bAuthoredRerouteStaysInComment{ true };
+	int32 LaneMaxDistanceCells{ 16 };
+	bool bLaneEndsAtPreviousColumn{ true };
+	bool bWiresFromOnePinShareLane{ true };
+	bool bSharedLaneSingleSide{ true };
+	bool bNearMissWireTakesLane{ true };
+	bool bLaneEndsWithCornerReroute{ true };
+	bool bCornerClimbInColumnGap{ true };
+	bool bLaneClearsOnlyNearReroutes{ false };
+	bool bLaneClimbsToUpperReaders{ false };
+	EGraphLaneBundles LaneBundlesFromOneNode{ EGraphLaneBundles::Off };
+	EGraphReservedRows ReserveRowsForDataWires{ EGraphReservedRows::Off };
+	EGraphWireDrawing WireDrawing{ EGraphWireDrawing::Editor };
+
 	TArray<FGraphEntryOrderRule> EntryOrder;
+
+	EGraphFormatterPositioningAlgorithm GenericAlgorithm{ EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodMedian };
+	int32 GenericLayerGap{ 100 };
+	int32 GenericNodeGap{ 80 };
+	int32 GenericCommentPadding{ 45 };
+	int32 GenericCrossingReductionSweeps{ 10 };
+	bool bGenericGroupBlueprintInputs{ true };
+	double GenericInputGroupSpacingScale{ 0.314 };
 
 	bool bDisableFormat{ false };
 	bool bIsValid{ true };
-	/** The nearest file that was applied; the project path when none was found. */
 	FString SourcePath;
-	/** Every file applied, farthest first. */
 	TArray<FString> AppliedFiles;
 	TArray<FString> Diagnostics;
+	TMap<FString, FString> RuleSources;
 
-	/** Resolves the style for the project directory itself. */
+	void ApplyTo(UFormatterSettings& Settings) const;
+
 	[[nodiscard]]
-	static FGraphFormattingStyle Load(const UFormatterSettings& UserSettings);
+	FString DescribeRules() const;
 
-	/** Resolves the style for the folder that contains the graph's asset; transient graphs use the project style. */
 	[[nodiscard]]
-	static FGraphFormattingStyle LoadForGraph(const UFormatterSettings& UserSettings, const UEdGraph& Graph);
+	static TArray<FString> GetRuleNames();
 
-	/** Resolves the style for Directory, searching upward but never above StopDirectory. */
 	[[nodiscard]]
-	static FGraphFormattingStyle LoadForDirectory(
-		const UFormatterSettings& UserSettings, const FString& Directory, const FString& StopDirectory
-	);
+	FString DescribeRule(const FString& Key) const;
 
-	/**
-	 * Lifecycle priority for a subsection root. With EntryOrder rules, the first matching line's
-	 * band wins (case-insensitive regex against "Kind:Name"); unmatched roots use the "*" band or
-	 * follow every band. Without rules, the built-in lifecycle order applies.
-	 */
+	[[nodiscard]]
+	static FGraphFormattingStyle Load();
+
+	[[nodiscard]]
+	static FGraphFormattingStyle LoadForGraph(const UEdGraph& Graph);
+
+	[[nodiscard]]
+	static FGraphFormattingStyle LoadForDirectory(const FString& Directory, const FString& StopDirectory);
+
 	[[nodiscard]]
 	int32 ResolveEntryPriority(EGraphEntryKind Kind, const FString& Name) const;
 
-	/**
-	 * Measurement only: while alive, Rules ("Rule = Value" lines) are applied after every resolved
-	 * style chain, so a scorecard run can compare one rule without editing checked-in files. Game
-	 * thread only; scopes nest and restore the previous override.
-	 */
 	class FScopedRuleOverride
 	{
 	public:
-		explicit FScopedRuleOverride(FString Rules);
+		explicit FScopedRuleOverride(const FString& Rules);
 		~FScopedRuleOverride();
 		FScopedRuleOverride(const FScopedRuleOverride&) = delete;
 		FScopedRuleOverride& operator=(const FScopedRuleOverride&) = delete;
 
 	private:
-		FString PreviousRules;
+		uint64 Id{ 0 };
+	};
+
+	class FScopedStyleSource
+	{
+	public:
+		FScopedStyleSource(const UEdGraph& Copy, const UEdGraph& Source);
+		~FScopedStyleSource();
+		FScopedStyleSource(const FScopedStyleSource&) = delete;
+		FScopedStyleSource& operator=(const FScopedStyleSource&) = delete;
+
+	private:
+		uint64 Id{ 0 };
 	};
 };
+
+enum class EStyleSettingsScope : uint8
+{
+	Folder,
+	ActiveGraph,
+	ProjectDefaults,
+};
+
+struct FStyleSettingsTarget
+{
+	FString Directory;
+	EStyleSettingsScope Scope{ EStyleSettingsScope::ProjectDefaults };
+};
+
+[[nodiscard]]
+TValueOrError<FStyleSettingsTarget, FString> ChooseStyleSettingsTarget(
+	TConstArrayView<FString> Arguments, const TOptional<FString>& ActiveGraphDirectory, const FString& ProjectDirectory
+);
+
+[[nodiscard]]
+FString DescribeStyleSettingsTarget(const FStyleSettingsTarget& Target);
 } // namespace GraphFormatter

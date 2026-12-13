@@ -6,6 +6,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "GraphFormatterFileWrite.h"
 
 class FJsonObject;
 class UEdGraph;
@@ -18,13 +19,11 @@ struct FK2FormatResult;
 
 namespace GraphFormatter::Scorecard
 {
-/** One graph state (nodes and rendered wires) in the scorecard file format; null geometry uses saved sizes. */
 [[nodiscard]]
 TSharedRef<FJsonObject> ExportGraphState(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot* Geometry);
 
 [[nodiscard]]
 TSharedRef<FJsonObject> ExportFormatResult(const K2::FK2FormatResult& Result);
 
-/** Writes a scorecard graph record so `scorecard.py render` and the metrics read it. */
-bool WriteGraphRecord(const TSharedRef<FJsonObject>& Record, const FString& Path);
+EFileWrite WriteGraphRecord(const TSharedRef<FJsonObject>& Record, const FString& Path);
 } // namespace GraphFormatter::Scorecard

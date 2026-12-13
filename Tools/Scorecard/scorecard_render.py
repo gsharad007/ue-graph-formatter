@@ -8,6 +8,7 @@ shows what the formatter measured, not a pixel-exact editor screenshot.
 from __future__ import annotations
 
 import pathlib
+from typing import Callable, NamedTuple, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -28,6 +29,28 @@ DATA_WIRE = (120, 170, 230)
 INPUT_WIRE = (90, 120, 150)
 BACKWARD_WIRE = (255, 110, 40)
 THROUGH_WIRE = (255, 60, 220)
+ELLIPSIS = "..."
+
+
+class Panel(NamedTuple):
+    state: dict
+    title: str
+    cell: float = 128.0
+
+
+def as_panel(side: Sequence, cell: float) -> Panel:
+    """A (state, title, cell) side as given, or a (state, title) side drawn with cell."""
+    return Panel(side[0], side[1], float(side[2])) if len(side) >= 3 else Panel(side[0], side[1], cell)
+
+
+def fit_label(text: str, width: float, measure: Callable[[str], float]) -> str:
+    """text when it fits; else its longest prefix plus ELLIPSIS that fits; "" when not even ELLIPSIS fits."""
+    if text and measure(text) <= width:
+        return text
+    if not text or measure(ELLIPSIS) > width:
+        return ""
+    shortened = (text[:end] + ELLIPSIS for end in range(len(text) - 1, -1, -1))
+    return next((label for label in shortened if measure(label) <= width), "")
 
 
 def _font(size: int):
@@ -138,11 +161,12 @@ def render_panel(state: dict, title: str, subtitle: str, bounds: tuple, scale: f
             draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=KIND_FILL["knot"])
             continue
         draw.rectangle([a, b], fill=KIND_FILL.get(kind, (80, 80, 80)), outline=(200, 200, 200), width=1)
-        label = n.get("title") or n.get("name", "")
         box_width = b[0] - a[0] - 6
-        while label and draw.textlength(label, font=label_font) > box_width:
-            label = label[:-2] + "…" if len(label) > 2 else ""
-        if box_width > 12 and b[1] - a[1] > 12:
+        if box_width <= 12 or b[1] - a[1] <= 12:
+            continue
+        title = n.get("title") or n.get("name", "")
+        label = fit_label(title, box_width, lambda text: draw.textlength(text, font=label_font))
+        if label:
             draw.text((a[0] + 3, a[1] + 2), label, fill=TEXT, font=label_font)
 
     draw.rectangle([0, 0, width, header - 4], fill=(28, 28, 28))
@@ -160,14 +184,18 @@ def summary_line(state: dict, cell: float) -> str:
     )
 
 
-def render_comparison(left: tuple[dict, str], right: tuple[dict, str], out: pathlib.Path, cell: float = 128.0, max_width: int = 3200) -> pathlib.Path:
-    """Render two states side by side on one shared scale and write a PNG."""
-    states = [left[0], right[0]]
-    bounds = [_bounds([s]) for s in states]
+def render_comparison(left: Sequence, right: Sequence, out: pathlib.Path, cell: float = 128.0, max_width: int = 3200) -> pathlib.Path:
+    """Render two states side by side on one shared scale and write a PNG. Each side is (state, title, cell) or
+    (state, title), which uses cell."""
+    sides = [as_panel(left, cell), as_panel(right, cell)]
+    bounds = [_bounds([side.state]) for side in sides]
     widths = [b[2] - b[0] for b in bounds]
     heights = [b[3] - b[1] for b in bounds]
     scale = min(1.0, (max_width / 2) / max(widths), 1800 / max(heights))
-    panels = [render_panel(s, label, summary_line(s, cell), b, scale, cell) for (s, label), b in zip((left, right), bounds)]
+    panels = [
+        render_panel(side.state, side.title, summary_line(side.state, side.cell), b, scale, side.cell)
+        for side, b in zip(sides, bounds)
+    ]
     gap = 12
     image = Image.new("RGB", (panels[0].width + gap + panels[1].width, max(p.height for p in panels)), (20, 20, 20))
     image.paste(panels[0], (0, 0))

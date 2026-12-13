@@ -27,22 +27,11 @@
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UObjectGlobals.h"
 
-/**
- * Regressions found by the touched_3mo scorecard (Docs/READABILITY_SCORE.md). Both graphs reject
- * their primary layout and take the conservative fallback:
- * - Test_PauseMenu.EventGraph: an execution cycle made the right-side spacing shift carry the node
- *   its gap is measured from, so the shift was repeated until the graph was 181,000 units wide.
- * - BP_EvaSuit.EventGraph: inputs moved to their primary positions while their readers stayed
- *   authored, leaving inputs 15,000 units from their readers.
- * The oracle measures node positions and detached sizes directly, independently of the formatter's
- * own fallback limits.
- */
 namespace GraphFormatter::K2::Tests::FallbackShape
 {
 namespace
 {
 constexpr double Cell = 128.0;
-/** Generous bounds: the defects were 30x and 60x past them. */
 constexpr double ExtentSlack = 16.0 * Cell;
 constexpr double InputSlack = 4.0 * Cell;
 
@@ -54,36 +43,9 @@ struct FCase
 };
 
 const FCase Cases[] = {
-	// A test map: its level script Blueprint holds the graph.
 	{ TEXT("PauseMenuCycleDoesNotWiden"),   TEXT("/Game/Tests/UI/Test_PauseMenu.Test_PauseMenu"), TEXT("EventGraph") },
 	{ TEXT("EvaSuitInputsStayWithReaders"), TEXT("/Game/Blueprints/Eva/BP_EvaSuit.BP_EvaSuit"),   TEXT("EventGraph") },
 };
-
-[[nodiscard]]
-UFormatterSettings* MakeSettings()
-{
-	UFormatterSettings* Settings = NewObject<UFormatterSettings>(GetTransientPackage());
-	Settings->bEnableK2Formatter = true;
-	Settings->bUseProjectFormattingStyle = true;
-	Settings->bEnableHybridGridSnap = true;
-	Settings->K2LayoutMode = EGraphFormatterK2LayoutMode::FullReflow;
-	Settings->K2LayoutCellSize = static_cast<int32>(Cell);
-	Settings->K2OrderingSweeps = 8;
-	Settings->K2RoutingPlanningWorkBudget = 1000000;
-	Settings->K2HorizontalSpacing = 160;
-	Settings->K2VerticalSpacing = 96;
-	Settings->K2BranchSpacing = 96;
-	Settings->K2ComponentSpacing = 256;
-	Settings->K2PureHorizontalSpacing = 80;
-	Settings->K2PureVerticalSpacing = 48;
-	Settings->K2CommentPadding = 64;
-	Settings->K2ObstacleClearance = 48;
-	Settings->K2RoutingChannelSpacing = 32;
-	Settings->K2MaxGeneratedKnots = 6;
-	Settings->K2LongDataWireRankThreshold = 3;
-	Settings->bRouteDataWires = true;
-	return Settings;
-}
 
 [[nodiscard]]
 bool IsLaidOut(const UEdGraphNode& Node)
@@ -191,18 +153,39 @@ bool FK2FallbackShapeTest::RunTest(const FString& Parameters)
 	{
 		if (UEdGraphNode* Node = Pointer.Get()) { Scope.Add(Node); }
 	}
-	const TStrongObjectPtr<UFormatterSettings> Settings(MakeSettings());
-	// The scorecard run that found both defects used this rule.
-	const FGraphFormattingStyle::FScopedRuleOverride Override(TEXT("SubsectionDataFlow = ShiftRight"));
+	const FGraphFormattingStyle::FScopedRuleOverride Override(
+		FString::Printf(
+			TEXT(
+				"CellSize = %d\nEventGroupDataFlow = ShiftRight\nLayoutMode = "
+				"PreserveHumanLayout\nPreserveLayoutMethod = "
+				"MinimalMoves\nWireModel = Straight"
+			),
+			static_cast<int32>(Cell)
+		)
+	);
 	FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::CaptureDetached(*Graph);
 	Geometry.Status = EGraphGeometrySnapshotStatus::Ready;
 	const TMap<FName, FVector2D> Authored = CapturePositions(*Graph);
 
-	const bool bRouteWires = FGraphFormattingStyle::Load(*Settings.Get()).bRouteWiresOnFormat;
-	const FK2FormatResult Result = FK2GraphFormatter::Format(*Graph, Geometry, Scope, bRouteWires, *Settings.Get());
-	AddInfo(FString::Printf(TEXT("format: %s"), *Result.Message));
+	const EK2WireRouting WireRouting =
+		FGraphFormattingStyle::LoadForGraph(*Graph).bRouteWiresOnFormat ? EK2WireRouting::Route : EK2WireRouting::Keep;
+	const FK2FormatResult Result = FK2GraphFormatter::Format(*Graph, Geometry, Scope, WireRouting);
+	AddInfo(
+		FString::Printf(TEXT("format: %s Diagnostics: %s"), *Result.Message, *FString::Join(Result.Diagnostics, TEXT(" | ")))
+	);
 	TestTrue(
 		TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted || Result.Status == EK2FormatStatus::NoChanges
+	);
+	TestTrue(
+		TEXT("the primary layout is rejected and the conservative fallback is adopted"),
+		Result.ConservativeFallback == EK2FallbackOutcome::Adopted
+	);
+	TestTrue(
+		*FString::Printf(
+			TEXT("the fallback measures its start with the style's wire model, so it tries moves (%d tried)"),
+			Result.FallbackEvaluatedStepCount
+		),
+		Result.FallbackEvaluatedStepCount > 0
 	);
 	const TMap<FName, FVector2D> After = CapturePositions(*Graph);
 	TMap<FName, FVector2D> Primary = Authored;
@@ -258,6 +241,98 @@ bool FK2FallbackShapeTest::RunTest(const FString& Parameters)
 			}
 		}
 	}
+	return true;
+}
+
+namespace
+{
+constexpr const TCHAR* UnprovenMarker = TEXT("Could not prove the conservative layout is a fixed point");
+constexpr const TCHAR* TrialBudgetMarker = TEXT("a trial move exhausted its work budget");
+
+struct FBudgetRun
+{
+	int32 Budget = 0;
+	EK2FallbackOutcome Outcome = EK2FallbackOutcome::NotTried;
+	bool bUnproven = false;
+	bool bTrialBudget = false;
+};
+
+[[nodiscard]]
+TOptional<FBudgetRun> FormatWithBudget(const FCase& Case, const int32 Budget)
+{
+	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, Case.ObjectPath);
+	if (Source == nullptr) { return {}; }
+	const TStrongObjectPtr<UBlueprint> Working(DuplicateBlueprintKeepingName(*Source, TEXT("FallbackBudget")));
+	UEdGraph* Graph = Working.IsValid() ? FindGraph(*Working.Get(), Case.GraphName) : nullptr;
+	if (Graph == nullptr) { return {}; }
+	TSet<UEdGraphNode*> Scope;
+	for (const TObjectPtr<UEdGraphNode>& Pointer : Graph->Nodes)
+	{
+		if (UEdGraphNode* Node = Pointer.Get()) { Scope.Add(Node); }
+	}
+	const FGraphFormattingStyle::FScopedRuleOverride Override(
+		FString::Printf(
+			TEXT(
+				"CellSize = %d\nEventGroupDataFlow = ShiftRight\nLayoutMode = PreserveHumanLayout\n"
+				"PreserveLayoutMethod = MinimalMoves\nWireModel = Straight\nRequireStableResult = true\n"
+				"WorkBudgetPerPass = %d"
+			),
+			static_cast<int32>(Cell),
+			Budget
+		)
+	);
+	FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::CaptureDetached(*Graph);
+	Geometry.Status = EGraphGeometrySnapshotStatus::Ready;
+	const EK2WireRouting WireRouting =
+		FGraphFormattingStyle::LoadForGraph(*Graph).bRouteWiresOnFormat ? EK2WireRouting::Route : EK2WireRouting::Keep;
+	const FK2FormatResult Result = FK2GraphFormatter::Format(*Graph, Geometry, Scope, WireRouting);
+	const auto Mentions = [&Result](const TCHAR* Text)
+	{
+		return Result.Diagnostics.ContainsByPredicate([Text](const FString& Line) { return Line.Contains(Text); });
+	};
+	return FBudgetRun{ Budget, Result.ConservativeFallback, Mentions(UnprovenMarker), Mentions(TrialBudgetMarker) };
+}
+} // namespace
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2FallbackBudgetTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.FallbackBudget.UnprovenFixedPointIsNeverAdopted",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2FallbackBudgetTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FCase& Case = Cases[1];
+	// WHY: the budget at which a trial move exhausts while the starting evaluation still fits sits in a narrow band.
+	TArray<int32> Budgets = { 1000, 2000, 4000, 1000000 };
+	for (int32 Budget = 8000; Budget <= 16000; Budget += 250)
+	{
+		Budgets.Add(Budget);
+	}
+	int32 TrialBudgetRuns = 0;
+	for (const int32 Budget : Budgets)
+	{
+		const TOptional<FBudgetRun> Run = FormatWithBudget(Case, Budget);
+		if (!TestTrue(*FString::Printf(TEXT("budget %d: the case loads"), Budget), Run.IsSet())) { return false; }
+		AddInfo(
+			FString::Printf(
+				TEXT("budget %d: outcome %d, unproven %d, trial-budget %d"),
+				Budget,
+				static_cast<int32>(Run->Outcome),
+				Run->bUnproven ? 1 : 0,
+				Run->bTrialBudget ? 1 : 0
+			)
+		);
+		TestFalse(
+			*FString::Printf(TEXT("budget %d: a fixed point that was not proven is never adopted under RequireStableResult"), Budget),
+			Run->bUnproven && Run->Outcome == EK2FallbackOutcome::Adopted
+		);
+		TrialBudgetRuns += Run->bTrialBudget ? 1 : 0;
+	}
+	TestTrue(
+		TEXT("some budget lets a trial move exhaust it, so the trial-budget path is exercised"), TrialBudgetRuns > 0
+	);
 	return true;
 }
 } // namespace GraphFormatter::K2::Tests::FallbackShape

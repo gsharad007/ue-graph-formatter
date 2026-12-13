@@ -20,6 +20,9 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
  *
  * Author(s):   Michael Wybrow
+ *
+ * Modified by GraphFormatter contributors on 2026-12-12: declares
+ * compare_events_less for std::stable_sort.
 */
 
 
@@ -125,6 +128,7 @@ struct Event
 
 
 extern int compare_events(const void *a, const void *b);
+extern bool compare_events_less(const Event *a, const Event *b);
 extern void buildConnectorRouteCheckpointCache(Router *router);
 extern void clearConnectorRouteCheckpointCache(Router *router);
 extern void buildOrthogonalChannelInfo(Router *router, 

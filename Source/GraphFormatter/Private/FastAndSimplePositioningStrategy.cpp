@@ -1,15 +1,32 @@
-﻿/*---------------------------------------------------------------------------------------------
+/*---------------------------------------------------------------------------------------------
  *  Copyright (c) Howaajin. All rights reserved.
  *  Licensed under the MIT License. See License in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
 #include "FastAndSimplePositioningStrategy.h"
 #include "FormatterGraph.h"
-#include "FormatterSettings.h"
 
-TArray<FFormatterNode*> FFastAndSimplePositioningStrategy::GetSortedAdjacencies(FFormatterNode* Node, bool bUppers) const
+namespace
 {
-	TArray<FFormatterNode*> Result = bUppers ? Node->GetUppers() : Node->GetLowers();
+[[nodiscard]]
+float FastAndSimpleNodeGap(const FFormatterGraphConfig& Config)
+{
+	const FFormatterLayoutSettings& Settings = Config.Settings;
+	const bool bHorizontal = Config.LayoutDirection == EFormatterLayoutDirection::Horizontal;
+	float Spacing = static_cast<float>(bHorizontal ? Settings.VerticalSpacing : Settings.HorizontalSpacing);
+	if (Config.GraphKind == EFormatterGraphKind::ParameterGroup)
+	{
+		Spacing *= bHorizontal ? Settings.SpacingFactorOfGroup.Y : Settings.SpacingFactorOfGroup.X;
+	}
+	return Spacing;
+}
+} // namespace
+
+TArray<FFormatterNode*> FFastAndSimplePositioningStrategy::GetSortedAdjacencies(
+	FFormatterNode* Node, EFormatterAdjacentLayer Layer
+) const
+{
+	TArray<FFormatterNode*> Result = Layer == EFormatterAdjacentLayer::Upper ? Node->GetUppers() : Node->GetLowers();
 	Result.Sort(
 		[this](const FFormatterNode& A, const FFormatterNode& B)
 		{
@@ -58,13 +75,14 @@ void FFastAndSimplePositioningStrategy::MarkConflicts()
 				int32 k1 = LayeredNodes[i].Num();
 				if (IsCrossingInnerSegment)
 				{
-					const TArray<FFormatterNode*> Uppers = GetSortedAdjacencies(Node, true);
+					const TArray<FFormatterNode*> Uppers = GetSortedAdjacencies(Node, EFormatterAdjacentLayer::Upper);
 					if (Uppers.Num() > 0) { k1 = PosMap.FindChecked(Uppers[Uppers.Num() / 2]); }
 				}
 				while (l <= l1)
 				{
 					FFormatterNode* LowerNode = LayeredNodes[i + 1][l];
-					const TArray<FFormatterNode*> UpperNodes = GetSortedAdjacencies(LowerNode, true);
+					const TArray<FFormatterNode*> UpperNodes =
+						GetSortedAdjacencies(LowerNode, EFormatterAdjacentLayer::Upper);
 					for (auto UpperNode : UpperNodes)
 					{
 						const int32 k = PosMap.FindChecked(UpperNode);
@@ -90,20 +108,22 @@ void FFastAndSimplePositioningStrategy::DoVerticalAlignment()
 			AlignMap.Add(Node, Node);
 		}
 	}
-	int32 LayerStep = IsUpperDirection ? 1 : -1;
-	int32 LayerStart = IsUpperDirection ? 0 : LayeredNodes.Num() - 1;
-	int32 LayerEnd = IsUpperDirection ? LayeredNodes.Num() : -1;
+	int32 LayerStep = bUpperDirection ? 1 : -1;
+	int32 LayerStart = bUpperDirection ? 0 : LayeredNodes.Num() - 1;
+	int32 LayerEnd = bUpperDirection ? LayeredNodes.Num() : -1;
 	for (int32 i = LayerStart; i != LayerEnd; i += LayerStep)
 	{
 		float Weight = 0.0f;
-		int32 Guide = IsLeftDirection ? -1 : INT_MAX;
-		int32 Step = IsLeftDirection ? 1 : -1;
-		int32 Start = IsLeftDirection ? 0 : LayeredNodes[i].Num() - 1;
-		int32 End = IsLeftDirection ? LayeredNodes[i].Num() : -1;
+		int32 Guide = bLeftDirection ? -1 : INT_MAX;
+		int32 Step = bLeftDirection ? 1 : -1;
+		int32 Start = bLeftDirection ? 0 : LayeredNodes[i].Num() - 1;
+		int32 End = bLeftDirection ? LayeredNodes[i].Num() : -1;
 		for (int32 k = Start; k != End; k += Step)
 		{
 			auto Node = LayeredNodes[i][k];
-			auto Adjacencies = GetSortedAdjacencies(Node, IsUpperDirection);
+			auto Adjacencies = GetSortedAdjacencies(
+				Node, bUpperDirection ? EFormatterAdjacentLayer::Upper : EFormatterAdjacentLayer::Lower
+			);
 			if (Adjacencies.Num() > 0)
 			{
 				int32 ma = FMath::TruncToInt((Adjacencies.Num() + 1) / 2.0f - 1);
@@ -113,12 +133,12 @@ void FFastAndSimplePositioningStrategy::DoVerticalAlignment()
 					if (AlignMap[Node] == Node)
 					{
 						auto& MedianNode = Adjacencies[m];
-						bool IsMarked = ConflictMarks.FindPair(MedianNode, Node) != nullptr;
-						float MaxWeight = MedianNode->GetMaxWeight(IsUpperDirection ? EGPD_Output : EGPD_Input);
-						float LinkWeight =
-							Node->GetMaxWeightToNode(MedianNode, IsUpperDirection ? EGPD_Input : EGPD_Output);
+						const bool IsMarked = bUpperDirection ? ConflictMarks.FindPair(MedianNode, Node) != nullptr
+															  : ConflictMarks.FindPair(Node, MedianNode) != nullptr;
+						float MaxWeight = MedianNode->GetMaxWeight(bUpperDirection ? EGPD_Output : EGPD_Input);
+						float LinkWeight = Node->GetMaxWeightToNode(MedianNode, bUpperDirection ? EGPD_Input : EGPD_Output);
 						const auto MedianNodePos = PosMap[MedianNode];
-						bool IsGuideAccepted = IsLeftDirection ? MedianNodePos > Guide : MedianNodePos < Guide;
+						bool IsGuideAccepted = bLeftDirection ? MedianNodePos > Guide : MedianNodePos < Guide;
 						if (!IsMarked)
 						{
 							if (IsGuideAccepted && LinkWeight == MaxWeight)
@@ -146,7 +166,7 @@ void FFastAndSimplePositioningStrategy::DoHorizontalCompaction()
 		for (auto Node : Layer)
 		{
 			SinkMap.Add(Node, Node);
-			if (IsLeftDirection) { ShiftMap.Add(Node, FLT_MAX); }
+			if (bLeftDirection) { ShiftMap.Add(Node, FLT_MAX); }
 			else
 			{
 				ShiftMap.Add(Node, -FLT_MAX);
@@ -175,7 +195,7 @@ void FFastAndSimplePositioningStrategy::DoHorizontalCompaction()
 		{
 			auto& RootNode = RootMap[Node];
 			const float Shift = ShiftMap[SinkMap[RootNode]];
-			if ((IsLeftDirection && Shift < FLT_MAX) || (!IsLeftDirection && Shift > -FLT_MAX))
+			if ((bLeftDirection && Shift < FLT_MAX) || (!bLeftDirection && Shift > -FLT_MAX))
 			{
 				(*XMap)[Node] = (*XMap)[Node] + Shift;
 			}
@@ -192,7 +212,6 @@ void FFastAndSimplePositioningStrategy::DoHorizontalCompaction()
 
 void FFastAndSimplePositioningStrategy::PlaceBlock(FFormatterNode* BlockRoot)
 {
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
 	if (FMath::IsNaN((*XMap)[BlockRoot]))
 	{
 		bool Initial = true;
@@ -200,25 +219,12 @@ void FFastAndSimplePositioningStrategy::PlaceBlock(FFormatterNode* BlockRoot)
 		auto Node = BlockRoot;
 		do
 		{
-			const auto Adjacency = IsLeftDirection ? PredecessorMap[Node] : SuccessorMap[Node];
+			const auto Adjacency = bLeftDirection ? PredecessorMap[Node] : SuccessorMap[Node];
 			if (Adjacency != nullptr)
 			{
-				float AdjacencyHeight, NodeHeight;
-				float Spacing;
-				if (IsHorizontalDirection)
-				{
-					AdjacencyHeight = Adjacency->Size.Y;
-					NodeHeight = Node->Size.Y;
-					Spacing = Settings.VerticalSpacing;
-					if (IsParameterGroup) { Spacing *= Settings.SpacingFactorOfParameterGroup.Y; }
-				}
-				else
-				{
-					AdjacencyHeight = Adjacency->Size.X;
-					NodeHeight = Node->Size.X;
-					Spacing = Settings.HorizontalSpacing;
-					if (IsParameterGroup) { Spacing *= Settings.SpacingFactorOfParameterGroup.X; }
-				}
+				const float AdjacencyHeight = bHorizontalDirection ? Adjacency->Size.Y : Adjacency->Size.X;
+				const float NodeHeight = bHorizontalDirection ? Node->Size.Y : Node->Size.X;
+				const float Spacing = NodeGap;
 
 				const auto PrevBlockRoot = RootMap[Adjacency];
 				PlaceBlock(PrevBlockRoot);
@@ -229,15 +235,15 @@ void FFastAndSimplePositioningStrategy::PlaceBlock(FFormatterNode* BlockRoot)
 									- InnerShiftMap[Adjacency] - AdjacencyHeight - Spacing;
 					float RightShift = (*XMap)[BlockRoot] - (*XMap)[PrevBlockRoot] - InnerShiftMap[Node]
 									 + InnerShiftMap[Adjacency] + NodeHeight + Spacing;
-					float Shift = IsLeftDirection ? FMath::Min(ShiftMap[SinkMap[PrevBlockRoot]], LeftShift)
-												  : FMath::Max(ShiftMap[SinkMap[PrevBlockRoot]], RightShift);
+					float Shift = bLeftDirection ? FMath::Min(ShiftMap[SinkMap[PrevBlockRoot]], LeftShift)
+												 : FMath::Max(ShiftMap[SinkMap[PrevBlockRoot]], RightShift);
 					ShiftMap[SinkMap[PrevBlockRoot]] = Shift;
 				}
 				else
 				{
 					float LeftShift = InnerShiftMap[Adjacency] + AdjacencyHeight - InnerShiftMap[Node] + Spacing;
 					float RightShift = -NodeHeight - Spacing + InnerShiftMap[Adjacency] - InnerShiftMap[Node];
-					float Shift = IsLeftDirection ? LeftShift : RightShift;
+					float Shift = bLeftDirection ? LeftShift : RightShift;
 					float Position = (*XMap)[PrevBlockRoot] + Shift;
 					if (Initial)
 					{
@@ -246,8 +252,8 @@ void FFastAndSimplePositioningStrategy::PlaceBlock(FFormatterNode* BlockRoot)
 					}
 					else
 					{
-						Position = IsLeftDirection ? FMath::Max((*XMap)[BlockRoot], Position)
-												   : FMath::Min((*XMap)[BlockRoot], Position);
+						Position = bLeftDirection ? FMath::Max((*XMap)[BlockRoot], Position)
+												  : FMath::Min((*XMap)[BlockRoot], Position);
 						(*XMap)[BlockRoot] = Position;
 					}
 				}
@@ -260,6 +266,7 @@ void FFastAndSimplePositioningStrategy::PlaceBlock(FFormatterNode* BlockRoot)
 
 void FFastAndSimplePositioningStrategy::CalculateInnerShift()
 {
+	const EFormatterLayoutDirection LayoutDirection = Config.LayoutDirection;
 	InnerShiftMap.Empty();
 	BlockWidthMap.Empty();
 	for (auto& Layer : LayeredNodes)
@@ -269,22 +276,22 @@ void FFastAndSimplePositioningStrategy::CalculateInnerShift()
 			if (RootMap[Node] == Node)
 			{
 				InnerShiftMap.Add(Node, 0);
-				float Left = 0, Right = IsHorizontalDirection ? Node->Size.Y : Node->Size.X;
+				float Left = 0, Right = bHorizontalDirection ? Node->Size.Y : Node->Size.X;
 				auto RootNode = Node;
 				auto UpperNode = Node;
 				auto LowerNode = AlignMap[RootNode];
 				while (true)
 				{
 					const float UpperPosition = UpperNode->GetLinkedPositionToNode(
-						LowerNode, IsUpperDirection ? EGPD_Output : EGPD_Input, IsHorizontalDirection
+						LowerNode, bUpperDirection ? EGPD_Output : EGPD_Input, LayoutDirection
 					);
 					const float LowerPosition = LowerNode->GetLinkedPositionToNode(
-						UpperNode, IsUpperDirection ? EGPD_Input : EGPD_Output, IsHorizontalDirection
+						UpperNode, bUpperDirection ? EGPD_Input : EGPD_Output, LayoutDirection
 					);
 					const float Shift = InnerShiftMap[UpperNode] + UpperPosition - LowerPosition;
 					InnerShiftMap.FindOrAdd(LowerNode) = Shift;
 					Left = FMath::Min(Left, Shift);
-					Right = FMath::Max(Right, Shift + (IsHorizontalDirection ? LowerNode->Size.Y : LowerNode->Size.X));
+					Right = FMath::Max(Right, Shift + (bHorizontalDirection ? LowerNode->Size.Y : LowerNode->Size.X));
 					UpperNode = LowerNode;
 					LowerNode = AlignMap[UpperNode];
 					if (LowerNode == RootNode) { break; }
@@ -304,23 +311,23 @@ void FFastAndSimplePositioningStrategy::CalculateInnerShift()
 
 void FFastAndSimplePositioningStrategy::Sweep()
 {
-	IsUpperDirection = true;
-	IsLeftDirection = true;
+	bUpperDirection = true;
+	bLeftDirection = true;
 	XMap = &UpperLeftPositionMap;
 	DoOnePass();
 
-	IsUpperDirection = true;
-	IsLeftDirection = false;
+	bUpperDirection = true;
+	bLeftDirection = false;
 	XMap = &UpperRightPositionMap;
 	DoOnePass();
 
-	IsUpperDirection = false;
-	IsLeftDirection = true;
+	bUpperDirection = false;
+	bLeftDirection = true;
 	XMap = &LowerLeftPositionMap;
 	DoOnePass();
 
-	IsUpperDirection = false;
-	IsLeftDirection = false;
+	bUpperDirection = false;
+	bLeftDirection = false;
 	XMap = &LowerRightPositionMap;
 	DoOnePass();
 
@@ -363,25 +370,16 @@ void FFastAndSimplePositioningStrategy::Combine()
 			}
 		}
 	}
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
+	const bool bTopLayout = Config.Settings.PositioningAlgorithm
+						 == EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodTop;
 	for (auto& Layer : LayeredNodes)
 	{
 		for (auto Node : Layer)
 		{
+			const float Narrowest = Layouts[MinWidthIndex][Node];
 			TArray Values = { Layouts[0][Node], Layouts[1][Node], Layouts[2][Node], Layouts[3][Node] };
 			Values.Sort();
-			if (!IsHorizontalDirection) { CombinedPositionMap.Add(Node, (Values[1] + Values[2]) / 2.0f); }
-			else
-			{
-				if (Settings.PositioningAlgorithm == EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodTop)
-				{
-					CombinedPositionMap.Add(Node, Values[MinWidthIndex]);
-				}
-				else if (Settings.PositioningAlgorithm == EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodMedian)
-				{
-					CombinedPositionMap.Add(Node, (Values[1] + Values[2]) / 2.0f);
-				}
-			}
+			CombinedPositionMap.Add(Node, bHorizontalDirection && bTopLayout ? Narrowest : (Values[1] + Values[2]) / 2.0f);
 		}
 	}
 	XMap = &CombinedPositionMap;
@@ -395,17 +393,26 @@ void FFastAndSimplePositioningStrategy::DoOnePass()
 }
 
 FFastAndSimplePositioningStrategy::FFastAndSimplePositioningStrategy(
-	TArray<TArray<FFormatterNode*>>& InLayeredNodes, bool IsHorizontalDirection, bool IsParameterGroup
+	TArray<TArray<FFormatterNode*>>& InLayeredNodes, const FFormatterGraphConfig& InConfig
 )
 	: IPositioningStrategy(InLayeredNodes)
-	, IsHorizontalDirection(IsHorizontalDirection)
-	, IsParameterGroup(IsParameterGroup)
+	, Config(InConfig)
+	, bHorizontalDirection(InConfig.LayoutDirection == EFormatterLayoutDirection::Horizontal)
+	, NodeGap(FastAndSimpleNodeGap(InConfig))
 {
-	const auto LayersBound = FFormatterGraph::CalculateLayersBound(InLayeredNodes, IsHorizontalDirection, IsParameterGroup);
-	FFormatterNode* FirstNode = InLayeredNodes[0][0];
+	FFormatterNode* FirstNode = FindFirstNode(InLayeredNodes);
+	if (FirstNode == nullptr) { return; }
+	const FVector2D LayerGap = Config.Settings.LayerGap(Config.LayoutDirection, Config.GraphKind);
+	const auto LayersBound = FFormatterGraph::CalculateLayersBound(InLayeredNodes, LayerGap);
 	const FVector2D OldPosition = FirstNode->GetPosition();
 	Initialize();
 	Sweep();
+	PlaceLayers(LayersBound);
+	TotalBound = ShiftLayersAndBound(InLayeredNodes, OldPosition - FirstNode->GetPosition());
+}
+
+void FFastAndSimplePositioningStrategy::PlaceLayers(const TArray<FBox2D>& LayersBound)
+{
 	for (int i = 0; i < LayeredNodes.Num(); i++)
 	{
 		auto& Layer = LayeredNodes[i];
@@ -413,7 +420,7 @@ FFastAndSimplePositioningStrategy::FFastAndSimplePositioningStrategy(
 		{
 			float X, Y;
 			float *pX, *pY;
-			if (IsHorizontalDirection)
+			if (bHorizontalDirection)
 			{
 				pX = &X;
 				pY = &Y;
@@ -425,7 +432,7 @@ FFastAndSimplePositioningStrategy::FFastAndSimplePositioningStrategy(
 			}
 			if (Node->InEdges.Num() == 0)
 			{
-				if (IsHorizontalDirection) { *pX = LayersBound[i].Max.X - Node->Size.X; }
+				if (bHorizontalDirection) { *pX = LayersBound[i].Max.X - Node->Size.X; }
 				else
 				{
 					*pX = LayersBound[i].Max.Y - Node->Size.Y;
@@ -433,7 +440,7 @@ FFastAndSimplePositioningStrategy::FFastAndSimplePositioningStrategy(
 			}
 			else
 			{
-				if (IsHorizontalDirection) { *pX = LayersBound[i].Min.X; }
+				if (bHorizontalDirection) { *pX = LayersBound[i].Min.X; }
 				else
 				{
 					*pX = LayersBound[i].Min.Y;
@@ -443,20 +450,4 @@ FFastAndSimplePositioningStrategy::FFastAndSimplePositioningStrategy(
 			Node->SetPosition(FVector2D(X, Y));
 		}
 	}
-	const FVector2D NewPosition = FirstNode->GetPosition();
-	const FVector2D Offset = OldPosition - NewPosition;
-	FBox2D Bound(ForceInit);
-	for (int32 i = 0; i < InLayeredNodes.Num(); i++)
-	{
-		for (auto Node : InLayeredNodes[i])
-		{
-			Node->SetPosition(Node->GetPosition() + Offset);
-			if (Bound.bIsValid) { Bound += FBox2D(Node->GetPosition(), Node->GetPosition() + Node->Size); }
-			else
-			{
-				Bound = FBox2D(Node->GetPosition(), Node->GetPosition() + Node->Size);
-			}
-		}
-	}
-	TotalBound = Bound;
 }

@@ -7,6 +7,9 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Containers/Map.h"
+#include "Containers/Set.h"
+#include "K2/K2ExecutionSpine.h"
 #include "Math/UnrealMathUtility.h"
 #include "Misc/AutomationTest.h"
 
@@ -16,13 +19,43 @@ namespace
 {
 constexpr double PositionTolerance = 0.001;
 
+enum class EPortPreference : uint8
+{
+	None,
+	Preferred
+};
+
+enum class ENodePurity : uint8
+{
+	Impure,
+	Pure
+};
+
+enum class EAlignmentPreference : uint8
+{
+	None,
+	Preferred
+};
+
+enum class EDisplacementCheck : uint8
+{
+	Skip,
+	Compare
+};
+
+enum class ECrossIslandDataEdge : uint8
+{
+	Omit,
+	Add
+};
+
 FPortSnapshot MakePort(
 	const TCHAR* Key,
 	const EPortDirection Direction,
 	const EPortKind Kind,
 	const double OffsetY,
 	const int32 SemanticOrder = 0,
-	const bool bPreferredExecutionPort = false
+	const EPortPreference Preference = EPortPreference::None
 )
 {
 	FPortSnapshot Port;
@@ -31,16 +64,18 @@ FPortSnapshot MakePort(
 	Port.Kind = Kind;
 	Port.Offset = FVector2D{ 0.0, OffsetY };
 	Port.SemanticOrder = SemanticOrder;
-	Port.bPreferredExecutionPort = bPreferredExecutionPort;
+	Port.bPreferredExecutionPort = Preference == EPortPreference::Preferred;
 	return Port;
 }
 
-FNodeSnapshot MakeNode(const TCHAR* Key, const bool bIsPure = false, const FVector2D Size = FVector2D{ 128.0, 80.0 })
+FNodeSnapshot MakeNode(
+	const TCHAR* Key, const ENodePurity Purity = ENodePurity::Impure, const FVector2D Size = FVector2D{ 128.0, 80.0 }
+)
 {
 	FNodeSnapshot Node;
 	Node.Key = FNodeKey{ FString{ Key } };
 	Node.Size = Size;
-	Node.bIsPure = bIsPure;
+	Node.bIsPure = Purity == ENodePurity::Pure;
 	return Node;
 }
 
@@ -55,15 +90,19 @@ FNodeSnapshot MakeExecutionNode(
 	const TCHAR* Key, const double InputY = 32.0, const double OutputY = 32.0, const FVector2D Size = FVector2D{ 128.0, 80.0 }
 )
 {
-	FNodeSnapshot Node = MakeNode(Key, false, Size);
-	Node.Ports.Add(MakePort(TEXT("ExecIn"), EPortDirection::Input, EPortKind::Execution, InputY, 0, true));
-	Node.Ports.Add(MakePort(TEXT("ExecOut"), EPortDirection::Output, EPortKind::Execution, OutputY, 0, true));
+	FNodeSnapshot Node = MakeNode(Key, ENodePurity::Impure, Size);
+	Node.Ports.Add(
+		MakePort(TEXT("ExecIn"), EPortDirection::Input, EPortKind::Execution, InputY, 0, EPortPreference::Preferred)
+	);
+	Node.Ports.Add(
+		MakePort(TEXT("ExecOut"), EPortDirection::Output, EPortKind::Execution, OutputY, 0, EPortPreference::Preferred)
+	);
 	return Node;
 }
 
 FNodeSnapshot MakePureProvider(const TCHAR* Key, const double OutputY = 24.0, const FVector2D Size = FVector2D{ 96.0, 64.0 })
 {
-	FNodeSnapshot Node = MakeNode(Key, true, Size);
+	FNodeSnapshot Node = MakeNode(Key, ENodePurity::Pure, Size);
 	Node.Ports.Add(MakePort(TEXT("ValueOut"), EPortDirection::Output, EPortKind::Data, OutputY));
 	return Node;
 }
@@ -75,7 +114,7 @@ FExecutionEdgeSnapshot MakeExecutionEdge(
 	const TCHAR* TargetNode,
 	const TCHAR* TargetPort,
 	const int32 BranchOrder = INDEX_NONE,
-	const bool bPreferredAlignment = true
+	const EAlignmentPreference Alignment = EAlignmentPreference::Preferred
 )
 {
 	FExecutionEdgeSnapshot Edge;
@@ -83,7 +122,7 @@ FExecutionEdgeSnapshot MakeExecutionEdge(
 	Edge.Source = FPortReference{ FNodeKey{ FString{ SourceNode } }, FPortKey{ FString{ SourcePort } } };
 	Edge.Target = FPortReference{ FNodeKey{ FString{ TargetNode } }, FPortKey{ FString{ TargetPort } } };
 	Edge.BranchOrder = BranchOrder;
-	Edge.bPreferredAlignment = bPreferredAlignment;
+	Edge.bPreferredAlignment = Alignment == EAlignmentPreference::Preferred;
 	return Edge;
 }
 
@@ -195,107 +234,127 @@ bool PlansMatch(
 	const FString& Context,
 	const FLayoutPlan& Expected,
 	const FLayoutPlan& Actual,
-	const bool bCompareDisplacement = true
+	const EDisplacementCheck DisplacementCheck = EDisplacementCheck::Compare
 )
 {
 	bool bMatches = true;
-	const auto Check = [&Test, &Context, &bMatches](const FString& Detail, const bool bCondition)
-	{
-		Test.TestTrue(*FString::Printf(TEXT("%s: %s"), *Context, *Detail), bCondition);
-		bMatches &= bCondition;
-	};
+	const auto Describe = [&Context](const FString& Detail)
+	{ return FString::Printf(TEXT("%s: %s"), *Context, *Detail); };
 
-	Check(TEXT("node counts match"), Expected.Nodes.Num() == Actual.Nodes.Num());
+	bMatches &= Test.TestTrue(*Describe(TEXT("node counts match")), Expected.Nodes.Num() == Actual.Nodes.Num());
 	for (const FPlannedNodePosition& ExpectedNode : Expected.Nodes)
 	{
 		const FPlannedNodePosition* ActualNode = FindPlannedNode(Actual, *ExpectedNode.Node.Value);
-		Check(FString::Printf(TEXT("node '%s' exists"), *ExpectedNode.Node.Value), ActualNode != nullptr);
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("node '%s' exists"), *ExpectedNode.Node.Value)), ActualNode != nullptr
+		);
 		if (ActualNode == nullptr) { continue; }
-		Check(
-			FString::Printf(TEXT("node '%s' position matches"), *ExpectedNode.Node.Value),
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("node '%s' position matches"), *ExpectedNode.Node.Value)),
 			NearlyEqual(ExpectedNode.Position, ActualNode->Position)
 		);
-		Check(
-			FString::Printf(TEXT("node '%s' component matches"), *ExpectedNode.Node.Value),
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("node '%s' component matches"), *ExpectedNode.Node.Value)),
 			ExpectedNode.ComponentIndex == ActualNode->ComponentIndex
 		);
-		Check(
-			FString::Printf(TEXT("node '%s' rank matches"), *ExpectedNode.Node.Value),
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("node '%s' rank matches"), *ExpectedNode.Node.Value)),
 			ExpectedNode.ExecutionRank == ActualNode->ExecutionRank
 		);
-		Check(
-			FString::Printf(TEXT("node '%s' order matches"), *ExpectedNode.Node.Value),
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("node '%s' order matches"), *ExpectedNode.Node.Value)),
 			ExpectedNode.OrderInRank == ActualNode->OrderInRank
 		);
 	}
 
-	Check(TEXT("route counts match"), Expected.ExecutionRoutes.Num() == Actual.ExecutionRoutes.Num());
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("route counts match")), Expected.ExecutionRoutes.Num() == Actual.ExecutionRoutes.Num()
+	);
 	for (const FPlannedEdgeRoute& ExpectedRoute : Expected.ExecutionRoutes)
 	{
 		const FPlannedEdgeRoute* ActualRoute = FindPlannedRoute(Actual, ExpectedRoute.Edge.Value);
-		Check(FString::Printf(TEXT("route '%s' exists"), *ExpectedRoute.Edge.Value), ActualRoute != nullptr);
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("route '%s' exists"), *ExpectedRoute.Edge.Value)), ActualRoute != nullptr
+		);
 		if (ActualRoute == nullptr) { continue; }
-		Check(
-			FString::Printf(TEXT("route '%s' waypoint count matches"), *ExpectedRoute.Edge.Value),
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("route '%s' waypoint count matches"), *ExpectedRoute.Edge.Value)),
 			ExpectedRoute.Waypoints.Num() == ActualRoute->Waypoints.Num()
 		);
 		const int32 CommonWaypointCount = FMath::Min(ExpectedRoute.Waypoints.Num(), ActualRoute->Waypoints.Num());
 		for (int32 WaypointIndex = 0; WaypointIndex < CommonWaypointCount; ++WaypointIndex)
 		{
-			Check(
-				FString::Printf(TEXT("route '%s' waypoint %d matches"), *ExpectedRoute.Edge.Value, WaypointIndex),
+			bMatches &= Test.TestTrue(
+				*Describe(FString::Printf(TEXT("route '%s' waypoint %d matches"), *ExpectedRoute.Edge.Value, WaypointIndex)),
 				NearlyEqual(ExpectedRoute.Waypoints[WaypointIndex], ActualRoute->Waypoints[WaypointIndex])
 			);
 		}
 	}
 
-	Check(TEXT("diagnostic counts match"), Expected.Diagnostics.Num() == Actual.Diagnostics.Num());
+	bMatches &=
+		Test.TestTrue(*Describe(TEXT("diagnostic counts match")), Expected.Diagnostics.Num() == Actual.Diagnostics.Num());
 	const int32 CommonDiagnosticCount = FMath::Min(Expected.Diagnostics.Num(), Actual.Diagnostics.Num());
 	for (int32 DiagnosticIndex = 0; DiagnosticIndex < CommonDiagnosticCount; ++DiagnosticIndex)
 	{
 		const FLayoutDiagnostic& ExpectedDiagnostic = Expected.Diagnostics[DiagnosticIndex];
 		const FLayoutDiagnostic& ActualDiagnostic = Actual.Diagnostics[DiagnosticIndex];
-		Check(
-			FString::Printf(TEXT("diagnostic %d severity matches"), DiagnosticIndex),
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("diagnostic %d severity matches"), DiagnosticIndex)),
 			ExpectedDiagnostic.Severity == ActualDiagnostic.Severity
 		);
-		Check(
-			FString::Printf(TEXT("diagnostic %d code matches"), DiagnosticIndex),
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("diagnostic %d code matches"), DiagnosticIndex)),
 			ExpectedDiagnostic.Code == ActualDiagnostic.Code
 		);
-		Check(
-			FString::Printf(TEXT("diagnostic %d subject matches"), DiagnosticIndex),
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("diagnostic %d subject matches"), DiagnosticIndex)),
 			ExpectedDiagnostic.SubjectKey == ActualDiagnostic.SubjectKey
 		);
-		Check(
-			FString::Printf(TEXT("diagnostic %d message matches"), DiagnosticIndex),
+		bMatches &= Test.TestTrue(
+			*Describe(FString::Printf(TEXT("diagnostic %d message matches"), DiagnosticIndex)),
 			ExpectedDiagnostic.Message == ActualDiagnostic.Message
 		);
 	}
 
 	const FLayoutStatistics& ExpectedStats = Expected.Statistics;
 	const FLayoutStatistics& ActualStats = Actual.Statistics;
-	Check(TEXT("accepted node count matches"), ExpectedStats.AcceptedNodeCount == ActualStats.AcceptedNodeCount);
-	Check(
-		TEXT("accepted execution edge count matches"),
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("accepted node count matches")), ExpectedStats.AcceptedNodeCount == ActualStats.AcceptedNodeCount
+	);
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("accepted execution edge count matches")),
 		ExpectedStats.AcceptedExecutionEdgeCount == ActualStats.AcceptedExecutionEdgeCount
 	);
-	Check(TEXT("accepted data edge count matches"), ExpectedStats.AcceptedDataEdgeCount == ActualStats.AcceptedDataEdgeCount);
-	Check(TEXT("component count matches"), ExpectedStats.ComponentCount == ActualStats.ComponentCount);
-	Check(
-		TEXT("condensed cycle count matches"),
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("accepted data edge count matches")),
+		ExpectedStats.AcceptedDataEdgeCount == ActualStats.AcceptedDataEdgeCount
+	);
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("component count matches")), ExpectedStats.ComponentCount == ActualStats.ComponentCount
+	);
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("condensed cycle count matches")),
 		ExpectedStats.CondensedExecutionCycleCount == ActualStats.CondensedExecutionCycleCount
 	);
-	Check(TEXT("virtual node count matches"), ExpectedStats.VirtualNodeCount == ActualStats.VirtualNodeCount);
-	Check(
-		TEXT("initial crossing count matches"), ExpectedStats.InitialExecutionCrossings == ActualStats.InitialExecutionCrossings
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("virtual node count matches")), ExpectedStats.VirtualNodeCount == ActualStats.VirtualNodeCount
 	);
-	Check(TEXT("final crossing count matches"), ExpectedStats.FinalExecutionCrossings == ActualStats.FinalExecutionCrossings);
-	Check(TEXT("authored component count matches"), ExpectedStats.AuthoredComponentCount == ActualStats.AuthoredComponentCount);
-	if (bCompareDisplacement)
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("initial crossing count matches")),
+		ExpectedStats.InitialExecutionCrossings == ActualStats.InitialExecutionCrossings
+	);
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("final crossing count matches")),
+		ExpectedStats.FinalExecutionCrossings == ActualStats.FinalExecutionCrossings
+	);
+	bMatches &= Test.TestTrue(
+		*Describe(TEXT("authored component count matches")),
+		ExpectedStats.AuthoredComponentCount == ActualStats.AuthoredComponentCount
+	);
+	if (DisplacementCheck == EDisplacementCheck::Compare)
 	{
-		Check(
-			TEXT("total node displacement matches"),
+		bMatches &= Test.TestTrue(
+			*Describe(TEXT("total node displacement matches")),
 			FMath::IsNearlyEqual(ExpectedStats.TotalNodeDisplacement, ActualStats.TotalNodeDisplacement, PositionTolerance)
 		);
 	}
@@ -350,7 +409,9 @@ FGraphSnapshot MakeDeterminismGraph()
 
 	FNodeSnapshot Entry = MakeNode(TEXT("Entry"));
 	Entry.Ports.Add(MakePort(TEXT("ExecIn"), EPortDirection::Input, EPortKind::Execution, 32.0));
-	Entry.Ports.Add(MakePort(TEXT("Then0"), EPortDirection::Output, EPortKind::Execution, 30.0, 0, true));
+	Entry.Ports.Add(
+		MakePort(TEXT("Then0"), EPortDirection::Output, EPortKind::Execution, 30.0, 0, EPortPreference::Preferred)
+	);
 	Entry.Ports.Add(MakePort(TEXT("Then1"), EPortDirection::Output, EPortKind::Execution, 58.0, 1));
 	Snapshot.Nodes.Add(MoveTemp(Entry));
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("Alpha"), 28.0, 42.0));
@@ -381,6 +442,244 @@ FGraphSnapshot MakeDeterminismGraph()
 		MakeDataEdge(TEXT("ProviderToMerge"), TEXT("Provider"), TEXT("ValueOut"), TEXT("Merge"), TEXT("ValueIn"))
 	);
 	return Snapshot;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutKeyCaseTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.Keys.CaseSensitiveLikeTheirHash",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutKeyCaseTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	TestFalse(TEXT("node keys N and n differ"), FNodeKey(TEXT("N")) == FNodeKey(TEXT("n")));
+	TestFalse(TEXT("port keys N and n differ"), FPortKey(TEXT("N")) == FPortKey(TEXT("n")));
+	TestFalse(TEXT("edge keys N and n differ"), FEdgeKey(TEXT("N")) == FEdgeKey(TEXT("n")));
+	TestTrue(TEXT("equal node keys match"), FNodeKey(TEXT("N")) == FNodeKey(TEXT("N")));
+	const TSet<FNodeKey> Keys = { FNodeKey(TEXT("N")), FNodeKey(TEXT("n")) };
+	TestEqual(TEXT("a set keeps both keys"), Keys.Num(), 2);
+	TestTrue(TEXT("the set finds the lower-case key"), Keys.Contains(FNodeKey(TEXT("n"))));
+	return true;
+}
+
+template<typename FKey>
+void TestKeyCaseVariants(FAutomationTestBase& Test, const TCHAR* KeyName)
+{
+	const TArray<FString> Variants = { TEXT("Key"), TEXT("key"), TEXT("KEY"), TEXT("kEy") };
+	TSet<FKey> Set;
+	TMap<FKey, int32> Map;
+	for (int32 Index = 0; Index < Variants.Num(); ++Index)
+	{
+		Set.Add(FKey(Variants[Index]));
+		Map.Add(FKey(Variants[Index]), Index);
+	}
+	Test.TestEqual(*FString::Printf(TEXT("%s: a set keeps every case variant"), KeyName), Set.Num(), Variants.Num());
+	Test.TestEqual(*FString::Printf(TEXT("%s: a map keeps every case variant"), KeyName), Map.Num(), Variants.Num());
+	for (int32 Index = 0; Index < Variants.Num(); ++Index)
+	{
+		const int32* Found = Map.Find(FKey(Variants[Index]));
+		Test.TestTrue(
+			*FString::Printf(TEXT("%s: the map finds '%s' under its own value"), KeyName, *Variants[Index]),
+			Found != nullptr && *Found == Index
+		);
+	}
+	Test.TestFalse(
+		*FString::Printf(TEXT("%s: the set does not find an unseen case variant"), KeyName),
+		Set.Contains(FKey(FString(TEXT("KeY"))))
+	);
+}
+
+template<typename FKey>
+void TestKeyOrderMatchesEquality(FAutomationTestBase& Test, const TCHAR* KeyName)
+{
+	const TArray<FString> Values = { TEXT(""),   TEXT("a"),  TEXT("A"),  TEXT("b"), TEXT("B"),
+									 TEXT("ab"), TEXT("aB"), TEXT("Ab"), TEXT("a") };
+	for (const FString& Left : Values)
+	{
+		for (const FString& Right : Values)
+		{
+			const FKey A(Left);
+			const FKey B(Right);
+			const bool bEquivalent = !(A < B) && !(B < A);
+			const FString Pair = FString::Printf(TEXT("%s: '%s' and '%s'"), KeyName, *Left, *Right);
+			if (bEquivalent != (A == B)) { Test.AddError(Pair + TEXT(" order disagrees with equality")); }
+			if (A == B && GetTypeHash(A) != GetTypeHash(B))
+			{
+				Test.AddError(Pair + TEXT(" are equal but hash differently"));
+			}
+			if (A < B && B < A) { Test.AddError(Pair + TEXT(" are each less than the other")); }
+			for (const FString& Third : Values)
+			{
+				const FKey C(Third);
+				if (A < B && B < C && !(A < C))
+				{
+					Test.AddError(Pair + FString::Printf(TEXT(" and '%s' break transitivity"), *Third));
+				}
+			}
+		}
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutKeyCaseVariantsTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.Keys.CaseVariantsStayDistinctAndOrderMatchesEquality",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutKeyCaseVariantsTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	TestKeyCaseVariants<FNodeKey>(*this, TEXT("node key"));
+	TestKeyCaseVariants<FPortKey>(*this, TEXT("port key"));
+	TestKeyCaseVariants<FEdgeKey>(*this, TEXT("edge key"));
+	TestKeyOrderMatchesEquality<FNodeKey>(*this, TEXT("node key"));
+	TestKeyOrderMatchesEquality<FPortKey>(*this, TEXT("port key"));
+	TestKeyOrderMatchesEquality<FEdgeKey>(*this, TEXT("edge key"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutAuthoredPlacementOrderTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.Ordering.AuthoredPlacementIsPositionedThenYThenXThenKey",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutAuthoredPlacementOrderTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const auto KeyOf = [](const FNodeSnapshot& Node) -> const FString& { return Node.Key.Value; };
+	TArray<FNodeSnapshot> Nodes;
+	Nodes.Add(MakeNode(TEXT("Unpositioned")));
+	Nodes.Add(WithOriginalPosition(MakeNode(TEXT("LowRight")), FVector2D{ 300.0, 200.0 }));
+	Nodes.Add(WithOriginalPosition(MakeNode(TEXT("zTie")), FVector2D{ 100.0, 200.0 }));
+	Nodes.Add(MakeNode(TEXT("AUnpositioned")));
+	Nodes.Add(WithOriginalPosition(MakeNode(TEXT("bTie")), FVector2D{ 500.0, 500.0 }));
+	Nodes.Add(WithOriginalPosition(MakeNode(TEXT("LowLeft")), FVector2D{ 100.0, 200.0 }));
+	Nodes.Add(WithOriginalPosition(MakeNode(TEXT("BTie")), FVector2D{ 500.0, 500.0 }));
+	Nodes.Add(WithOriginalPosition(MakeNode(TEXT("High")), FVector2D{ 900.0, -50.0 }));
+	for (const FNodeSnapshot& Node : Nodes)
+	{
+		TestFalse(
+			*FString::Printf(TEXT("'%s' is not placed before itself"), *Node.Key.Value),
+			AuthoredPlacementLess(Node, Node, KeyOf)
+		);
+	}
+	Nodes.Sort([&KeyOf](const FNodeSnapshot& A, const FNodeSnapshot& B) { return AuthoredPlacementLess(A, B, KeyOf); });
+	FString Order;
+	for (const FNodeSnapshot& Node : Nodes)
+	{
+		Order += Node.Key.Value + TEXT(" ");
+	}
+	TestEqual(
+		TEXT("positioned nodes come first by Y, then X, then case-sensitive key; unpositioned nodes follow by key"),
+		Order.TrimEnd(),
+		FString(TEXT("High LowLeft zTie LowRight BTie bTie AUnpositioned Unpositioned"))
+	);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutProviderTieTransitiveTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.Providers.TieOrderIsTransitiveWithUnpositionedProvider",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutProviderTieTransitiveTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FProviderTieKey A{ TEXT("A"), TOptional<double>(100.0) };
+	const FProviderTieKey B{ TEXT("B"), TOptional<double>() };
+	const FProviderTieKey C{ TEXT("C"), TOptional<double>(0.0) };
+	const bool bAFirst = ProviderTieLess(A, B);
+	const bool bBFirst = ProviderTieLess(B, C);
+	const bool bCFirst = ProviderTieLess(C, A);
+	AddInfo(
+		FString::Printf(
+			TEXT("A(Y 100) < B(no Y): %d, B < C(Y 0): %d, C < A: %d"), bAFirst ? 1 : 0, bBFirst ? 1 : 0, bCFirst ? 1 : 0
+		)
+	);
+	TestFalse(TEXT("A before B, B before C and C before A never all hold"), bAFirst && bBFirst && bCFirst);
+	if (bAFirst && bBFirst) { TestTrue(TEXT("A before B before C puts A before C"), ProviderTieLess(A, C)); }
+	if (bBFirst && bCFirst) { TestTrue(TEXT("B before C before A puts B before A"), ProviderTieLess(B, A)); }
+	if (bCFirst && bAFirst) { TestTrue(TEXT("C before A before B puts C before B"), ProviderTieLess(C, B)); }
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutShiftCycleTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.Shifts.PositiveCycleKeepsBinderConstraintAndDropsTheClosingOne",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutShiftCycleTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	constexpr double ShiftCell = 128.0;
+	constexpr int32 Binder = 0;
+	constexpr int32 Event = 1;
+	const TArray<FShiftConstraint> Constraints = {
+		{ Binder, Event,  ShiftCell },
+		{ Event,  Binder, ShiftCell },
+	};
+	const FShiftSolution Solution = SolveShiftConstraints(Constraints, 2, ShiftCell);
+	if (!TestEqual(TEXT("one shift per group"), Solution.Shifts.Num(), 2)) { return false; }
+	AddInfo(
+		FString::Printf(
+			TEXT("binder shift %.0f, event shift %.0f, state %s"),
+			Solution.Shifts[Binder],
+			Solution.Shifts[Event],
+			Solution.State == EShiftSolveState::Settled ? TEXT("Settled") : TEXT("NotSettled")
+		)
+	);
+	TestTrue(TEXT("the solver settles once the cycle-closing constraint is dropped"), Solution.State == EShiftSolveState::Settled);
+	TestTrue(
+		TEXT("the binder-to-event constraint, which does not close the cycle, is satisfied"),
+		Solution.Shifts[Event] + PositionTolerance >= Solution.Shifts[Binder] + ShiftCell
+	);
+	if (TestEqual(TEXT("exactly one constraint is dropped"), Solution.Dropped.Num(), 1))
+	{
+		TestEqual(TEXT("the dropped constraint is event-to-binder, index 1"), Solution.Dropped[0], 1);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutSpineUnlessShortTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.Spine.FirstNotDeadEndUnlessShortFallsBackToLongest",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutSpineUnlessShortTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	using K2::EArmEnd;
+	struct FCase
+	{
+		const TCHAR* Label;
+		TArray<K2::FSpineArm> Arms;
+		int32 Expected;
+	};
+	const FCase Cases[] = {
+		{ TEXT("a short first arm falls back to the longest, not to a middle arm"),
+         { { 2, EArmEnd::Continues }, { 5, EArmEnd::Continues }, { 8, EArmEnd::Continues } },
+         2																																   },
+		{ TEXT("a short first live arm after a dead end falls back to the longest"),
+         { { 1, EArmEnd::DeadEnd }, { 2, EArmEnd::Continues }, { 5, EArmEnd::Continues }, { 9, EArmEnd::Continues } },
+         3																																   },
+		{ TEXT("a first arm half as long as the longest continues the main line"),
+         { { 4, EArmEnd::Continues }, { 8, EArmEnd::Continues } },
+         0																																   },
+		{ TEXT("a leading dead end is skipped"),
+         { { 1, EArmEnd::DeadEnd }, { 4, EArmEnd::Continues }, { 6, EArmEnd::Continues } },
+         1																																   },
+		{ TEXT("all dead ends keep the first output"),                               { { 1, EArmEnd::DeadEnd }, { 1, EArmEnd::DeadEnd } }, 0 },
+	};
+	for (const FCase& Case : Cases)
+	{
+		TestEqual(Case.Label, K2::ChooseFirstNotDeadEndUnlessShortArm(Case.Arms), Case.Expected);
+	}
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -425,8 +724,6 @@ bool FK2LayoutCrossingInvariantTest::RunTest(const FString& Parameters)
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("S1")));
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("T0")));
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("T1")));
-	// K2,2 has exactly one inversion in the stable S0,S1 / T0,T1 order. Pairs sharing
-	// either endpoint must not be counted as crossings.
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(TEXT("S0-T0"), TEXT("S0"), TEXT("ExecOut"), TEXT("T0"), TEXT("ExecIn")));
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(TEXT("S0-T1"), TEXT("S0"), TEXT("ExecOut"), TEXT("T1"), TEXT("ExecIn")));
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(TEXT("S1-T0"), TEXT("S1"), TEXT("ExecOut"), TEXT("T0"), TEXT("ExecIn")));
@@ -469,9 +766,9 @@ bool FK2LayoutDenseOrderingBudgetTest::RunTest(const FString& Parameters)
 			const FString Source = FString::Printf(TEXT("S%02d"), SourceIndex);
 			const FString Target = FString::Printf(TEXT("T%02d"), TargetIndex);
 			const FString Edge = FString::Printf(TEXT("E%02d-%02d"), SourceIndex, TargetIndex);
-			Snapshot.ExecutionEdges.Add(
-				MakeExecutionEdge(*Edge, *Source, TEXT("ExecOut"), *Target, TEXT("ExecIn"), INDEX_NONE, false)
-			);
+			Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
+				*Edge, *Source, TEXT("ExecOut"), *Target, TEXT("ExecIn"), INDEX_NONE, EAlignmentPreference::None
+			));
 		}
 	}
 
@@ -551,9 +848,9 @@ bool FK2LayoutSemanticBranchOrderTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	FGraphSnapshot Snapshot;
-	FNodeSnapshot Root = MakeNode(TEXT("Root"), false, FVector2D{ 144.0, 96.0 });
+	FNodeSnapshot Root = MakeNode(TEXT("Root"), ENodePurity::Impure, FVector2D{ 144.0, 96.0 });
 	Root.Ports.Add(MakePort(TEXT("ExecIn"), EPortDirection::Input, EPortKind::Execution, 30.0));
-	Root.Ports.Add(MakePort(TEXT("First"), EPortDirection::Output, EPortKind::Execution, 38.0, 0, true));
+	Root.Ports.Add(MakePort(TEXT("First"), EPortDirection::Output, EPortKind::Execution, 38.0, 0, EPortPreference::Preferred));
 	Root.Ports.Add(MakePort(TEXT("Second"), EPortDirection::Output, EPortKind::Execution, 68.0, 1));
 	Snapshot.Nodes.Add(MoveTemp(Root));
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("FirstBranch"), 30.0, 42.0));
@@ -605,9 +902,11 @@ bool FK2LayoutScopedBranchSpacingTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	FGraphSnapshot Snapshot;
-	FNodeSnapshot BranchRoot = MakeNode(TEXT("BranchRoot"), false, FVector2D{ 100.0, 60.0 });
+	FNodeSnapshot BranchRoot = MakeNode(TEXT("BranchRoot"), ENodePurity::Impure, FVector2D{ 100.0, 60.0 });
 	BranchRoot.Ports.Add(MakePort(TEXT("ExecIn"), EPortDirection::Input, EPortKind::Execution, 20.0));
-	BranchRoot.Ports.Add(MakePort(TEXT("First"), EPortDirection::Output, EPortKind::Execution, 20.0, 0, true));
+	BranchRoot.Ports.Add(
+		MakePort(TEXT("First"), EPortDirection::Output, EPortKind::Execution, 20.0, 0, EPortPreference::Preferred)
+	);
 	BranchRoot.Ports.Add(MakePort(TEXT("Second"), EPortDirection::Output, EPortKind::Execution, 40.0, 1));
 	Snapshot.Nodes.Add(MoveTemp(BranchRoot));
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("BranchFirst"), 20.0, 20.0, FVector2D{ 100.0, 60.0 }));
@@ -787,13 +1086,13 @@ bool FK2LayoutPureFallbackCollisionTest::RunTest(const FString& Parameters)
 	Impure.Ports.Add(MakePort(TEXT("ValueOut"), EPortDirection::Output, EPortKind::Data, 80.0));
 	Snapshot.Nodes.Add(MoveTemp(Impure));
 
-	FNodeSnapshot CycleA = MakeNode(TEXT("CycleA"), true, FVector2D{ 144.0, 96.0 });
+	FNodeSnapshot CycleA = MakeNode(TEXT("CycleA"), ENodePurity::Pure, FVector2D{ 144.0, 96.0 });
 	CycleA.Ports.Add(MakePort(TEXT("ExternalIn"), EPortDirection::Input, EPortKind::Data, 28.0));
 	CycleA.Ports.Add(MakePort(TEXT("CycleIn"), EPortDirection::Input, EPortKind::Data, 58.0));
 	CycleA.Ports.Add(MakePort(TEXT("ValueOut"), EPortDirection::Output, EPortKind::Data, 72.0));
 	Snapshot.Nodes.Add(MoveTemp(CycleA));
 
-	FNodeSnapshot CycleB = MakeNode(TEXT("CycleB"), true, FVector2D{ 128.0, 88.0 });
+	FNodeSnapshot CycleB = MakeNode(TEXT("CycleB"), ENodePurity::Pure, FVector2D{ 128.0, 88.0 });
 	CycleB.Ports.Add(MakePort(TEXT("CycleIn"), EPortDirection::Input, EPortKind::Data, 32.0));
 	CycleB.Ports.Add(MakePort(TEXT("ValueOut"), EPortDirection::Output, EPortKind::Data, 64.0));
 	Snapshot.Nodes.Add(MoveTemp(CycleB));
@@ -831,9 +1130,11 @@ bool FK2LayoutPureFallbackCollisionTest::RunTest(const FString& Parameters)
 FGraphSnapshot MakeNoOverlapStressGraph()
 {
 	FGraphSnapshot Snapshot;
-	FNodeSnapshot Entry = MakeNode(TEXT("Entry"), false, FVector2D{ 176.0, 128.0 });
+	FNodeSnapshot Entry = MakeNode(TEXT("Entry"), ENodePurity::Impure, FVector2D{ 176.0, 128.0 });
 	Entry.Ports.Add(MakePort(TEXT("ExecIn"), EPortDirection::Input, EPortKind::Execution, 30.0));
-	Entry.Ports.Add(MakePort(TEXT("Then0"), EPortDirection::Output, EPortKind::Execution, 36.0, 0, true));
+	Entry.Ports.Add(
+		MakePort(TEXT("Then0"), EPortDirection::Output, EPortKind::Execution, 36.0, 0, EPortPreference::Preferred)
+	);
 	Entry.Ports.Add(MakePort(TEXT("Then1"), EPortDirection::Output, EPortKind::Execution, 72.0, 1));
 	Entry.Ports.Add(MakePort(TEXT("CycleSeed"), EPortDirection::Output, EPortKind::Data, 104.0));
 	Snapshot.Nodes.Add(MoveTemp(Entry));
@@ -852,12 +1153,12 @@ FGraphSnapshot MakeNoOverlapStressGraph()
 	Snapshot.Nodes.Add(MakePureProvider(TEXT("Provider1"), 32.0, FVector2D{ 104.0, 80.0 }));
 	Snapshot.Nodes.Add(MakePureProvider(TEXT("NestedProvider"), 24.0, FVector2D{ 96.0, 64.0 }));
 
-	FNodeSnapshot CycleA = MakeNode(TEXT("CycleA"), true, FVector2D{ 144.0, 96.0 });
+	FNodeSnapshot CycleA = MakeNode(TEXT("CycleA"), ENodePurity::Pure, FVector2D{ 144.0, 96.0 });
 	CycleA.Ports.Add(MakePort(TEXT("SeedIn"), EPortDirection::Input, EPortKind::Data, 28.0));
 	CycleA.Ports.Add(MakePort(TEXT("CycleIn"), EPortDirection::Input, EPortKind::Data, 58.0));
 	CycleA.Ports.Add(MakePort(TEXT("ValueOut"), EPortDirection::Output, EPortKind::Data, 72.0));
 	Snapshot.Nodes.Add(MoveTemp(CycleA));
-	FNodeSnapshot CycleB = MakeNode(TEXT("CycleB"), true, FVector2D{ 128.0, 88.0 });
+	FNodeSnapshot CycleB = MakeNode(TEXT("CycleB"), ENodePurity::Pure, FVector2D{ 128.0, 88.0 });
 	CycleB.Ports.Add(MakePort(TEXT("CycleIn"), EPortDirection::Input, EPortKind::Data, 32.0));
 	CycleB.Ports.Add(MakePort(TEXT("ValueOut"), EPortDirection::Output, EPortKind::Data, 64.0));
 	Snapshot.Nodes.Add(MoveTemp(CycleB));
@@ -908,7 +1209,7 @@ FGraphSnapshot MakeNoOverlapStressGraph()
 		TEXT("DetachedProvider-Detached1"), TEXT("DetachedProvider"), TEXT("ValueOut"), TEXT("Detached1"), TEXT("ValueIn")
 	));
 
-	FNodeSnapshot PureSink = MakeNode(TEXT("PureSink"), true, FVector2D{ 136.0, 88.0 });
+	FNodeSnapshot PureSink = MakeNode(TEXT("PureSink"), ENodePurity::Pure, FVector2D{ 136.0, 88.0 });
 	PureSink.Ports.Add(MakePort(TEXT("ValueIn"), EPortDirection::Input, EPortKind::Data, 44.0));
 	Snapshot.Nodes.Add(MoveTemp(PureSink));
 	Snapshot.Nodes.Add(MakePureProvider(TEXT("PureSource"), 24.0, FVector2D{ 112.0, 72.0 }));
@@ -952,6 +1253,113 @@ bool FK2LayoutAllPairsNoOverlapTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+enum class EComponentPacker : uint8
+{
+	Anchored,
+	CellAligned,
+	Authored,
+};
+
+[[nodiscard]]
+const TCHAR* ComponentPackerName(const EComponentPacker Packer)
+{
+	switch (Packer)
+	{
+		case EComponentPacker::Anchored:
+			return TEXT("anchored packer");
+		case EComponentPacker::CellAligned:
+			return TEXT("cell-aligned packer");
+		case EComponentPacker::Authored:
+			return TEXT("authored packer");
+	}
+	return TEXT("unknown packer");
+}
+
+[[nodiscard]]
+FLayoutSettings MakeComponentPackerSettings(const EComponentPacker Packer)
+{
+	FLayoutSettings Settings;
+	Settings.ComponentSpacing = FVector2D{ 320.0, 224.0 };
+	Settings.LayoutMode = Packer == EComponentPacker::Authored ? ELayoutMode::PreserveAuthored : ELayoutMode::Reflow;
+	Settings.bAlignSubsectionBoundsToCell = Packer == EComponentPacker::CellAligned;
+	return Settings;
+}
+
+[[nodiscard]]
+double ExpectedComponentBandGap(const FLayoutSettings& Settings)
+{
+	const double Cell = Settings.LayoutCellSize;
+	return FMath::CeilToDouble(FMath::Max(Settings.ComponentSpacing.Y, Cell) / Cell) * Cell;
+}
+
+[[nodiscard]]
+FGraphSnapshot MakeDisconnectedChains(const EComponentPacker Packer)
+{
+	constexpr double ChainNodeGap = 300.0;
+	constexpr double AuthoredChainRowGap = 100.0;
+	constexpr int32 NodesPerChain = 2;
+	FGraphSnapshot Snapshot;
+	const TArray<const TCHAR*> Keys = { TEXT("A0"), TEXT("A1"), TEXT("B0"), TEXT("B1") };
+	for (int32 Index = 0; Index < Keys.Num(); ++Index)
+	{
+		FNodeSnapshot Node = MakeExecutionNode(Keys[Index]);
+		if (Packer == EComponentPacker::Authored)
+		{
+			const int32 Chain = Index / NodesPerChain;
+			const int32 Step = Index % NodesPerChain;
+			Node = WithOriginalPosition(MoveTemp(Node), FVector2D{ ChainNodeGap * Step, AuthoredChainRowGap * Chain });
+		}
+		Snapshot.Nodes.Add(MoveTemp(Node));
+	}
+	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(TEXT("A0-A1"), TEXT("A0"), TEXT("ExecOut"), TEXT("A1"), TEXT("ExecIn")));
+	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(TEXT("B0-B1"), TEXT("B0"), TEXT("ExecOut"), TEXT("B1"), TEXT("ExecIn")));
+	return Snapshot;
+}
+
+void TestDisconnectedChainsPacking(FAutomationTestBase& Test, const EComponentPacker Packer)
+{
+	const FString Context = ComponentPackerName(Packer);
+	const FGraphSnapshot Snapshot = MakeDisconnectedChains(Packer);
+	const FLayoutSettings Settings = MakeComponentPackerSettings(Packer);
+	const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
+	Test.TestFalse(*(Context + TEXT(": the plan is valid")), Plan.HasErrors());
+	Test.TestEqual(*(Context + TEXT(": two components were found")), Plan.Statistics.ComponentCount, 2);
+	const FPlannedNodePosition* A0 = FindPlannedNode(Plan, TEXT("A0"));
+	const FPlannedNodePosition* A1 = FindPlannedNode(Plan, TEXT("A1"));
+	const FPlannedNodePosition* B0 = FindPlannedNode(Plan, TEXT("B0"));
+	const FPlannedNodePosition* B1 = FindPlannedNode(Plan, TEXT("B1"));
+	if (A0 == nullptr || A1 == nullptr || B0 == nullptr || B1 == nullptr)
+	{
+		Test.AddError(Context + TEXT(": component packing result omitted a required node"));
+		return;
+	}
+
+	Test.TestEqual(*(Context + TEXT(": A nodes share a component")), A0->ComponentIndex, A1->ComponentIndex);
+	Test.TestEqual(*(Context + TEXT(": B nodes share a component")), B0->ComponentIndex, B1->ComponentIndex);
+	Test.TestNotEqual(
+		*(Context + TEXT(": disconnected chains have distinct components")), A0->ComponentIndex, B0->ComponentIndex
+	);
+	const auto Bottom = [&Snapshot](const FPlannedNodePosition& Node)
+	{ return Node.Position.Y + FindSnapshotNode(Snapshot, *Node.Node.Value)->Size.Y; };
+	const double ABottom = FMath::Max(Bottom(*A0), Bottom(*A1));
+	const double BTop = FMath::Min(B0->Position.Y, B1->Position.Y);
+	const double BandGap = ExpectedComponentBandGap(Settings);
+	Test.TestTrue(
+		*(Context + TEXT(": components share one root column")),
+		FMath::IsNearlyEqual(A0->Position.X, B0->Position.X, PositionTolerance)
+	);
+	Test.TestTrue(
+		*FString::Printf(
+			TEXT("%s: components stack without overlap and with the cell-snapped component gap %.0f (A bottom %.0f, B top %.0f)"),
+			*Context,
+			BandGap,
+			ABottom,
+			BTop
+		),
+		ABottom + BandGap <= BTop + PositionTolerance
+	);
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2LayoutDisconnectedComponentPackingTest,
 	"Project.Unit Tests.GraphFormatter.K2Layout.Components.DisconnectedPacking",
@@ -961,40 +1369,252 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2LayoutDisconnectedComponentPackingTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
+	for (const EComponentPacker Packer :
+		 { EComponentPacker::Anchored, EComponentPacker::CellAligned, EComponentPacker::Authored })
+	{
+		TestDisconnectedChainsPacking(*this, Packer);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutNonPositiveCellTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.Settings.NonPositiveCellIsRejected",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutNonPositiveCellTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	constexpr int32 BranchFitGapCells = 4;
+	const FGraphSnapshot Snapshot = MakeDeterminismGraph();
+	for (const double CellSize : { 0.0, -128.0 })
+	{
+		FLayoutSettings Settings;
+		Settings.LayoutMode = ELayoutMode::Reflow;
+		Settings.BranchPathGapCells = BranchFitGapCells;
+		Settings.LayoutCellSize = CellSize;
+		const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
+		TestTrue(*FString::Printf(TEXT("cell %.0f: the plan reports an error"), CellSize), Plan.HasErrors());
+		TestTrue(
+			*FString::Printf(TEXT("cell %.0f: the error names the invalid layout cell"), CellSize),
+			Plan.Diagnostics.ContainsByPredicate(
+				[](const FLayoutDiagnostic& Diagnostic)
+				{
+					return Diagnostic.Code == EDiagnosticCode::InvalidLayoutCell
+						&& Diagnostic.Severity == EDiagnosticSeverity::Error;
+				}
+			)
+		);
+		for (const FPlannedNodePosition& Node : Plan.Nodes)
+		{
+			TestTrue(
+				*FString::Printf(TEXT("cell %.0f: node '%s' is finite"), CellSize, *Node.Node.Value), IsFinite(Node.Position)
+			);
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutNoGridColumnsTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.Grid.NonePolicyLeavesColumnsUnrounded",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutNoGridColumnsTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	constexpr double NodeWidth = 100.0;
+	constexpr double ColumnGap = 70.0;
+	constexpr double CellSize = 50.0;
 	FGraphSnapshot Snapshot;
-	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("A0")));
-	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("A1")));
-	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("B0")));
-	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("B1")));
-	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(TEXT("A0-A1"), TEXT("A0"), TEXT("ExecOut"), TEXT("A1"), TEXT("ExecIn")));
-	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(TEXT("B0-B1"), TEXT("B0"), TEXT("ExecOut"), TEXT("B1"), TEXT("ExecIn")));
+	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("FreeA"), 32.0, 32.0, FVector2D{ NodeWidth, 80.0 }));
+	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("FreeB"), 32.0, 32.0, FVector2D{ NodeWidth, 80.0 }));
+	Snapshot.ExecutionEdges.Add(
+		MakeExecutionEdge(TEXT("FreeA-B"), TEXT("FreeA"), TEXT("ExecOut"), TEXT("FreeB"), TEXT("ExecIn"))
+	);
 
 	FLayoutSettings Settings;
-	Settings.ComponentSpacing = FVector2D{ 320.0, 224.0 };
+	Settings.LayoutMode = ELayoutMode::Reflow;
+	Settings.GridPolicy = EGridPolicy::None;
+	Settings.LayoutCellSize = CellSize;
+	Settings.HorizontalSpacing = ColumnGap;
 	const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
-	TestEqual(TEXT("two components were found"), Plan.Statistics.ComponentCount, 2);
-	const FPlannedNodePosition* A0 = FindPlannedNode(Plan, TEXT("A0"));
-	const FPlannedNodePosition* A1 = FindPlannedNode(Plan, TEXT("A1"));
-	const FPlannedNodePosition* B0 = FindPlannedNode(Plan, TEXT("B0"));
-	const FPlannedNodePosition* B1 = FindPlannedNode(Plan, TEXT("B1"));
-	if (A0 == nullptr || A1 == nullptr || B0 == nullptr || B1 == nullptr)
+	const FPlannedNodePosition* A = FindPlannedNode(Plan, TEXT("FreeA"));
+	const FPlannedNodePosition* B = FindPlannedNode(Plan, TEXT("FreeB"));
+	if (A == nullptr || B == nullptr)
 	{
-		AddError(TEXT("component packing result omitted a required node"));
+		AddError(TEXT("no-grid plan omitted a required node"));
 		return false;
 	}
 
-	TestEqual(TEXT("A nodes share a component"), A0->ComponentIndex, A1->ComponentIndex);
-	TestEqual(TEXT("B nodes share a component"), B0->ComponentIndex, B1->ComponentIndex);
-	TestNotEqual(TEXT("disconnected chains have distinct components"), A0->ComponentIndex, B0->ComponentIndex);
-	const double ABottom = FMath::Max(A0->Position.Y, A1->Position.Y) + 80.0;
-	const double BTop = FMath::Min(B0->Position.Y, B1->Position.Y);
-	const double SnappedVerticalGap = 256.0;
-	TestTrue(
-		TEXT("components share one root column"), FMath::IsNearlyEqual(A0->Position.X, B0->Position.X, PositionTolerance)
+	TestFalse(TEXT("the no-grid graph is valid"), Plan.HasErrors());
+	TestEqual(
+		TEXT("without a grid the next column starts exactly one column gap after the widest node"),
+		B->Position.X - A->Position.X,
+		NodeWidth + ColumnGap
 	);
-	TestTrue(
-		TEXT("components are stacked without overlap and with major-grid-aligned spacing"),
-		ABottom + SnappedVerticalGap <= BTop + PositionTolerance
+	return true;
+}
+
+[[nodiscard]]
+FGraphSnapshot MakeReaderFollowsProviderGraph()
+{
+	FGraphSnapshot Snapshot;
+	FNodeSnapshot Reader = MakeExecutionNode(TEXT("AReader"));
+	Reader.Ports.Add(MakePort(TEXT("FromProvider"), EPortDirection::Input, EPortKind::Data, 56.0));
+	Reader.Ports.Add(MakePort(TEXT("ToLast"), EPortDirection::Output, EPortKind::Data, 56.0));
+	Snapshot.Nodes.Add(MoveTemp(Reader));
+	FNodeSnapshot Provider = MakeExecutionNode(TEXT("BProvider"));
+	Provider.Ports.Add(MakePort(TEXT("Value"), EPortDirection::Output, EPortKind::Data, 56.0));
+	Snapshot.Nodes.Add(MoveTemp(Provider));
+	FNodeSnapshot Last = MakeExecutionNode(TEXT("CLast"));
+	Last.Ports.Add(MakePort(TEXT("FromProvider"), EPortDirection::Input, EPortKind::Data, 56.0, 0));
+	Last.Ports.Add(MakePort(TEXT("FromReader"), EPortDirection::Input, EPortKind::Data, 72.0, 1));
+	Snapshot.Nodes.Add(MoveTemp(Last));
+	Snapshot.DataEdges.Add(
+		MakeDataEdge(TEXT("Provider-Reader"), TEXT("BProvider"), TEXT("Value"), TEXT("AReader"), TEXT("FromProvider"))
+	);
+	Snapshot.DataEdges.Add(
+		MakeDataEdge(TEXT("Provider-Last"), TEXT("BProvider"), TEXT("Value"), TEXT("CLast"), TEXT("FromProvider"))
+	);
+	Snapshot.DataEdges.Add(
+		MakeDataEdge(TEXT("Reader-Last"), TEXT("AReader"), TEXT("ToLast"), TEXT("CLast"), TEXT("FromReader"))
+	);
+	return Snapshot;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutReaderOrderTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.DataFlowOrder.ReaderNeverPrecedesItsProvider",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutReaderOrderTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FGraphSnapshot Snapshot = MakeReaderFollowsProviderGraph();
+	struct FMode
+	{
+		EOrderGroupsByDataFlow Order;
+		const TCHAR* Name;
+	};
+	const FMode Modes[] = {
+		{ EOrderGroupsByDataFlow::ProviderAboveReader,   TEXT("ProviderAboveReader")   },
+		{ EOrderGroupsByDataFlow::ReadersFollowProvider, TEXT("ReadersFollowProvider") },
+	};
+	for (const FMode& Mode : Modes)
+	{
+		FLayoutSettings Settings;
+		Settings.LayoutMode = ELayoutMode::Reflow;
+		Settings.OrderGroupsByDataFlow = Mode.Order;
+		const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
+		TestFalse(*FString::Printf(TEXT("%s: the plan is valid"), Mode.Name), Plan.HasErrors());
+		TestEqual(*FString::Printf(TEXT("%s: each node is its own group"), Mode.Name), Plan.Statistics.ComponentCount, 3);
+		for (const FDataEdgeSnapshot& Edge : Snapshot.DataEdges)
+		{
+			const FPlannedNodePosition* Source = FindPlannedNode(Plan, *Edge.Source.Node.Value);
+			const FPlannedNodePosition* Target = FindPlannedNode(Plan, *Edge.Target.Node.Value);
+			if (Source == nullptr || Target == nullptr)
+			{
+				AddError(FString::Printf(TEXT("%s: edge '%s' lost an endpoint"), Mode.Name, *Edge.Key.Value));
+				continue;
+			}
+			TestTrue(
+				*FString::Printf(
+					TEXT("%s: provider '%s' (Y %.0f) is above its reader '%s' (Y %.0f)"),
+					Mode.Name,
+					*Edge.Source.Node.Value,
+					Source->Position.Y,
+					*Edge.Target.Node.Value,
+					Target->Position.Y
+				),
+				Source->Position.Y < Target->Position.Y
+			);
+		}
+	}
+	return true;
+}
+
+[[nodiscard]]
+FGraphSnapshot MakeBoundEventOrderGraph()
+{
+	FGraphSnapshot Snapshot;
+	FNodeSnapshot Bound = MakeExecutionNode(TEXT("Alpha"));
+	FPortSnapshot Delegate = MakePort(TEXT("OnDone"), EPortDirection::Output, EPortKind::Data, 56.0);
+	Delegate.bDelegate = true;
+	Bound.Ports.Add(Delegate);
+	Snapshot.Nodes.Add(MoveTemp(Bound));
+	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("AlphaBody")));
+	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("Bravo")));
+	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("BravoBody")));
+	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("Charlie")));
+	FNodeSnapshot Bind = MakeExecutionNode(TEXT("CharlieBind"));
+	Bind.Ports.Add(MakePort(TEXT("Event"), EPortDirection::Input, EPortKind::Data, 56.0));
+	Snapshot.Nodes.Add(MoveTemp(Bind));
+	Snapshot.ExecutionEdges.Add(
+		MakeExecutionEdge(TEXT("Alpha.Exec"), TEXT("Alpha"), TEXT("ExecOut"), TEXT("AlphaBody"), TEXT("ExecIn"))
+	);
+	Snapshot.ExecutionEdges.Add(
+		MakeExecutionEdge(TEXT("Bravo.Exec"), TEXT("Bravo"), TEXT("ExecOut"), TEXT("BravoBody"), TEXT("ExecIn"))
+	);
+	Snapshot.ExecutionEdges.Add(
+		MakeExecutionEdge(TEXT("Charlie.Exec"), TEXT("Charlie"), TEXT("ExecOut"), TEXT("CharlieBind"), TEXT("ExecIn"))
+	);
+	Snapshot.DataEdges.Add(
+		MakeDataEdge(TEXT("Alpha.Bind"), TEXT("Alpha"), TEXT("OnDone"), TEXT("CharlieBind"), TEXT("Event"))
+	);
+	return Snapshot;
+}
+
+[[nodiscard]]
+FString RootsTopToBottom(const FLayoutPlan& Plan, const TArray<const TCHAR*>& Roots)
+{
+	TArray<const FPlannedNodePosition*> Planned;
+	for (const TCHAR* Root : Roots)
+	{
+		if (const FPlannedNodePosition* Node = FindPlannedNode(Plan, Root)) { Planned.Add(Node); }
+	}
+	Planned.Sort([](const FPlannedNodePosition& A, const FPlannedNodePosition& B) { return A.Position.Y < B.Position.Y; });
+	FString Order;
+	for (const FPlannedNodePosition* Node : Planned)
+	{
+		Order += Node->Node.Value + TEXT(" ");
+	}
+	return Order.TrimEnd();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2LayoutBoundEventOrderTest,
+	"Project.Unit Tests.GraphFormatter.K2Layout.BoundEvents.AfterBinderOrEntryOrder",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2LayoutBoundEventOrderTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FGraphSnapshot Snapshot = MakeBoundEventOrderGraph();
+	const TArray<const TCHAR*> Roots = { TEXT("Alpha"), TEXT("Bravo"), TEXT("Charlie") };
+	FLayoutSettings Settings;
+	Settings.LayoutMode = ELayoutMode::Reflow;
+
+	Settings.bBoundEventsFollowBinder = false;
+	const FLayoutPlan EntryOrder = BuildLayout(Snapshot, Settings);
+	TestFalse(TEXT("EntryOrder: the plan is valid"), EntryOrder.HasErrors());
+	TestEqual(
+		TEXT("EntryOrder: event groups follow entry order"),
+		RootsTopToBottom(EntryOrder, Roots),
+		FString(TEXT("Alpha Bravo Charlie"))
+	);
+
+	Settings.bBoundEventsFollowBinder = true;
+	const FLayoutPlan AfterBinder = BuildLayout(Snapshot, Settings);
+	TestFalse(TEXT("AfterBinder: the plan is valid"), AfterBinder.HasErrors());
+	TestEqual(
+		TEXT("AfterBinder: the bound event comes right after its binder's group"),
+		RootsTopToBottom(AfterBinder, Roots),
+		FString(TEXT("Bravo Charlie Alpha"))
 	);
 	return true;
 }
@@ -1011,9 +1631,9 @@ bool FK2LayoutHybridGridTest::RunTest(const FString& Parameters)
 	FGraphSnapshot Snapshot;
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("GridA"), 13.0, 37.0, FVector2D{ 123.0, 80.0 }));
 	Snapshot.Nodes.Add(MakeExecutionNode(TEXT("GridB"), 13.0, 37.0, FVector2D{ 123.0, 80.0 }));
-	Snapshot.ExecutionEdges.Add(
-		MakeExecutionEdge(TEXT("GridA-B"), TEXT("GridA"), TEXT("ExecOut"), TEXT("GridB"), TEXT("ExecIn"), INDEX_NONE, true)
-	);
+	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
+		TEXT("GridA-B"), TEXT("GridA"), TEXT("ExecOut"), TEXT("GridB"), TEXT("ExecIn"), INDEX_NONE, EAlignmentPreference::Preferred
+	));
 
 	FLayoutSettings Settings;
 	Settings.HorizontalSpacing = 150.0;
@@ -1073,7 +1693,7 @@ FLayoutSettings MakeCanonicalReflowSettings()
 	return Settings;
 }
 
-FGraphSnapshot MakePreservedEventIslandsGraph(const bool bAddCrossIslandDataEdge)
+FGraphSnapshot MakePreservedEventIslandsGraph(const ECrossIslandDataEdge CrossIslandDataEdge)
 {
 	FGraphSnapshot Snapshot;
 	Snapshot.Nodes.Add(WithOriginalPosition(MakeExecutionNode(TEXT("ZUpperRoot")), FVector2D{ 124.0, 113.0 }));
@@ -1092,7 +1712,7 @@ FGraphSnapshot MakePreservedEventIslandsGraph(const bool bAddCrossIslandDataEdge
 	Snapshot.ExecutionEdges.Add(
 		MakeExecutionEdge(TEXT("Lower.Execution"), TEXT("ALowerRoot"), TEXT("ExecOut"), TEXT("ALowerTail"), TEXT("ExecIn"))
 	);
-	if (bAddCrossIslandDataEdge)
+	if (CrossIslandDataEdge == ECrossIslandDataEdge::Add)
 	{
 		Snapshot.DataEdges.Add(MakeDataEdge(
 			TEXT("CrossIsland.Data"), TEXT("ZUpperTail"), TEXT("ValueOut"), TEXT("ALowerRoot"), TEXT("ValueIn")
@@ -1165,8 +1785,6 @@ bool FK2LayoutCanonicalReflowSubsectionsTest::RunTest(const FString& Parameters)
 		Plan.Statistics.ComponentCount,
 		3
 	);
-	// Which subsection reads first is decided without authored positions (Docs/FORMATTING_STYLES.md),
-	// so this test checks the stacking rules for whichever order the plan chose.
 	const bool bUpperFirst = UpperRootPlan->Position.Y < LowerRootPlan->Position.Y;
 	const FPlannedNodePosition* FirstRootPlan = bUpperFirst ? UpperRootPlan : LowerRootPlan;
 	const FPlannedNodePosition* SecondRootPlan = bUpperFirst ? LowerRootPlan : UpperRootPlan;
@@ -1217,7 +1835,9 @@ bool FK2LayoutCanonicalReflowSubsectionsTest::RunTest(const FString& Parameters)
 	TestAllNodePairsDoNotOverlap(*this, TEXT("canonical reflow"), Snapshot, Plan);
 
 	const FGraphSnapshot FixedPointSnapshot = UsePlanAsAuthoredSnapshot(Snapshot, Plan);
-	PlansMatch(*this, TEXT("canonical reflow fixed point"), Plan, BuildLayout(FixedPointSnapshot, Settings), false);
+	PlansMatch(
+		*this, TEXT("canonical reflow fixed point"), Plan, BuildLayout(FixedPointSnapshot, Settings), EDisplacementCheck::Skip
+	);
 	return true;
 }
 
@@ -1230,8 +1850,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2LayoutCommentGroupOrderTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// Entry subsections A, B, C (read in that order by name), an unreachable chain E whose root has an
-	// unconnected execution input, and a loose pure island D.
 	const auto MakeGraph = [](const int32 CPriority, const TArray<TArray<const TCHAR*>>& Groups)
 	{
 		FGraphSnapshot Snapshot;
@@ -1239,8 +1857,10 @@ bool FK2LayoutCommentGroupOrderTest::RunTest(const FString& Parameters)
 		{
 			const FString Root = FString(Name) + TEXT("Root");
 			const FString Tail = FString(Name) + TEXT("Tail");
-			FNodeSnapshot RootNode = MakeNode(*Root, false, FVector2D{ 128.0, 80.0 });
-			RootNode.Ports.Add(MakePort(TEXT("ExecOut"), EPortDirection::Output, EPortKind::Execution, 32.0, 0, true));
+			FNodeSnapshot RootNode = MakeNode(*Root, ENodePurity::Impure, FVector2D{ 128.0, 80.0 });
+			RootNode.Ports.Add(MakePort(
+				TEXT("ExecOut"), EPortDirection::Output, EPortKind::Execution, 32.0, 0, EPortPreference::Preferred
+			));
 			if (FCString::Strcmp(Name, TEXT("C")) == 0) { RootNode.SubsectionPriority = CPriority; }
 			Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(RootNode), FVector2D{ 0.0, 0.0 }));
 			Snapshot.Nodes.Add(WithOriginalPosition(MakeExecutionNode(*Tail), FVector2D{ 300.0, 0.0 }));
@@ -1345,7 +1965,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2LayoutPreservedEventIslandAnchorsTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	const FGraphSnapshot Snapshot = MakePreservedEventIslandsGraph(false);
+	const FGraphSnapshot Snapshot = MakePreservedEventIslandsGraph(ECrossIslandDataEdge::Omit);
 	const FLayoutSettings Settings = MakePreserveAuthoredSettings();
 	const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
 	const FPlannedNodePosition* UpperRoot = FindPlannedNode(Plan, TEXT("ZUpperRoot"));
@@ -1556,7 +2176,7 @@ bool FK2LayoutPreservedVirtualRankSpacingTest::RunTest(const FString& Parameters
 		TEXT("Virtual.BTarget"), TEXT("CompactB"), TEXT("ExecOut"), TEXT("DistantTarget"), TEXT("ExecIn")
 	));
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
-		TEXT("Virtual.Long"), TEXT("VirtualRoot"), TEXT("ExecOut"), TEXT("DistantTarget"), TEXT("ExecIn"), 1, false
+		TEXT("Virtual.Long"), TEXT("VirtualRoot"), TEXT("ExecOut"), TEXT("DistantTarget"), TEXT("ExecIn"), 1, EAlignmentPreference::None
 	));
 
 	FLayoutSettings Settings = MakePreserveAuthoredSettings();
@@ -1592,7 +2212,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2LayoutCrossIslandDataBandTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	const FGraphSnapshot Snapshot = MakePreservedEventIslandsGraph(true);
+	const FGraphSnapshot Snapshot = MakePreservedEventIslandsGraph(ECrossIslandDataEdge::Add);
 	const FLayoutSettings Settings = MakePreserveAuthoredSettings();
 	const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
 	const FPlannedNodePosition* UpperRoot = FindPlannedNode(Plan, TEXT("ZUpperRoot"));
@@ -1628,9 +2248,11 @@ bool FK2LayoutPreservedCoarseColumnsTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	FGraphSnapshot Snapshot;
-	FNodeSnapshot Root = MakeNode(TEXT("ColumnRoot"), false, FVector2D{ 125.0, 100.0 });
+	FNodeSnapshot Root = MakeNode(TEXT("ColumnRoot"), ENodePurity::Impure, FVector2D{ 125.0, 100.0 });
 	Root.Ports.Add(MakePort(TEXT("ExecIn"), EPortDirection::Input, EPortKind::Execution, 24.0));
-	Root.Ports.Add(MakePort(TEXT("ToNarrow"), EPortDirection::Output, EPortKind::Execution, 32.0, 0, true));
+	Root.Ports.Add(
+		MakePort(TEXT("ToNarrow"), EPortDirection::Output, EPortKind::Execution, 32.0, 0, EPortPreference::Preferred)
+	);
 	Root.Ports.Add(MakePort(TEXT("ToWide"), EPortDirection::Output, EPortKind::Execution, 72.0, 1));
 	Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(Root), FVector2D{ 100.0, 100.0 }));
 	Snapshot.Nodes.Add(WithOriginalPosition(
@@ -1643,10 +2265,10 @@ bool FK2LayoutPreservedCoarseColumnsTest::RunTest(const FString& Parameters)
 		MakeExecutionNode(TEXT("ColumnTail"), 24.0, 32.0, FVector2D{ 110.0, 80.0 }), FVector2D{ 800.0, 350.0 }
 	));
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
-		TEXT("Root-Narrow"), TEXT("ColumnRoot"), TEXT("ToNarrow"), TEXT("NarrowRankOne"), TEXT("ExecIn"), 0, false
+		TEXT("Root-Narrow"), TEXT("ColumnRoot"), TEXT("ToNarrow"), TEXT("NarrowRankOne"), TEXT("ExecIn"), 0, EAlignmentPreference::None
 	));
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
-		TEXT("Root-Wide"), TEXT("ColumnRoot"), TEXT("ToWide"), TEXT("WideRankOne"), TEXT("ExecIn"), 1, false
+		TEXT("Root-Wide"), TEXT("ColumnRoot"), TEXT("ToWide"), TEXT("WideRankOne"), TEXT("ExecIn"), 1, EAlignmentPreference::None
 	));
 	Snapshot.ExecutionEdges.Add(
 		MakeExecutionEdge(TEXT("Wide-Tail"), TEXT("WideRankOne"), TEXT("ExecOut"), TEXT("ColumnTail"), TEXT("ExecIn"))
@@ -1865,9 +2487,11 @@ bool FK2LayoutPreservedProviderColumnWidthTest::RunTest(const FString& Parameter
 {
 	(void)Parameters;
 	FGraphSnapshot Snapshot;
-	FNodeSnapshot Root = MakeNode(TEXT("ProviderColumnRoot"), false, FVector2D{ 120.0, 100.0 });
+	FNodeSnapshot Root = MakeNode(TEXT("ProviderColumnRoot"), ENodePurity::Impure, FVector2D{ 120.0, 100.0 });
 	Root.Ports.Add(MakePort(TEXT("ExecIn"), EPortDirection::Input, EPortKind::Execution, 24.0));
-	Root.Ports.Add(MakePort(TEXT("ToUpper"), EPortDirection::Output, EPortKind::Execution, 32.0, 0, true));
+	Root.Ports.Add(
+		MakePort(TEXT("ToUpper"), EPortDirection::Output, EPortKind::Execution, 32.0, 0, EPortPreference::Preferred)
+	);
 	Root.Ports.Add(MakePort(TEXT("ToLower"), EPortDirection::Output, EPortKind::Execution, 72.0, 1));
 	Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(Root), FVector2D{ 100.0, 500.0 }));
 
@@ -1885,10 +2509,10 @@ bool FK2LayoutPreservedProviderColumnWidthTest::RunTest(const FString& Parameter
 	));
 
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
-		TEXT("Root-Upper"), TEXT("ProviderColumnRoot"), TEXT("ToUpper"), TEXT("UpperColumnConsumer"), TEXT("ExecIn"), 0, false
+		TEXT("Root-Upper"), TEXT("ProviderColumnRoot"), TEXT("ToUpper"), TEXT("UpperColumnConsumer"), TEXT("ExecIn"), 0, EAlignmentPreference::None
 	));
 	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
-		TEXT("Root-Lower"), TEXT("ProviderColumnRoot"), TEXT("ToLower"), TEXT("LowerColumnConsumer"), TEXT("ExecIn"), 1, false
+		TEXT("Root-Lower"), TEXT("ProviderColumnRoot"), TEXT("ToLower"), TEXT("LowerColumnConsumer"), TEXT("ExecIn"), 1, EAlignmentPreference::None
 	));
 	Snapshot.DataEdges.Add(MakeDataEdge(
 		TEXT("Narrow-Upper"), TEXT("NarrowColumnProvider"), TEXT("ValueOut"), TEXT("UpperColumnConsumer"), TEXT("ValueIn")
@@ -1945,11 +2569,11 @@ bool FK2LayoutPureTreeUpstreamDirectionTest::RunTest(const FString& Parameters)
 	Consumer.Ports.Add(MakePort(TEXT("ValueIn"), EPortDirection::Input, EPortKind::Data, 64.0));
 	Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(Consumer), FVector2D{ 550.0, 100.0 }));
 
-	FNodeSnapshot PureA = MakeNode(TEXT("PureA"), true, FVector2D{ 80.0, 60.0 });
+	FNodeSnapshot PureA = MakeNode(TEXT("PureA"), ENodePurity::Pure, FVector2D{ 80.0, 60.0 });
 	PureA.Ports.Add(MakePort(TEXT("ValueIn"), EPortDirection::Input, EPortKind::Data, 20.0));
 	PureA.Ports.Add(MakePort(TEXT("ValueOut"), EPortDirection::Output, EPortKind::Data, 40.0));
 	Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(PureA), FVector2D{ -200.0, 300.0 }));
-	FNodeSnapshot PureB = MakeNode(TEXT("PureB"), true, FVector2D{ 80.0, 60.0 });
+	FNodeSnapshot PureB = MakeNode(TEXT("PureB"), ENodePurity::Pure, FVector2D{ 80.0, 60.0 });
 	PureB.Ports.Add(MakePort(TEXT("ValueIn"), EPortDirection::Input, EPortKind::Data, 20.0));
 	PureB.Ports.Add(MakePort(TEXT("ValueOut"), EPortDirection::Output, EPortKind::Data, 40.0));
 	Snapshot.Nodes.Add(WithOriginalPosition(MoveTemp(PureB), FVector2D{ -50.0, 400.0 }));
@@ -2092,7 +2716,9 @@ bool FK2LayoutPreservedProviderStackFixedPointTest::RunTest(const FString& Param
 	);
 	TestAllNodePairsDoNotOverlap(*this, TEXT("stable provider stack"), Snapshot, FirstPlan);
 	const FGraphSnapshot FixedPointSnapshot = UsePlanAsAuthoredSnapshot(Snapshot, FirstPlan);
-	PlansMatch(*this, TEXT("provider-stack fixed point"), FirstPlan, BuildLayout(FixedPointSnapshot, Settings), false);
+	PlansMatch(
+		*this, TEXT("provider-stack fixed point"), FirstPlan, BuildLayout(FixedPointSnapshot, Settings), EDisplacementCheck::Skip
+	);
 	return true;
 }
 
@@ -2105,7 +2731,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2LayoutPreservationDeterminismIdempotenceTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	const FGraphSnapshot Snapshot = MakePreservedEventIslandsGraph(true);
+	const FGraphSnapshot Snapshot = MakePreservedEventIslandsGraph(ECrossIslandDataEdge::Add);
 	const FLayoutSettings Settings = MakePreserveAuthoredSettings();
 	const FLayoutPlan CanonicalPlan = BuildLayout(Snapshot, Settings);
 	TestFalse(TEXT("the canonical preservation graph is valid"), CanonicalPlan.HasErrors());
@@ -2126,9 +2752,9 @@ bool FK2LayoutPreservationDeterminismIdempotenceTest::RunTest(const FString& Par
 	}
 
 	const FGraphSnapshot FixedPointSnapshot = UsePlanAsAuthoredSnapshot(Snapshot, CanonicalPlan);
-	// Geometry/routes must be a fixed point. Displacement is intentionally relative to the
-	// supplied authored snapshot, so it becomes zero on this second pass.
-	PlansMatch(*this, TEXT("preservation fixed point"), CanonicalPlan, BuildLayout(FixedPointSnapshot, Settings), false);
+	PlansMatch(
+		*this, TEXT("preservation fixed point"), CanonicalPlan, BuildLayout(FixedPointSnapshot, Settings), EDisplacementCheck::Skip
+	);
 	return true;
 }
 
@@ -2148,9 +2774,9 @@ FGraphSnapshot MakeLongEdgeGraph()
 	Snapshot.ExecutionEdges.Add(
 		MakeExecutionEdge(TEXT("C-D"), TEXT("LongC"), TEXT("ExecOut"), TEXT("LongD"), TEXT("ExecIn"))
 	);
-	Snapshot.ExecutionEdges.Add(
-		MakeExecutionEdge(TEXT("A-D-Long"), TEXT("LongA"), TEXT("ExecOut"), TEXT("LongD"), TEXT("ExecIn"), 1, false)
-	);
+	Snapshot.ExecutionEdges.Add(MakeExecutionEdge(
+		TEXT("A-D-Long"), TEXT("LongA"), TEXT("ExecOut"), TEXT("LongD"), TEXT("ExecIn"), 1, EAlignmentPreference::None
+	));
 	return Snapshot;
 }
 
@@ -2160,24 +2786,51 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
+[[nodiscard]]
+FGraphSnapshot WithRoughAuthoredLongEdgeLayout(FGraphSnapshot Snapshot)
+{
+	const TMap<FString, FVector2D> Rough = {
+		{ TEXT("LongA"), FVector2D{ 0.0, 0.0 }     },
+		{ TEXT("LongB"), FVector2D{ 300.0, 40.0 }  },
+		{ TEXT("LongC"), FVector2D{ 600.0, -20.0 } },
+		{ TEXT("LongD"), FVector2D{ 900.0, 10.0 }  },
+	};
+	for (FNodeSnapshot& Node : Snapshot.Nodes)
+	{
+		if (const FVector2D* Position = Rough.Find(Node.Key.Value))
+		{
+			Node = WithOriginalPosition(MoveTemp(Node), *Position);
+		}
+	}
+	return Snapshot;
+}
+
 bool FK2LayoutRepeatedBuildTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	const FGraphSnapshot Snapshot = MakeLongEdgeGraph();
-	const FLayoutPlan First = BuildLayout(Snapshot);
-	const FLayoutPlan Second = BuildLayout(Snapshot);
-	TestFalse(TEXT("long-edge graph is valid"), First.HasErrors());
-	TestTrue(TEXT("long edge introduces virtual layout vertices"), First.Statistics.VirtualNodeCount > 0);
-	const FPlannedEdgeRoute* LongRoute = FindPlannedRoute(First, TEXT("A-D-Long"));
-	TestNotNull(TEXT("long edge receives a deterministic route"), LongRoute);
-	if (LongRoute != nullptr)
+	const FGraphSnapshot Snapshot = WithRoughAuthoredLongEdgeLayout(MakeLongEdgeGraph());
+	for (const ELayoutMode Mode : { ELayoutMode::PreserveAuthored, ELayoutMode::Reflow })
 	{
-		TestEqual(TEXT("rank-three long edge has two intermediate waypoints"), LongRoute->Waypoints.Num(), 2);
+		const FString Context = Mode == ELayoutMode::PreserveAuthored ? TEXT("preserve") : TEXT("reflow");
+		FLayoutSettings Settings;
+		Settings.LayoutMode = Mode;
+		const FLayoutPlan First = BuildLayout(Snapshot, Settings);
+		const FLayoutPlan Second = BuildLayout(UsePlanAsAuthoredSnapshot(Snapshot, First), Settings);
+		TestFalse(*(Context + TEXT(": long-edge graph is valid")), First.HasErrors());
+		TestTrue(*(Context + TEXT(": long edge introduces virtual layout vertices")), First.Statistics.VirtualNodeCount > 0);
+		const FPlannedEdgeRoute* LongRoute = FindPlannedRoute(First, TEXT("A-D-Long"));
+		TestNotNull(*(Context + TEXT(": long edge receives a deterministic route")), LongRoute);
+		if (LongRoute != nullptr)
+		{
+			TestEqual(
+				*(Context + TEXT(": rank-three long edge has two intermediate waypoints")), LongRoute->Waypoints.Num(), 2
+			);
+		}
+		PlansMatch(*this, Context + TEXT(": formatting its own output"), First, Second, EDisplacementCheck::Skip);
 	}
-	PlansMatch(*this, TEXT("repeated build"), First, Second);
 	return true;
 }
 } // namespace
 } // namespace GraphFormatter::K2Layout::Tests
 
-#endif // WITH_DEV_AUTOMATION_TESTS
+#endif

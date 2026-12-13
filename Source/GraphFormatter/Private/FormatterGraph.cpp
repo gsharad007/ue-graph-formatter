@@ -11,14 +11,6 @@
 
 namespace
 {
-bool IsFormatterGuidBefore(const FGuid& A, const FGuid& B)
-{
-	if (A.A != B.A) { return A.A < B.A; }
-	if (A.B != B.B) { return A.B < B.B; }
-	if (A.C != B.C) { return A.C < B.C; }
-	return A.D < B.D;
-}
-
 int32 GetNodeOrderIndex(const FFormatterNode& Node) { return Node.IndexInLayer; }
 
 bool IsNodeBeforeInLayer(const FFormatterNode& A, const FFormatterNode& B)
@@ -26,9 +18,24 @@ bool IsNodeBeforeInLayer(const FFormatterNode& A, const FFormatterNode& B)
 	const int32 AIndex = GetNodeOrderIndex(A);
 	const int32 BIndex = GetNodeOrderIndex(B);
 	if (AIndex != BIndex) { return AIndex < BIndex; }
-	return IsFormatterGuidBefore(A.Guid, B.Guid);
+	return A.Guid < B.Guid;
 }
 } // namespace
+
+FVector2D FFormatterLayoutSettings::LayerGap(const EFormatterLayoutDirection Direction, const EFormatterGraphKind GraphKind) const
+{
+	FVector2D Gap = Direction == EFormatterLayoutDirection::Horizontal ? FVector2D(HorizontalSpacing, 0)
+																	   : FVector2D(0, VerticalSpacing);
+	if (GraphKind == EFormatterGraphKind::ParameterGroup) { Gap *= SpacingFactorOfGroup.X; }
+	return Gap;
+}
+
+FFormatterGraphConfig FFormatterGraphConfig::WithKind(const EFormatterGraphKind InGraphKind) const
+{
+	FFormatterGraphConfig Result = *this;
+	Result.GraphKind = InGraphKind;
+	return Result;
+}
 
 bool FFormatterEdge::IsCrossing(const FFormatterEdge* Edge) const
 {
@@ -184,7 +191,9 @@ bool FFormatterNode::AnySuccessorPathDepthEqu0() const
 	return false;
 }
 
-float FFormatterNode::GetLinkedPositionToNode(const FFormatterNode* Node, EEdGraphPinDirection Direction, bool IsHorizontalDirection)
+float FFormatterNode::GetLinkedPositionToNode(
+	const FFormatterNode* Node, EEdGraphPinDirection Direction, EFormatterLayoutDirection LayoutDirection
+)
 {
 	auto& Edges = Direction == EGPD_Input ? InEdges : OutEdges;
 	float MedianPosition = 0.0f;
@@ -193,7 +202,10 @@ float FFormatterNode::GetLinkedPositionToNode(const FFormatterNode* Node, EEdGra
 	{
 		if (Edge->To->OwningNode == Node)
 		{
-			if (IsHorizontalDirection) { MedianPosition += Edge->From->NodeOffset.Y; }
+			if (LayoutDirection == EFormatterLayoutDirection::Horizontal)
+			{
+				MedianPosition += Edge->From->NodeOffset.Y;
+			}
 			else
 			{
 				MedianPosition += Edge->From->NodeOffset.X;
@@ -552,25 +564,16 @@ FFormatterNode* FConnectedGraph::FindMaxInOutWeightDiffNode() const
 	return Result;
 }
 
-TArray<FBox2D> FFormatterGraph::CalculateLayersBound(
-	TArray<TArray<FFormatterNode*>>& InLayeredNodes, bool IsHorizontalDirection, bool IsParameterGroup
-)
+TArray<FBox2D> FFormatterGraph::CalculateLayersBound(const TArray<TArray<FFormatterNode*>>& InLayeredNodes, const FVector2D& LayerGap)
 {
 	TArray<FBox2D> LayersBound;
 	FBox2D TotalBound(ForceInit);
-	FVector2D Spacing;
-	if (IsHorizontalDirection) { Spacing = FVector2D(HorizontalSpacing, 0); }
-	else
-	{
-		Spacing = FVector2D(0, VerticalSpacing);
-	}
-	if (IsParameterGroup) { Spacing *= SpacingFactorOfGroup.X; }
 	for (int32 i = 0; i < InLayeredNodes.Num(); i++)
 	{
 		const auto& Layer = InLayeredNodes[i];
 		FBox2D Bound(ForceInit);
 		FVector2D Position;
-		if (TotalBound.bIsValid) { Position = TotalBound.Max + Spacing; }
+		if (TotalBound.bIsValid) { Position = TotalBound.Max + LayerGap; }
 		else
 		{
 			Position = FVector2D(0, 0);
@@ -593,9 +596,8 @@ TArray<FBox2D> FFormatterGraph::CalculateLayersBound(
 	return LayersBound;
 }
 
-FFormatterGraph::FFormatterGraph(bool InIsVerticalLayout, bool InIsParameterGroup)
-	: IsParameterGroup(InIsParameterGroup)
-	, IsVerticalLayout(InIsVerticalLayout)
+FFormatterGraph::FFormatterGraph(const FFormatterGraphConfig& InConfig)
+	: Config(InConfig)
 {
 }
 
@@ -627,15 +629,10 @@ void FFormatterGraph::SetBorder(float Left, float Top, float Right, float Bottom
 
 FBox2D FFormatterGraph::GetBorder() const { return Border; }
 
-void FFormatterGraph::SetIsParameterGroup(bool InIsParameterGroup) { IsParameterGroup = InIsParameterGroup; }
-
-bool FFormatterGraph::GetIsParameterGroup() const { return IsParameterGroup; }
-
-bool FFormatterGraph::GetIsVerticalLayout() const { return IsVerticalLayout; }
-
-void FFormatterGraph::SetIsVerticalLayout(bool InIsVerticalLayout) { IsVerticalLayout = InIsVerticalLayout; }
-
 FFormatterGraph::FFormatterGraph(const FFormatterGraph& Other)
+	: TotalBound(Other.TotalBound)
+	, Border(Other.Border)
+	, Config(Other.Config)
 {
 	for (auto Node : Other.Nodes)
 	{
@@ -657,16 +654,11 @@ FFormatterGraph::FFormatterGraph(const FFormatterGraph& Other)
 			NodesMap[Node->Guid]->Connect(From, To, Edge->Weight);
 		}
 	}
-
-	TotalBound = Other.TotalBound;
-	Border = Other.Border;
-	IsParameterGroup = Other.IsParameterGroup;
-	IsVerticalLayout = Other.IsVerticalLayout;
 }
 
 FFormatterGraph::~FFormatterGraph()
 {
-	if (IsNodeDetached) { return; }
+	if (NodeOwnership == EFormatterNodeOwnership::Released) { return; }
 
 	for (auto Node : Nodes)
 	{
@@ -674,15 +666,25 @@ FFormatterGraph::~FFormatterGraph()
 	}
 }
 
-void FFormatterGraph::DetachAndDestroy()
+TArray<FFormatterNode*> FFormatterGraph::ReleaseNodes()
 {
-	IsNodeDetached = true;
-	delete this;
+	NodeOwnership = EFormatterNodeOwnership::Released;
+	return Nodes;
 }
 
 FFormatterGraph* FFormatterGraph::Clone() { return nullptr; }
 
 void FDisconnectedGraph::AddGraph(FFormatterGraph* Graph) { ConnectedGraphs.Push(Graph); }
+
+TArray<FFormatterNode*> FDisconnectedGraph::ReleaseNodes()
+{
+	TArray<FFormatterNode*> Released = FFormatterGraph::ReleaseNodes();
+	for (FFormatterGraph* Graph : ConnectedGraphs)
+	{
+		Released.Append(Graph->ReleaseNodes());
+	}
+	return Released;
+}
 
 FDisconnectedGraph::~FDisconnectedGraph()
 {
@@ -739,13 +741,15 @@ TSet<void*> FDisconnectedGraph::GetOriginalNodes() const
 	return Result;
 }
 
-FDisconnectedGraph::FDisconnectedGraph(bool InIsVerticalLayout, bool InIsParameterGroup)
-	: FFormatterGraph(InIsVerticalLayout, InIsParameterGroup)
+FDisconnectedGraph::FDisconnectedGraph(const FFormatterGraphConfig& InConfig)
+	: FFormatterGraph(InConfig)
 {
 }
 
 void FDisconnectedGraph::Format()
 {
+	const bool bVertical = GetLayoutDirection() == EFormatterLayoutDirection::Vertical;
+	const int32 ComponentGap = GetSettings().VerticalSpacing;
 	FBox2D PreBound(ForceInit);
 	for (auto Graph : ConnectedGraphs)
 	{
@@ -755,7 +759,7 @@ void FDisconnectedGraph::Format()
 		{
 			FVector2D TopRight = FVector2D(PreBound.Max.X, PreBound.Min.Y);
 			FVector2D BottomLeft = FVector2D(PreBound.Min.X, PreBound.Max.Y);
-			FVector2D StartCorner = IsVerticalLayout ? TopRight : BottomLeft;
+			FVector2D StartCorner = bVertical ? TopRight : BottomLeft;
 			Graph->SetPosition(StartCorner);
 		}
 		auto Bound = Graph->GetTotalBound();
@@ -765,7 +769,7 @@ void FDisconnectedGraph::Format()
 			TotalBound = Bound;
 		}
 
-		FVector2D Offset = IsVerticalLayout ? FVector2D(VerticalSpacing, 0) : FVector2D(0, VerticalSpacing);
+		FVector2D Offset = bVertical ? FVector2D(ComponentGap, 0) : FVector2D(0, ComponentGap);
 		PreBound = TotalBound.ShiftBy(Offset);
 	}
 }
@@ -776,6 +780,7 @@ void FDisconnectedGraph::OffsetBy(const FVector2D& InOffset)
 	{
 		Graph->OffsetBy(InOffset);
 	}
+	TotalBound = TotalBound.ShiftBy(InOffset);
 }
 
 TMap<void*, FBox2D> FDisconnectedGraph::GetBoundMap()
@@ -788,8 +793,8 @@ TMap<void*, FBox2D> FDisconnectedGraph::GetBoundMap()
 	return Result;
 }
 
-FConnectedGraph::FConnectedGraph(bool InIsVerticalLayout, bool InIsParameterGroup)
-	: FFormatterGraph(InIsVerticalLayout, InIsParameterGroup)
+FConnectedGraph::FConnectedGraph(const FFormatterGraphConfig& InConfig)
+	: FFormatterGraph(InConfig)
 {
 }
 
@@ -800,6 +805,10 @@ FConnectedGraph::FConnectedGraph(const FConnectedGraph& Other)
 
 int32 FConnectedGraph::AssignPathDepthForNodes() const
 {
+	for (auto Node : Nodes)
+	{
+		Node->PathDepth = 0;
+	}
 	int32 LongestPath = 1;
 	while (true)
 	{
@@ -854,8 +863,9 @@ void FConnectedGraph::DoLayering()
 		}
 		Set.Append(Layer);
 		TArray<FFormatterNode*> Array = Layer.Array();
+		const bool bVertical = GetLayoutDirection() == EFormatterLayoutDirection::Vertical;
 		Array.Sort(
-			[this](const FFormatterNode& A, const FFormatterNode& B)
+			[this, bVertical](const FFormatterNode& A, const FFormatterNode& B)
 			{
 				if (NodeComparer)
 				{
@@ -866,23 +876,17 @@ void FConnectedGraph::DoLayering()
 
 				const FVector2D APosition = A.GetPosition();
 				const FVector2D BPosition = B.GetPosition();
-				const double APrimary = IsVerticalLayout ? APosition.X : APosition.Y;
-				const double BPrimary = IsVerticalLayout ? BPosition.X : BPosition.Y;
+				const double APrimary = bVertical ? APosition.X : APosition.Y;
+				const double BPrimary = bVertical ? BPosition.X : BPosition.Y;
 				if (APrimary != BPrimary) { return APrimary < BPrimary; }
-				const double ASecondary = IsVerticalLayout ? APosition.Y : APosition.X;
-				const double BSecondary = IsVerticalLayout ? BPosition.Y : BPosition.X;
+				const double ASecondary = bVertical ? APosition.Y : APosition.X;
+				const double BSecondary = bVertical ? BPosition.Y : BPosition.X;
 				if (ASecondary != BSecondary) { return ASecondary < BSecondary; }
 
-				// Nodes is deterministically seeded by the adapter (or by caller
-				// insertion order for the runtime graph API), so this is a stable,
-				// total tie-break even for nodes without persistent GUIDs.
 				return Nodes.Find(const_cast<FFormatterNode*>(&A)) < Nodes.Find(const_cast<FFormatterNode*>(&B));
 			}
 		);
 
-		// MaxLayerNodes remains in the settings/API for compatibility. Splitting
-		// a real topology rank into synthetic ranks changes edge direction and
-		// made membership depend on TSet iteration order, so a rank now stays whole.
 		LayeredList.Add(MoveTemp(Array));
 	}
 }
@@ -986,7 +990,7 @@ void FConnectedGraph::DoOrderingSweep()
 	auto Best = LayeredList;
 	auto Order = LayeredList;
 	int32 BestCrossing = FFormatterNode::CalculateCrossing(Best);
-	for (int i = 0; i < MaxOrderingIterations; i++)
+	for (int i = 0; i < GetSettings().MaxOrderingIterations; i++)
 	{
 		SortInLayer(Order, i % 2 == 0 ? EGPD_Input : EGPD_Output);
 		const int32 NewCrossing = FFormatterNode::CalculateCrossing(Order);
@@ -1002,30 +1006,20 @@ void FConnectedGraph::DoOrderingSweep()
 
 void FConnectedGraph::DoPositioning()
 {
-	if (IsVerticalLayout)
+	const EGraphFormatterPositioningAlgorithm Algorithm = GetSettings().PositioningAlgorithm;
+	if (GetLayoutDirection() == EFormatterLayoutDirection::Vertical
+		|| Algorithm == EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodMedian
+		|| Algorithm == EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodTop)
 	{
-		FFastAndSimplePositioningStrategy FastAndSimplePositioningStrategy(LayeredList, false, IsParameterGroup);
-		TotalBound = FastAndSimplePositioningStrategy.GetTotalBound();
-		return;
+		TotalBound = FFastAndSimplePositioningStrategy(LayeredList, GetConfig()).GetTotalBound();
 	}
-
-	if (PositioningAlgorithm == EGraphFormatterPositioningAlgorithm::EEvenlyInLayer)
+	else if (Algorithm == EGraphFormatterPositioningAlgorithm::EEvenlyInLayer)
 	{
-		FEvenlyPlaceStrategy LeftToRightPositioningStrategy(LayeredList);
-		TotalBound = LeftToRightPositioningStrategy.GetTotalBound();
+		TotalBound = FEvenlyPlaceStrategy(LayeredList, GetSettings()).GetTotalBound();
 	}
-	else if (
-		PositioningAlgorithm == EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodMedian
-		|| PositioningAlgorithm == EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodTop
-	)
+	else if (Algorithm == EGraphFormatterPositioningAlgorithm::ELayerSweep)
 	{
-		FFastAndSimplePositioningStrategy FastAndSimplePositioningStrategy(LayeredList, true, IsParameterGroup);
-		TotalBound = FastAndSimplePositioningStrategy.GetTotalBound();
-	}
-	else if (PositioningAlgorithm == EGraphFormatterPositioningAlgorithm::ELayerSweep)
-	{
-		FPriorityPositioningStrategy PriorityPositioningStrategy(LayeredList);
-		TotalBound = PriorityPositioningStrategy.GetTotalBound();
+		TotalBound = FPriorityPositioningStrategy(LayeredList, GetSettings()).GetTotalBound();
 	}
 }
 

@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Alex Coulombe. Licensed under the MIT License.
 // BlueprintAutoLayout.h - Pin-aware Blueprint graph layout algorithm.
 // Handles branches, loops, pure nodes, and complex execution flows.
+// Modified by GraphFormatter contributors on 2026-12-12: declares BlueprintAutoLayoutExecPinPrecedes and
+// adds HadNoExecutionRoots so a caller can tell unsupported input from a layout failure.
 
 #pragma once
 
@@ -185,8 +187,12 @@ public:
 	/** Get layout info for debugging */
 	const TMap<UEdGraphNode*, FLayoutNodeInfo>& GetLayoutInfo() const { return NodeInfoMap; }
 
+	/** True when the last layout found no execution root (for example a data-only graph) and moved nothing. */
+	bool HadNoExecutionRoots() const { return bLastRunHadNoRoots; }
+
 private:
 	FBlueprintLayoutConfig Config;
+	bool bLastRunHadNoRoots = false;
 	TMap<UEdGraphNode*, FLayoutNodeInfo> NodeInfoMap;
 	TArray<FLayoutNodeInfo*> RootNodes;
 	TArray<FLayoutNodeInfo*> AllExecNodes;      // Only exec-flow nodes
@@ -309,6 +315,8 @@ private:
 	TArray<UEdGraphPin*> GetExecInputPins(UEdGraphNode* Node) const;
 	TArray<UEdGraphNode*> GetPureInputNodes(UEdGraphNode* Node) const;
 };
+
+bool BlueprintAutoLayoutExecPinPrecedes(const FName A, const FName B);
 
 /**
  * Utility function to layout a graph with default settings

@@ -20,6 +20,9 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
  *
  * Author(s):  Michael Wybrow
+ *
+ * Modified by GraphFormatter contributors on 2026-12-12: p_dir_back in
+ * ConnectorCrossings::countForSegment is initialised before use.
 */
 
 
@@ -1867,7 +1870,7 @@ void ConnectorCrossings::countForSegment(size_t cIndex, const bool finalSegment)
             // Initial values here don't matter. They are only used after 
             // being set to sensible values, but we set them to stop a MSVC
             // warning.
-            bool p_dir_back;
+            bool p_dir_back = false;
             int p_dir = 0;
             int trace_c = 0;
             int trace_p = 0;

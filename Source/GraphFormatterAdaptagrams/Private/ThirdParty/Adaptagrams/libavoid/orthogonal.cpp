@@ -20,6 +20,10 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
  *
  * Author(s):  Michael Wybrow
+ *
+ * Modified by GraphFormatter contributors on 2026-12-12: touchPos in
+ * ShiftSegment::shouldAlignWith is initialised before use, and scanline
+ * events are sorted with std::stable_sort and compare_events_less.
 */
 
 
@@ -412,7 +416,7 @@ class NudgingShiftSegment : public ShiftSegment
 
                     size_t altDim = (dim + 1) % 2;
                     double space = fabs(lowPoint()[dim] - rhs->lowPoint()[dim]);
-                    double touchPos;
+                    double touchPos = 0.0;
                     bool couldTouch = false;
                     if (lowPoint()[altDim] == rhs->highPoint()[altDim])
                     {
@@ -1799,7 +1803,7 @@ extern void generateStaticOrthogonalVisGraph(Router *router)
         Node *v = new Node(curr, point.x);
         events[ctr++] = new Event(ConnPoint, v, point.y);
     }
-    qsort((Event*)events, (size_t) totalEvents, sizeof(Event*), compare_events);
+    std::stable_sort(events, events + totalEvents, compare_events_less);
 
     // Correct visibility for pins or connector endpoints on the leading or
     // trailing edge of the visibility graph which may only have visibility in
@@ -1900,7 +1904,7 @@ extern void generateStaticOrthogonalVisGraph(Router *router)
         Node *v = new Node(curr, point.y);
         events[ctr++] = new Event(ConnPoint, v, point.x);
     }
-    qsort((Event*)events, (size_t) totalEvents, sizeof(Event*), compare_events);
+    std::stable_sort(events, events + totalEvents, compare_events_less);
 
     // Correct visibility for pins or connector endpoints on the leading or
     // trailing edge of the visibility graph which may only have visibility in

@@ -33,6 +33,11 @@
  *
  * Modifications:  Michael Wybrow
  *
+ * Modified by GraphFormatter contributors on 2026-12-12: the unsatisfied
+ * constraint error throws a string literal instead of a pointer into a
+ * destroyed temporary string, and the unused, deprecated
+ * 'using std::iterator' declaration is removed.
+ *
 */
 
 #include "libavoid/vpsc.h"
@@ -354,7 +359,7 @@ bool IncSolver::satisfy() {
             ofstream f(LOGFILE,ios::app);
             f<<s.str()<<endl;
 #endif
-            throw s.str().c_str();
+            throw "Unsatisfied constraint";
         }
     }
 #ifdef LIBVPSC_LOGGING
@@ -482,7 +487,6 @@ Constraint* IncSolver::mostViolated(Constraints &l)
 
 using std::set;
 using std::vector;
-using std::iterator;
 using std::list;
 using std::copy;
 #define __NOTNAN(p) (p)==(p)

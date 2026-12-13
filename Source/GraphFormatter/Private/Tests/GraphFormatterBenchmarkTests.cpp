@@ -24,11 +24,17 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "UObject/Package.h"
+#include "UObject/StrongObjectPtr.h"
 
 namespace GraphFormatter::Benchmark::Tests
 {
 namespace BenchmarkTestsPrivate
 {
+template<typename ValueType>
+[[nodiscard]]
+FString ErrorText(const TValueOrError<ValueType, FString>& Result)
+{ return Result.HasError() ? Result.GetError() : FString(); }
+
 [[nodiscard]]
 UEdGraph* FindGraph(UBlueprint& Blueprint, const FName GraphName)
 {
@@ -169,21 +175,15 @@ struct FScopedTestDirectory
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FGraphFormatterBenchmarkBackendsTest,
 	"Project.Unit Tests.GraphFormatter.Benchmark.Backends",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FGraphFormatterBenchmarkBackendsTest::RunTest(const FString& Parameters)
 {
 	using namespace BenchmarkTestsPrivate;
-	UFormatterSettings* BenchmarkSettings = GetMutableDefault<UFormatterSettings>();
-	// Reproduce the stale editor preference that the checked-in project style must override.
-	TGuardValue<bool> ProjectStyleGuard(BenchmarkSettings->bUseProjectFormattingStyle, true);
-	TGuardValue<EGraphFormatterK2LayoutMode> RawLayoutModeGuard(
-		BenchmarkSettings->K2LayoutMode, EGraphFormatterK2LayoutMode::PreserveHumanLayout
-	);
-	const FGraphFormattingStyle EffectiveStyle = FGraphFormattingStyle::Load(*BenchmarkSettings);
+	const FGraphFormattingStyle EffectiveStyle = FGraphFormattingStyle::Load();
 	TestEqual(
-		TEXT("the checked-in project style overrides a stale preserve-layout editor setting"),
+		TEXT("the checked-in project style selects Canonical Reflow"),
 		EffectiveStyle.LayoutMode,
 		EGraphFormatterK2LayoutMode::FullReflow
 	);
@@ -198,13 +198,13 @@ bool FGraphFormatterBenchmarkBackendsTest::RunTest(const FString& Parameters)
 	UPackage* SourcePackage = SourceBlueprint->GetOutermost();
 	const bool bSourcePackageWasDirty = SourcePackage != nullptr && SourcePackage->IsDirty();
 	const K2::FGraphGeometrySnapshot Geometry = BuildDeterministicTestGeometry(*SourceGraph);
-	FString Error;
-	TSharedPtr<FGraphFormatterBenchmarkRun> Run =
-		FGraphFormatterBenchmark::CreateHeadlessRun(*SourceBlueprint, *SourceGraph, Geometry, Error);
-	if (!TestTrue(*FString::Printf(TEXT("creates the full comparison run: %s"), *Error), Run.IsValid()))
+	const FBenchmarkRunOrError Created =
+		FGraphFormatterBenchmark::CreateHeadlessRun(*SourceBlueprint, *SourceGraph, Geometry);
+	if (!TestTrue(*FString::Printf(TEXT("creates the full comparison run: %s"), *ErrorText(Created)), Created.HasValue()))
 	{
 		return false;
 	}
+	const TSharedRef<FGraphFormatterBenchmarkRun> Run = Created.GetValue();
 
 	TestEqual(TEXT("creates exactly four blinded candidates"), Run->Candidates.Num(), 4);
 	TSet<EFormatterBackend> SeenBackends;
@@ -254,7 +254,7 @@ bool FGraphFormatterBenchmarkBackendsTest::RunTest(const FString& Parameters)
 			TestEqual(
 				*FString::Printf(TEXT("%s reports where its layout mode came from"), DescribeBackend(Candidate.Backend)),
 				Candidate.Configuration.FindRef(TEXT("placement_mode_source")),
-				FString(TEXT("resolved project .graphformatter"))
+				FString(TEXT("resolved .graph-format"))
 			);
 		}
 		if (Candidate.Backend == EFormatterBackend::GraphFormatterLibavoid)
@@ -264,8 +264,7 @@ bool FGraphFormatterBenchmarkBackendsTest::RunTest(const FString& Parameters)
 			const double CreatedKnots = Candidate.Telemetry.FindRef(TEXT("libavoid_knots_created"));
 			TestTrue(TEXT("libavoid accepts only defect-triggered routes"), AcceptedRoutes <= RequiredRoutes);
 			TestTrue(
-				TEXT("libavoid respects the per-wire knot cap"),
-				CreatedKnots <= AcceptedRoutes * GetDefault<UFormatterSettings>()->K2MaxGeneratedKnots
+				TEXT("libavoid respects the per-wire knot cap"), CreatedKnots <= AcceptedRoutes * EffectiveStyle.MaxReroutesPerWire
 			);
 		}
 		else if (Candidate.Backend == EFormatterBackend::ElkLayered && !bElkRuntimeUnavailable)
@@ -285,8 +284,7 @@ bool FGraphFormatterBenchmarkBackendsTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("ELK materializes at most one route per returned edge"), MaterializedRoutes <= EdgesWithRoutes);
 			TestTrue(TEXT("ELK materialized routes contain reroute knots"), CreatedKnots > 0.0);
 			TestTrue(
-				TEXT("ELK respects the per-wire knot cap"),
-				CreatedKnots <= MaterializedRoutes * GetDefault<UFormatterSettings>()->K2MaxGeneratedKnots
+				TEXT("ELK respects the per-wire knot cap"), CreatedKnots <= MaterializedRoutes * EffectiveStyle.MaxReroutesPerWire
 			);
 		}
 	}
@@ -303,7 +301,7 @@ bool FGraphFormatterBenchmarkBackendsTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FGraphFormatterBenchmarkCandidateOutcomeManifestTest,
 	"Project.Unit Tests.GraphFormatter.Benchmark.CandidateOutcomeManifest",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FGraphFormatterBenchmarkCandidateOutcomeManifestTest::RunTest(const FString& Parameters)
@@ -334,7 +332,7 @@ bool FGraphFormatterBenchmarkCandidateOutcomeManifestTest::RunTest(const FString
 	Changed.bSucceeded = true;
 	Changed.bTopologyPreserved = true;
 	Changed.bReadabilitySafetyPassed = true;
-	Changed.Metrics.MovedSemanticNodeCount = 1;
+	Changed.LayoutChange = ELayoutChange::Changed;
 	TestEqual(
 		TEXT("a changed valid candidate is classified as a valid layout change"),
 		Changed.GetOutcome(),
@@ -347,8 +345,27 @@ bool FGraphFormatterBenchmarkCandidateOutcomeManifestTest::RunTest(const FString
 	TestEqual(TEXT("a failed candidate is classified as invalid"), Invalid.GetOutcome(), EBenchmarkCandidateOutcome::Invalid);
 	Run.Candidates.Add(MoveTemp(Invalid));
 
-	FString Error;
-	if (!TestTrue(*FString::Printf(TEXT("saves an outcome-aware manifest: %s"), *Error), Run.SaveManifest(Error)))
+	FBenchmarkCandidate Unsupported;
+	Unsupported.BlindLabel = TEXT("D");
+	Unsupported.bUnsupportedInput = true;
+	TestEqual(
+		TEXT("a candidate whose input the backend does not handle is classified as unsupported"),
+		Unsupported.GetOutcome(),
+		EBenchmarkCandidateOutcome::Unsupported
+	);
+	FBenchmarkCandidate UnsupportedButValid = Unsupported;
+	UnsupportedButValid.bSucceeded = true;
+	UnsupportedButValid.bTopologyPreserved = true;
+	UnsupportedButValid.bReadabilitySafetyPassed = true;
+	TestEqual(
+		TEXT("a candidate that produced a valid layout is not unsupported"),
+		UnsupportedButValid.GetOutcome(),
+		EBenchmarkCandidateOutcome::SafeNoOp
+	);
+	Run.Candidates.Add(MoveTemp(Unsupported));
+
+	const TValueOrError<void, FString> Saved = Run.SaveManifest();
+	if (!TestTrue(*FString::Printf(TEXT("saves an outcome-aware manifest: %s"), *ErrorText(Saved)), Saved.HasValue()))
 	{
 		return false;
 	}
@@ -370,9 +387,14 @@ bool FGraphFormatterBenchmarkCandidateOutcomeManifestTest::RunTest(const FString
 		TEXT("uses the outcome-aware manifest schema"), Json->GetStringField(TEXT("schema")), TEXT("graph-formatter-bakeoff-v5")
 	);
 	const TArray<TSharedPtr<FJsonValue>>& Candidates = Json->GetArrayField(TEXT("candidates"));
-	TestEqual(TEXT("serializes every outcome fixture"), Candidates.Num(), 3);
-	if (Candidates.Num() == 3)
+	TestEqual(TEXT("serializes every outcome fixture"), Candidates.Num(), 4);
+	if (Candidates.Num() == 4)
 	{
+		TestEqual(
+			TEXT("serializes unsupported outcome"),
+			Candidates[3]->AsObject()->GetStringField(TEXT("outcome")),
+			TEXT("unsupported")
+		);
 		const TSharedPtr<FJsonObject> SafeNoOpJson = Candidates[0]->AsObject();
 		const TSharedPtr<FJsonObject> ChangedJson = Candidates[1]->AsObject();
 		const TSharedPtr<FJsonObject> InvalidJson = Candidates[2]->AsObject();
@@ -392,7 +414,7 @@ bool FGraphFormatterBenchmarkCandidateOutcomeManifestTest::RunTest(const FString
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FGraphFormatterElkAuditArtifactsTest,
 	"Project.Unit Tests.GraphFormatter.Benchmark.ElkAuditArtifacts",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FGraphFormatterElkAuditArtifactsTest::RunTest(const FString& Parameters)
@@ -406,10 +428,13 @@ bool FGraphFormatterElkAuditArtifactsTest::RunTest(const FString& Parameters)
 	const FString SourceStateBefore = CaptureSourceState(*SourceGraph);
 	const K2::FGraphGeometrySnapshot Geometry = BuildDeterministicTestGeometry(*SourceGraph);
 
-	FString Error;
-	TSharedPtr<FGraphFormatterBenchmarkRun> Run =
-		FGraphFormatterBenchmark::CreateHeadlessRun(*SourceBlueprint, *SourceGraph, Geometry, Error);
-	if (!TestTrue(*FString::Printf(TEXT("creates an ELK audit run: %s"), *Error), Run.IsValid())) { return false; }
+	const FBenchmarkRunOrError Created =
+		FGraphFormatterBenchmark::CreateHeadlessRun(*SourceBlueprint, *SourceGraph, Geometry);
+	if (!TestTrue(*FString::Printf(TEXT("creates an ELK audit run: %s"), *ErrorText(Created)), Created.HasValue()))
+	{
+		return false;
+	}
+	const TSharedRef<FGraphFormatterBenchmarkRun> Run = Created.GetValue();
 	const FBenchmarkCandidate* ElkCandidate =
 		Run->Candidates.FindByPredicate([](const FBenchmarkCandidate& Candidate)
 										{ return Candidate.Backend == EFormatterBackend::ElkLayered; });
@@ -426,9 +451,10 @@ bool FGraphFormatterElkAuditArtifactsTest::RunTest(const FString& Parameters)
 		TEXT("ElkAudit-") + FGuid::NewGuid().ToString(EGuidFormats::Digits)
 	);
 	const FScopedTestDirectory Cleanup(ArtifactDirectory);
-	const FElkLayoutResult Result = RunElkLayeredLayout(
-		*Run->OriginalGraph, Run->OriginalGeometry, *GetDefault<UFormatterSettings>(), ArtifactDirectory
-	);
+	const TStrongObjectPtr<UFormatterSettings> Settings(NewObject<UFormatterSettings>(GetTransientPackage()));
+	FGraphFormattingStyle::Load().ApplyTo(*Settings);
+	const FElkLayoutResult Result =
+		RunElkLayeredLayout(*Run->OriginalGraph, Run->OriginalGeometry, *Settings, ArtifactDirectory);
 	if (!TestTrue(
 			*FString::Printf(TEXT("runs the persistent ELK adapter: %s"), *FString::Join(Result.Diagnostics, TEXT(" | "))),
 			Result.bSucceeded
@@ -532,7 +558,7 @@ bool FGraphFormatterElkAuditArtifactsTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FGraphFormatterLibavoidDeterminismTest,
 	"Project.Unit Tests.GraphFormatter.Benchmark.LibavoidDeterminism",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FGraphFormatterLibavoidDeterminismTest::RunTest(const FString& Parameters)
@@ -552,10 +578,10 @@ bool FGraphFormatterLibavoidDeterminismTest::RunTest(const FString& Parameters)
 
 	const TArray<FGraphFormatterAdaptagramsObstacle> Obstacles{ Obstacle };
 	const TArray<FGraphFormatterAdaptagramsConnection> Connections{ Connection };
-	const FGraphFormatterAdaptagramsResult First =
-		IGraphFormatterAdaptagramsModule::Get().RouteOrthogonal(Obstacles, Connections, Settings);
-	const FGraphFormatterAdaptagramsResult Second =
-		IGraphFormatterAdaptagramsModule::Get().RouteOrthogonal(Obstacles, Connections, Settings);
+	const IGraphFormatterAdaptagramsModule* Adaptagrams = IGraphFormatterAdaptagramsModule::TryLoad();
+	if (!TestNotNull(TEXT("loads the GraphFormatterAdaptagrams module"), Adaptagrams)) { return false; }
+	const FGraphFormatterAdaptagramsResult First = Adaptagrams->RouteOrthogonal(Obstacles, Connections, Settings);
+	const FGraphFormatterAdaptagramsResult Second = Adaptagrams->RouteOrthogonal(Obstacles, Connections, Settings);
 	if (!TestTrue(*FString::Printf(TEXT("first route succeeds: %s"), *First.Diagnostic), First.bSucceeded)
 		|| !TestTrue(*FString::Printf(TEXT("second route succeeds: %s"), *Second.Diagnostic), Second.bSucceeded))
 	{
@@ -566,7 +592,10 @@ bool FGraphFormatterLibavoidDeterminismTest::RunTest(const FString& Parameters)
 	if (First.Routes.IsEmpty() || Second.Routes.IsEmpty()) { return false; }
 	TestEqual(TEXT("preserves the stable connection id"), First.Routes[0].StableId, Connection.StableId);
 	TestTrue(TEXT("adds at least one obstacle-avoiding bend"), First.Routes[0].Points.Num() >= 4);
-	TestEqual(TEXT("point count is deterministic"), Second.Routes[0].Points.Num(), First.Routes[0].Points.Num());
+	if (!TestEqual(TEXT("point count is deterministic"), Second.Routes[0].Points.Num(), First.Routes[0].Points.Num()))
+	{
+		return false;
+	}
 	for (int32 Index = 0; Index < First.Routes[0].Points.Num(); ++Index)
 	{
 		TestTrue(
@@ -589,7 +618,7 @@ bool FGraphFormatterLibavoidDeterminismTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FGraphFormatterBenchmarkRejectsFallbackOnlyGeometryTest,
 	"Project.Unit Tests.GraphFormatter.Benchmark.RejectsFallbackOnlyGeometry",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FGraphFormatterBenchmarkRejectsFallbackOnlyGeometryTest::RunTest(const FString& Parameters)
@@ -604,14 +633,12 @@ bool FGraphFormatterBenchmarkRejectsFallbackOnlyGeometryTest::RunTest(const FStr
 
 	K2::FGraphGeometrySnapshot Geometry;
 	Geometry.Status = K2::EGraphGeometrySnapshotStatus::Ready;
-	FString Error;
-	TestFalse(
-		TEXT("a nominally ready snapshot with no real Slate bounds or pin anchors is rejected"),
-		FGraphFormatterBenchmark::ValidateGeometryForComparison(*SourceGraph, Geometry, Error)
-	);
+	const TValueOrError<void, FString> Valid =
+		FGraphFormatterBenchmark::ValidateGeometryForComparison(*SourceGraph, Geometry);
+	TestTrue(TEXT("a nominally ready snapshot with no real Slate bounds or pin anchors is rejected"), Valid.HasError());
 	TestTrue(
 		TEXT("the rejection explains that benchmark geometry is not ready"),
-		Error.StartsWith(TEXT("Benchmark geometry is not ready"))
+		ErrorText(Valid).StartsWith(TEXT("Benchmark geometry is not ready"))
 	);
 	return true;
 }
@@ -619,7 +646,7 @@ bool FGraphFormatterBenchmarkRejectsFallbackOnlyGeometryTest::RunTest(const FStr
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FGraphFormatterBenchmarkPartialTieBallotTest,
 	"Project.Unit Tests.GraphFormatter.Benchmark.PartialTieBallot",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FGraphFormatterBenchmarkPartialTieBallotTest::RunTest(const FString& Parameters)
@@ -666,8 +693,8 @@ bool FGraphFormatterBenchmarkPartialTieBallotTest::RunTest(const FString& Parame
 	FourWayTie.Add(TEXT("C"));
 	Choices.Add(TEXT("four_way"), MoveTemp(FourWayTie));
 
-	FString Error;
-	if (!TestTrue(*FString::Printf(TEXT("saves a partial-tie ballot: %s"), *Error), Run.SaveBallot(Choices, false, Error)))
+	const TValueOrError<void, FString> Saved = Run.SaveBallot(Choices, EBallotMapping::Hidden);
+	if (!TestTrue(*FString::Printf(TEXT("saves a partial-tie ballot: %s"), *ErrorText(Saved)), Saved.HasValue()))
 	{
 		return false;
 	}
@@ -733,4 +760,4 @@ bool FGraphFormatterBenchmarkPartialTieBallotTest::RunTest(const FString& Parame
 }
 } // namespace GraphFormatter::Benchmark::Tests
 
-#endif // WITH_DEV_AUTOMATION_TESTS
+#endif

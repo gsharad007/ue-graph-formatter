@@ -5,12 +5,10 @@
 
 #include "EvenlyPlaceStrategy.h"
 #include "FormatterGraph.h"
-#include "FormatterSettings.h"
 
-FBox2D FEvenlyPlaceStrategy::PlaceNodeInLayer(TArray<FFormatterNode*>& Layer, const FBox2D& PreBound)
+FBox2D FEvenlyPlaceStrategy::PlaceNodeInLayer(TArray<FFormatterNode*>& Layer, const FBox2D& PreBound) const
 {
 	FBox2D Bound(ForceInit);
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
 	FVector2D Position;
 	if (PreBound.bIsValid) { Position = FVector2D(PreBound.Max.X + Settings.HorizontalSpacing, 0); }
 	else
@@ -35,23 +33,12 @@ FBox2D FEvenlyPlaceStrategy::PlaceNodeInLayer(TArray<FFormatterNode*>& Layer, co
 	return Bound;
 }
 
-FFormatterNode* FEvenlyPlaceStrategy::FindFirstNodeInLayeredList(TArray<TArray<FFormatterNode*>>& InLayeredNodes)
-{
-	for (const auto& Layer : InLayeredNodes)
-	{
-		for (auto Node : Layer)
-		{
-			return Node;
-		}
-	}
-	return nullptr;
-}
-
-FEvenlyPlaceStrategy::FEvenlyPlaceStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes)
+FEvenlyPlaceStrategy::FEvenlyPlaceStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes, const FFormatterLayoutSettings& InSettings)
 	: IPositioningStrategy(InLayeredNodes)
+	, Settings(InSettings)
 {
 	FVector2D StartPosition;
-	FFormatterNode* FirstNode = FindFirstNodeInLayeredList(InLayeredNodes);
+	const FFormatterNode* FirstNode = FindFirstNode(InLayeredNodes);
 	if (FirstNode != nullptr) { StartPosition = FirstNode->GetPosition(); }
 
 	float MaxHeight = 0;

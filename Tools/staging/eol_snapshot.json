@@ -1,0 +1,346 @@
+{
+ "GraphFormatter/graph_layout/graph_layout.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/graph_layout/graph_layout.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Benchmark/ElkLayoutAdapter.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Benchmark/ElkLayoutAdapter.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Benchmark/GraphFormatterBenchmark.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Benchmark/GraphFormatterBenchmark.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Benchmark/GraphFormatterBenchmarkMetrics.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Benchmark/GraphFormatterBenchmarkMetrics.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Benchmark/SGraphFormatterBenchmark.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Benchmark/SGraphFormatterBenchmark.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/EvenlyPlaceStrategy.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/EvenlyPlaceStrategy.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FastAndSimplePositioningStrategy.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FastAndSimplePositioningStrategy.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Formatter.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Formatter.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FormatterBlueprintLibrary.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FormatterBlueprintLibrary.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FormatterCommands.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/FormatterCommands.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/FormatterGraph.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FormatterGraph.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FormatterLog.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FormatterLog.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FormatterModule.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/FormatterSettings.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/FormatterSettings.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/FormatterStyle.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/FormatterStyle.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/GraphCommandTarget.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/GraphCommandTarget.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/GraphFormatterChoices.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/GraphFormatterChoices.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/GraphFormattingStyle.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/GraphFormattingStyle.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/IPositioningStrategy.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/GraphGeometrySnapshot.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/K2/GraphGeometrySnapshot.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/K2/K2CommentFrames.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2CommentFrames.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2ExecutionSpine.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2ExecutionSpine.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2GraphFormatter.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/K2/K2GraphFormatter.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2InputWire.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2InputWire.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2LayoutCore.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/K2/K2LayoutCore.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/K2/K2ReadabilityScore.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2ReadabilityScore.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2RerouteCleanup.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2RerouteCleanup.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/K2RerouteRouter.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/K2/K2RerouteRouter.h": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/K2/TransientBlueprintCopy.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/K2/TransientBlueprintCopy.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/NewGraphAdapter.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/NewGraphAdapter.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/PriorityPositioningStrategy.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/PriorityPositioningStrategy.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/PrivateAccessor.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Scorecard/GraphFormatterScorecard.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Scorecard/GraphFormatterScorecard.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/FormatterGraphLifetimeTests.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/GraphCommandTargetTests.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/GraphFormatterBenchmarkTests.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Tests/GraphFormattingStyleDiscovery.Spec.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/GraphFormattingStyleTests.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Tests/K2BlueprintCorpusTests.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Tests/K2ColumnReroute.Spec.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/K2CommentFrames.Spec.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/K2DocumentLayout.Spec.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Tests/K2DocumentLayoutFixtures.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/K2DocumentLayoutTests.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/K2FallbackShapeTests.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/K2InputWire.Spec.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/K2LayoutCoreTests.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Tests/K2LiveSlateRegressionTests.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Tests/K2NodeSizeAccuracyTests.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/K2ReadabilityScore.Spec.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/Tests/K2RerouteRouterTests.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatter/Private/Tests/K2StyleContractTests.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/UEGraphAdapter.cpp": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatter/Private/UEGraphAdapter.h": {
+  "bom": false,
+  "eol": "crlf"
+ },
+ "GraphFormatterAdaptagrams/Private/GraphFormatterAdaptagrams.cpp": {
+  "bom": false,
+  "eol": "lf"
+ },
+ "GraphFormatterAdaptagrams/Public/GraphFormatterAdaptagrams.h": {
+  "bom": false,
+  "eol": "lf"
+ }
+}

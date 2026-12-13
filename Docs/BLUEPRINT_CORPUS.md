@@ -43,11 +43,11 @@ The LoomCradle slice intentionally includes every graph-bearing top-level Bluepr
 Each graph is duplicated into `/Engine/Transient` for each mode. Both use a 128-unit
 visible major-grid cell, hybrid snapping, 160-unit execution spacing, 96-unit
 node/branch spacing, and 256-unit base component spacing. Canonical runs load the
-checked-in `.graphformatter` policy, which promotes the subsection gutter to four
+checked-in `.graph-format` policy, which promotes the subsection gutter to four
 major cells.
 
 Geometry is `FGraphGeometrySnapshot::CaptureDetached`: every node is measured from a panel-free widget at
-1:1, recaptured before each pass. Before 2026-11-27 the corpus used saved sizes or 160×80, which were wrong
+1:1, recaptured before each pass. Before 2026-11-27 the corpus used saved sizes or 160x80, which were wrong
 for 89% of nodes ([READABILITY_SCORE.md](READABILITY_SCORE.md)).
 
 For **Format Graph**, the corpus requires:
@@ -61,15 +61,15 @@ For **Format Graph**, the corpus requires:
 - in Preserve mode, graphs with no measured readability improvement to keep at least 65% of nodes within one coarse cell of their authored position; an improving candidate may move at most 65% beyond a cell, with a three-node allowance so a small exec/data chain can be straightened without forcing Canonical Reflow;
 - a second pass to move zero nodes, resize zero comments, and preserve topology.
 
-The `EventGraph` in `BP_LoomCradle` and `BP_LoomSlotDriver` must produce a genuinely formatted result with useful node movement. These deliberately messy LLM-generated graphs are cleanup targets, so a readability-gate no-op is a failure rather than an acceptable “safe” result.
+The `EventGraph` in `BP_LoomCradle` and `BP_LoomSlotDriver` must produce a genuinely formatted result with useful node movement. These deliberately messy LLM-generated graphs are cleanup targets, so a readability-gate no-op is a failure rather than an acceptable "safe" result.
 
 `BPC_ResourceCarrier.DropHeldActor` and `BPC_ResourceCarrier.DetachActor` have the same useful-movement requirement. `DetachActor` must leave at least one complete visible major-grid cell between consecutive straight execution nodes. Its authored data-bus reroutes must also retain their horizontal channel while aligning the receiver-side reroute to the receiving input-pin column and each source/intermediate reroute to the corresponding output-pin column, measured at the real pin anchor, unless the formatter reports it kept the column because aligning would put a wire under a node or create an overlap.
 
-For **Format + Route Wires**, generated Graph Formatter knots are collapsed while topology is compared. The real endpoint topology and every authored node must remain identical; overlaps, sub-cell horizontal semantic-node gaps, and wire-under-node counts cannot increase; crossings must be paid for; backward data flow cannot materially regress; and a second pass may not move nodes, create more knots, or grow the graph.
+For **Format + Route Wires**, every knot is collapsed while topology is compared (since 2026-12-07, because `CleanUpReroutes` may replace author data reroutes). The real endpoint topology must remain identical, and every authored node must remain except the author reroutes the result reports as removed; overlaps, sub-cell horizontal semantic-node gaps, and wire-under-node counts cannot increase; crossings must be paid for; backward data flow cannot materially regress; and a second pass may not move nodes, create more knots, or grow the graph.
 
 The harness fingerprints every source graph's authored node positions, dimensions, and pin links before testing and verifies that state plus the source package dirty flag afterward.
 
-The automation geometry is intentionally deterministic and headless: persisted node dimensions are used when available, with the same adapter fallback sizes and ordered pin offsets used by the formatter. Wire-under-node regressions are checked both by the normalized adapter model and by an independent physical-graph oracle that traverses actual pin links and formatter-owned reroute chains, uses stable wire/node-pair identities, and evaluates the rendered-spline approximation. The oracle fails closed if a real link or pin anchor cannot be measured or its deterministic work budget is exhausted. This covers asset loading, the K2 adapter, physical link traversal, layout, routing, topology, stability, and source immutability. Screenshot/Slate-geometry goldens remain a complementary visual test because a headless metric cannot fully decide whether a graph “looks human.”
+The automation geometry is intentionally deterministic and headless: persisted node dimensions are used when available, with the same adapter fallback sizes and ordered pin offsets used by the formatter. Wire-under-node regressions are checked both by the normalized adapter model and by an independent physical-graph oracle that traverses actual pin links and formatter-owned reroute chains, uses stable wire/node-pair identities, and evaluates the rendered-spline approximation. The oracle fails closed if a real link or pin anchor cannot be measured or its deterministic work budget is exhausted. This covers asset loading, the K2 adapter, physical link traversal, layout, routing, topology, stability, and source immutability. Screenshot/Slate-geometry goldens remain a complementary visual test because a headless metric cannot fully decide whether a graph "looks human."
 
 ## Refreshing the corpus
 
@@ -78,7 +78,7 @@ The automation geometry is intentionally deterministic and headless: persisted n
 3. Prefer assets that add new graph motifs or materially more complex hand-authored layout; do not add a dozen near-identical child Blueprints just because they share one changelist.
 4. Confirm the adjacent `.T3D` exists and is at least as new as the `.uasset`. If not, run `export-asset-text` on the narrowest practical `/Game` folder and review the export before admission.
 5. Add a stable object path, descriptive test label, and selection evidence to `BlueprintCorpus`.
-6. Build the editor, run the corpus filter, and inspect every before/after metric line. A threshold should only be changed when the human-readable rule changed—not merely to bless a new regression.
+6. Build the editor, run the corpus filter, and inspect every before/after metric line. A threshold should only be changed when the human-readable rule changed-not merely to bless a new regression.
 7. Keep visual before/after captures for any graph whose accepted output moves substantially. Promote a representative capture to a geometry/screenshot golden when it exposes a failure that the numeric gates cannot distinguish.
 
 Assets may leave the corpus when they are deleted or superseded, but an unloadable path is a test failure rather than an automatic skip. That makes renames and accidental coverage loss visible.

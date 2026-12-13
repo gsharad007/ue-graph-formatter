@@ -20,6 +20,9 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
  *
  * Author(s):   Michael Wybrow
+ *
+ * Modified by GraphFormatter contributors on 2026-12-12: added the forward
+ * declarations this header needs to compile on its own.
 */
 
 #ifndef AVOID_IMPROVEHYPEREDGES_H
@@ -34,6 +37,8 @@ namespace Avoid {
 
 struct HyperedgeTreeNode;
 struct HyperedgeTreeEdge;
+struct HyperedgeNewAndDeletedObjectLists;
+class Router;
 class HyperedgeShiftSegment;
 class ConnRef;
 class JunctionRef;

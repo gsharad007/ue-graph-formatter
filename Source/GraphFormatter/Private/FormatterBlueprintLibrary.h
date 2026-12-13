@@ -1,4 +1,4 @@
-﻿/*---------------------------------------------------------------------------------------------
+/*---------------------------------------------------------------------------------------------
  *  Copyright (c) Howaajin. All rights reserved.
  *  Licensed under the MIT License. See License in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
@@ -14,20 +14,18 @@ struct FGraphFormatterSettings
 {
 	GENERATED_BODY()
 
-	UPROPERTY()
-	int32 HorizontalSpacing;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Graph Formatter")
+	int32 HorizontalSpacing = 100;
 
-	UPROPERTY()
-	int32 VerticalSpacing;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Graph Formatter")
+	int32 VerticalSpacing = 80;
 
-	UPROPERTY()
-	int32 MaxLayerNodes;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Graph Formatter")
+	int32 MaxOrderingIterations = 10;
 
-	UPROPERTY()
-	int32 MaxOrderingIterations;
-
-	UPROPERTY()
-	EGraphFormatterPositioningAlgorithm PositioningAlgorithm;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Graph Formatter")
+	EGraphFormatterPositioningAlgorithm PositioningAlgorithm =
+		EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodMedian;
 };
 
 UCLASS(BlueprintType, Category = "Graph Formatter")
@@ -36,7 +34,7 @@ class UFormatterPin : public UObject
 	GENERATED_BODY()
 
 public:
-	FFormatterPin* Pin;
+	FFormatterPin* Pin = nullptr;
 };
 
 UCLASS(BlueprintType, Category = "Graph Formatter")
@@ -45,7 +43,10 @@ class UFormatterNode : public UObject
 	GENERATED_BODY()
 
 public:
-	FFormatterNode* Node;
+	FFormatterNode* Node = nullptr;
+
+	UPROPERTY()
+	TArray<TObjectPtr<UFormatterPin>> PinWrappers;
 };
 
 UCLASS(BlueprintType, Category = "Graph Formatter")
@@ -54,7 +55,13 @@ class UFormatterGraph : public UObject
 	GENERATED_BODY()
 
 public:
-	FFormatterGraph* Graph;
+	virtual void BeginDestroy() override;
+
+	FFormatterGraph* Graph = nullptr;
+	FFormatterGraphConfig Config;
+
+	UPROPERTY()
+	TArray<TObjectPtr<UFormatterNode>> NodeWrappers;
 };
 
 UCLASS(BlueprintType, Category = "Graph Formatter")
@@ -64,7 +71,7 @@ class UGraphLayoutLibrary : public UBlueprintFunctionLibrary
 
 public:
 	UFUNCTION(BlueprintCallable, Category = "Graph Formatter")
-	static UFormatterGraph* CreateGraph(bool InIsVertical);
+	static UFormatterGraph* CreateGraph(EFormatterLayoutDirection InLayoutDirection);
 
 	UFUNCTION(BlueprintCallable, Category = "Graph Formatter")
 	static void DestroyGraph(UFormatterGraph* Graph);
@@ -79,7 +86,7 @@ public:
 	static void Connect(UFormatterPin* From, UFormatterPin* To);
 
 	UFUNCTION(BlueprintCallable, Category = "Graph Formatter")
-	static void ApplySettings(UFormatterGraph* Graph, FGraphFormatterSettings Settings);
+	static void ApplySettings(UFormatterGraph* Graph, const FGraphFormatterSettings& Settings);
 
 	UFUNCTION(BlueprintCallable, Category = "Graph Formatter")
 	static void Format(UFormatterGraph* Graph);
@@ -92,8 +99,4 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Graph Formatter")
 	static TMap<UFormatterNode*, FBox2D> GetBoundMap(UFormatterGraph* Graph);
-
-private:
-	static void SortNodes(UFormatterGraph* Graph);
-	static void BuildIsolatedGraph(UFormatterGraph* Graph);
 };

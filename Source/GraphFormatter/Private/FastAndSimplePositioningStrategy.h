@@ -1,11 +1,18 @@
-﻿/*---------------------------------------------------------------------------------------------
+/*---------------------------------------------------------------------------------------------
  *  Copyright (c) Howaajin. All rights reserved.
  *  Licensed under the MIT License. See License in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
 #pragma once
 
+#include "FormatterGraph.h"
 #include "IPositioningStrategy.h"
+
+enum class EFormatterAdjacentLayer : uint8
+{
+	Upper,
+	Lower,
+};
 
 class FFastAndSimplePositioningStrategy : public IPositioningStrategy
 {
@@ -25,11 +32,12 @@ class FFastAndSimplePositioningStrategy : public IPositioningStrategy
 	TMap<FFormatterNode*, float> LowerLeftPositionMap;
 	TMap<FFormatterNode*, float> LowerRightPositionMap;
 	TMap<FFormatterNode*, float> CombinedPositionMap;
-	bool IsUpperDirection;
-	bool IsLeftDirection;
-	bool IsHorizontalDirection;
-	bool IsParameterGroup;
-	TArray<FFormatterNode*> GetSortedAdjacencies(FFormatterNode* Node, bool bUppers) const;
+	FFormatterGraphConfig Config;
+	bool bUpperDirection = true;
+	bool bLeftDirection = true;
+	bool bHorizontalDirection = true;
+	float NodeGap = 0.0f;
+	TArray<FFormatterNode*> GetSortedAdjacencies(FFormatterNode* Node, EFormatterAdjacentLayer Layer) const;
 	void Initialize();
 	void MarkConflicts();
 	void DoVerticalAlignment();
@@ -39,9 +47,8 @@ class FFastAndSimplePositioningStrategy : public IPositioningStrategy
 	void Sweep();
 	void Combine();
 	void DoOnePass();
+	void PlaceLayers(const TArray<FBox2D>& LayersBound);
 
 public:
-	explicit FFastAndSimplePositioningStrategy(
-		TArray<TArray<FFormatterNode*>>& InLayeredNodes, bool IsHorizontalDirection = true, bool IsParameterGroup = false
-	);
+	FFastAndSimplePositioningStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes, const FFormatterGraphConfig& InConfig);
 };

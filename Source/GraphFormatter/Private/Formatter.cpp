@@ -6,7 +6,6 @@
 #include "Formatter.h"
 #include "FormatterCommands.h"
 #include "FormatterGraph.h"
-#include "FormatterSettings.h"
 #include "GraphFormattingStyle.h"
 #include "K2/GraphGeometrySnapshot.h"
 #include "K2/K2GraphFormatter.h"
@@ -17,6 +16,8 @@
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphNode_Comment.h"
+#include "Editor.h"
+#include "Editor/Transactor.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "GraphEditor.h"
@@ -26,6 +27,7 @@
 #include "SGraphNodeComment.h"
 #include "SGraphPanel.h"
 #include "ScopedTransaction.h"
+#include "Styling/AppStyle.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
 #define LOCTEXT_NAMESPACE "GraphFormatter"
@@ -36,39 +38,134 @@ struct FFormatter::FPendingK2Format
 	TWeakObjectPtr<UEdGraph> Graph;
 	TArray<TWeakObjectPtr<UEdGraphNode>> Scope;
 	TSet<TWeakObjectPtr<UEdGraphNode>> ExplicitSelection;
-	bool bRouteWires = false;
+	GraphFormatter::K2::EK2WireRouting WireRouting = GraphFormatter::K2::EK2WireRouting::Keep;
+	GraphFormatter::EFormatLayout Layout = GraphFormatter::EFormatLayout::FollowStyle;
 	bool bGraphChanged = false;
 	int32 RetryCount = 0;
 };
 
-static void ShowFormatterNotification(const FText& Text, const SNotificationItem::ECompletionState State)
+namespace
+{
+void ShowFormatterNotification(const FText& Text, const SNotificationItem::ECompletionState State)
 {
 	FNotificationInfo Info(Text);
 	Info.bFireAndForget = true;
 	Info.ExpireDuration = 4.0f;
-	if (TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info))
+	if (const TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info))
 	{
 		Item->SetCompletionState(State);
 	}
 }
 
-static void ReportReadOnlyGraph()
+FGuid GetTopUndoTransactionId()
+{
+	if (GEditor == nullptr || GEditor->Trans == nullptr) { return FGuid(); }
+	return GEditor->Trans->GetUndoContext(true).TransactionId;
+}
+
+void ShowWorseThanAuthoredNotification(const GraphFormatter::K2::FK2FormatResult& Result)
+{
+	const FGuid FormatTransactionId = GetTopUndoTransactionId();
+	FNotificationInfo Info(LOCTEXT("WorseThanAuthored", "Graph formatted, but the new layout scores worse than your layout."));
+	Info.SubText = FText::Format(
+		LOCTEXT(
+			"WorseThanAuthoredDetail", "Readability penalty {0}, was {1} (lower is better). Undo restores your layout. Details: Output Log, LogGraphFormatter."
+		),
+		FText::AsNumber(FMath::RoundToInt(Result.FormattedReadabilityPenalty.Get(0.0))),
+		FText::AsNumber(FMath::RoundToInt(Result.AuthoredReadabilityPenalty.Get(0.0)))
+	);
+	Info.Image = FAppStyle::GetBrush(TEXT("Icons.WarningWithColor"));
+	Info.bUseSuccessFailIcons = false;
+	Info.bFireAndForget = true;
+	Info.ExpireDuration = 12.0f;
+	Info.WidthOverride = 420.0f;
+	const TSharedRef<TWeakPtr<SNotificationItem>> WeakItem = MakeShared<TWeakPtr<SNotificationItem>>();
+	const auto UndoFormat = [FormatTransactionId, WeakItem]()
+	{
+		const bool bFormatIsTop = FormatTransactionId.IsValid() && GetTopUndoTransactionId() == FormatTransactionId;
+		const bool bUndone = bFormatIsTop && GEditor->UndoTransaction();
+		if (const TSharedPtr<SNotificationItem> Item = WeakItem->Pin())
+		{
+			Item->SetText(
+				bUndone ? LOCTEXT("WorseThanAuthoredUndone", "Format undone. Your layout is back.")
+						: LOCTEXT("WorseThanAuthoredNotUndone", "Not undone: the graph changed after the format. Use Edit > Undo History.")
+			);
+			Item->SetSubText(FText::GetEmpty());
+			Item->SetCompletionState(bUndone ? SNotificationItem::CS_Success : SNotificationItem::CS_Fail);
+			Item->ExpireAndFadeout();
+		}
+	};
+	Info.ButtonDetails.Add(FNotificationButtonInfo(
+		LOCTEXT("WorseThanAuthoredUndo", "Undo"),
+		LOCTEXT("WorseThanAuthoredUndoTip", "Undo this format. Same as Ctrl+Z while nothing else has changed."),
+		FSimpleDelegate::CreateLambda(UndoFormat),
+		SNotificationItem::CS_None
+	));
+	*WeakItem = FSlateNotificationManager::Get().AddNotification(Info);
+}
+
+[[nodiscard]]
+EFormatGate GateDisabledFormatting(const GraphFormatter::FGraphFormattingStyle& Style)
+{
+	if (!Style.bDisableFormat) { return EFormatGate::Proceed; }
+	UE_LOG(LogGraphFormatter, Log, TEXT("Formatting is disabled for this asset by %s."), *Style.SourcePath);
+	ShowFormatterNotification(
+		FText::Format(
+			LOCTEXT("FormattingDisabled", "Formatting is disabled for this asset by {0}."), FText::FromString(Style.SourcePath)
+		),
+		SNotificationItem::CS_None
+	);
+	return EFormatGate::Stop;
+}
+
+[[nodiscard]]
+EFormatGate GateInvalidStyle(const GraphFormatter::FGraphFormattingStyle& Style)
+{
+	if (Style.bIsValid) { return EFormatGate::Proceed; }
+	UE_LOG(
+		LogGraphFormatter,
+		Warning,
+		TEXT("The .graph-format style at %s is invalid; nothing was formatted. %s"),
+		*Style.SourcePath,
+		*FString::Join(Style.Diagnostics, TEXT(" "))
+	);
+	ShowFormatterNotification(
+		FText::Format(
+			LOCTEXT("InvalidStyle", "The .graph-format style at {0} is invalid; nothing was formatted. See the log."),
+			FText::FromString(Style.SourcePath)
+		),
+		SNotificationItem::CS_Fail
+	);
+	return EFormatGate::Stop;
+}
+
+[[nodiscard]]
+EFormatGate GateUndoUnavailable(const FScopedTransaction& Transaction)
+{
+	if (Transaction.IsOutstanding()) { return EFormatGate::Proceed; }
+	UE_LOG(LogGraphFormatter, Warning, TEXT("Nothing was moved: the editor is not recording Undo right now."));
+	ShowFormatterNotification(
+		LOCTEXT("UndoUnavailable", "Nothing was moved: the editor is not recording Undo right now. Try again."),
+		SNotificationItem::CS_Fail
+	);
+	return EFormatGate::Stop;
+}
+
+void ReportReadOnlyGraph()
 {
 	UE_LOG(
 		LogGraphFormatter,
 		Warning,
 		TEXT("Formatting was not started because the active graph is read-only. Stop simulation or open the Blueprint that owns the graph.")
 	);
-	if (GetDefault<UFormatterSettings>()->bShowLayoutNotifications)
-	{
-		ShowFormatterNotification(
-			LOCTEXT(
-				"ReadOnlyGraph", "Graph Formatter cannot change this read-only graph. Stop simulation, or open the Blueprint that owns the inherited graph."
-			),
-			SNotificationItem::CS_Fail
-		);
-	}
+	ShowFormatterNotification(
+		LOCTEXT(
+			"ReadOnlyGraph", "Graph Formatter cannot change this read-only graph. Stop simulation, or open the Blueprint that owns the inherited graph."
+		),
+		SNotificationItem::CS_Fail
+	);
 }
+} // namespace
 
 void FFormatter::SetCurrentEditor(SGraphEditor* Editor, UObject* Object)
 {
@@ -87,54 +184,73 @@ void FFormatter::SetCurrentEditor(SGraphEditor* Editor, UObject* Object)
 
 bool FFormatter::IsAssetSupported(const UObject* Object)
 {
-	const UFormatterSettings* Settings = GetDefault<UFormatterSettings>();
-	if (const bool* Enabled = Settings->SupportedAssetTypes.Find(Object->GetClass()->GetName()))
-	{
-		return Enabled != nullptr && *Enabled;
-	}
-	return false;
+	// WHY: the Material editor's graph belongs to a UPreviewMaterial copy of the asset (MaterialEditor.cpp
+	// DuplicatePreviewMaterial), so the command target is that copy, not the UMaterial.
+	static const TSet<FName> SupportedAssetTypes{
+		FName(TEXT("Blueprint")),
+		FName(TEXT("AnimBlueprint")),
+		FName(TEXT("WidgetBlueprint")),
+		FName(TEXT("BehaviorTree")),
+		FName(TEXT("Material")),
+		FName(TEXT("PreviewMaterial")),
+		FName(TEXT("SoundCue")),
+		FName(TEXT("NiagaraScript")),
+		FName(TEXT("NiagaraSystem")),
+		FName(TEXT("MetaSoundSource")),
+		FName(TEXT("LevelScriptBlueprint")),
+		FName(TEXT("EditorUtilityBlueprint")),
+		FName(TEXT("EditorUtilityWidgetBlueprint")),
+		FName(TEXT("PCGGraph")),
+		FName(TEXT("InterchangeBlueprintPipelineBase")),
+		FName(TEXT("MetaSoundPatch")),
+	};
+	return Object != nullptr && SupportedAssetTypes.Contains(Object->GetClass()->GetFName());
 }
 
-/** Matches widgets by type */
+namespace
+{
 struct FWidgetTypeMatcher
 {
-	FWidgetTypeMatcher(const FName& InType)
+	explicit FWidgetTypeMatcher(const FName InType)
 		: TypeName(InType)
 	{
 	}
 
-	bool IsMatch(const TSharedRef<const SWidget>& InWidget) const { return TypeName == InWidget->GetType(); }
+	[[nodiscard]]
+	bool IsMatch(const TSharedRef<const SWidget>& InWidget) const
+	{ return TypeName == InWidget->GetType(); }
 
-	const FName& TypeName;
+	FName TypeName;
 };
+} // namespace
 
-SGraphEditor* FFormatter::FindGraphEditorForTopLevelWindow() const
+SGraphEditor* FFormatter::FindGraphEditorForTopLevelWindow()
 {
-	FSlateApplication& Application = FSlateApplication::Get();
-	auto ActiveWindow = Application.GetActiveTopLevelWindow();
+	const FSlateApplication& Application = FSlateApplication::Get();
+	const TSharedPtr<SWindow> ActiveWindow = Application.GetActiveTopLevelWindow();
 	if (!ActiveWindow.IsValid()) { return nullptr; }
-	FGeometry InnerWindowGeometry = ActiveWindow->GetWindowGeometryInWindow();
+	const FGeometry InnerWindowGeometry = ActiveWindow->GetWindowGeometryInWindow();
 	FArrangedChildren JustWindow(EVisibility::Visible);
 	JustWindow.AddWidget(FArrangedWidget(ActiveWindow.ToSharedRef(), InnerWindowGeometry));
 
 	FWidgetPath WidgetPath(ActiveWindow.ToSharedRef(), JustWindow);
-	if (WidgetPath.ExtendPathTo(FWidgetTypeMatcher("SGraphEditor"), EVisibility::Visible))
+	if (WidgetPath.ExtendPathTo(FWidgetTypeMatcher(TEXT("SGraphEditor")), EVisibility::Visible))
 	{
 		return StaticCast<SGraphEditor*>(&WidgetPath.GetLastWidget().Get());
 	}
 	return nullptr;
 }
 
-SGraphEditor* FFormatter::FindGraphEditorByCursor() const
+SGraphEditor* FFormatter::FindGraphEditorByCursor()
 {
 	FSlateApplication& Application = FSlateApplication::Get();
-	FWidgetPath WidgetPath =
+	const FWidgetPath WidgetPath =
 		Application.LocateWindowUnderMouse(Application.GetCursorPos(), Application.GetInteractiveTopLevelWindows());
-	for (int i = WidgetPath.Widgets.Num() - 1; i >= 0; i--)
+	for (int32 Index = WidgetPath.Widgets.Num() - 1; Index >= 0; --Index)
 	{
-		if (WidgetPath.Widgets[i].Widget->GetTypeAsString() == "SGraphEditor")
+		if (WidgetPath.Widgets[Index].Widget->GetTypeAsString() == TEXT("SGraphEditor"))
 		{
-			return StaticCast<SGraphEditor*>(&WidgetPath.Widgets[i].Widget.Get());
+			return StaticCast<SGraphEditor*>(&WidgetPath.Widgets[Index].Widget.Get());
 		}
 	}
 	return nullptr;
@@ -144,13 +260,10 @@ SGraphPanel* FFormatter::GetCurrentPanel() const { return CurrentEditor->GetGrap
 
 SGraphNode* FFormatter::GetWidget(const UEdGraphNode* Node) const
 {
-	SGraphPanel* GraphPanel = GetCurrentPanel();
-	if (GraphPanel != nullptr)
-	{
-		TSharedPtr<SGraphNode> NodeWidget = GraphPanel->GetNodeWidgetFromGuid(Node->NodeGuid);
-		return NodeWidget.Get();
-	}
-	return nullptr;
+	const SGraphPanel* GraphPanel = GetCurrentPanel();
+	if (GraphPanel == nullptr) { return nullptr; }
+	const TSharedPtr<SGraphNode> NodeWidget = GraphPanel->GetNodeWidgetFromGuid(Node->NodeGuid);
+	return NodeWidget.Get();
 }
 
 TSet<UEdGraphNode*> FFormatter::GetAllNodes() const
@@ -168,30 +281,25 @@ TSet<UEdGraphNode*> FFormatter::GetAllNodes() const
 
 float FFormatter::GetCommentNodeTitleHeight(const UEdGraphNode* Node) const
 {
-	/** Titlebar Offset - taken from SGraphNodeComment.cpp */
 	static const FSlateRect TitleBarOffset(13, 8, -3, 0);
 
 	SGraphNode* CommentNode = GetWidget(Node);
-	if (CommentNode)
-	{
-		SGraphNodeComment* NodeWidget = StaticCast<SGraphNodeComment*>(CommentNode);
-		FSlateRect Rect = NodeWidget->GetTitleRect();
-		return Rect.GetSize().Y + TitleBarOffset.Top;
-	}
-	return 0;
+	if (CommentNode == nullptr) { return 0; }
+	const auto* NodeWidget = StaticCast<SGraphNodeComment*>(CommentNode);
+	const FSlateRect Rect = NodeWidget->GetTitleRect();
+	return Rect.GetSize().Y + TitleBarOffset.Top;
 }
 
 FVector2D FFormatter::GetNodeSize(const UEdGraphNode* Node) const
 {
-	FVector2D Minimum;
-	FVector2D Maximum;
-	if (SGraphPanel* Panel = GetCurrentPanel(); Panel && Panel->GetBoundsForNode(Node, Minimum, Maximum))
+	FVector2f Minimum;
+	FVector2f Maximum;
+	if (const SGraphPanel* Panel = GetCurrentPanel(); Panel && Panel->GetBoundsForNode(Node, Minimum, Maximum))
 	{
-		const FVector2D Size = Maximum - Minimum;
+		const FVector2D Size = FVector2D(Maximum) - FVector2D(Minimum);
 		if (Size.X > 0.0 && Size.Y > 0.0) { return Size; }
 	}
-	auto GraphNode = GetWidget(Node);
-	if (GraphNode != nullptr)
+	if (const SGraphNode* GraphNode = GetWidget(Node); GraphNode != nullptr)
 	{
 		const FVector2D Size(GraphNode->GetDesiredSize());
 		if (Size.X > 0.0 && Size.Y > 0.0) { return Size; }
@@ -203,112 +311,95 @@ FVector2D FFormatter::GetNodeSize(const UEdGraphNode* Node) const
 
 FVector2D FFormatter::GetNodePosition(const UEdGraphNode* Node) const
 {
-	auto GraphNode = GetWidget(Node);
-	if (GraphNode != nullptr) { return GraphNode->GetPosition(); }
+	if (const SGraphNode* GraphNode = GetWidget(Node); GraphNode != nullptr)
+	{
+		return FVector2D(GraphNode->GetPosition2f());
+	}
 	return FVector2D(Node->NodePosX, Node->NodePosY);
 }
 
 FVector2D FFormatter::GetPinOffset(const UEdGraphPin* Pin) const
 {
-	auto GraphNode = GetWidget(Pin->GetOwningNodeUnchecked());
-	if (GraphNode != nullptr)
-	{
-		auto PinWidget = GraphNode->FindWidgetForPin(const_cast<UEdGraphPin*>(Pin));
-		if (PinWidget.IsValid())
-		{
-			auto Offset = PinWidget->GetNodeOffset();
-			return Offset;
-		}
-	}
-	return FVector2D::ZeroVector;
+	const SGraphNode* GraphNode = GetWidget(Pin->GetOwningNodeUnchecked());
+	if (GraphNode == nullptr) { return FVector2D::ZeroVector; }
+	const TSharedPtr<SGraphPin> PinWidget = GraphNode->FindWidgetForPin(const_cast<UEdGraphPin*>(Pin));
+	if (!PinWidget.IsValid()) { return FVector2D::ZeroVector; }
+	return PinWidget->GetNodeOffset();
 }
 
-FSlateRect FFormatter::GetNodesBound(const TSet<UEdGraphNode*> Nodes) const
+FSlateRect FFormatter::GetNodesBound(const TSet<UEdGraphNode*>& Nodes) const
 {
 	FSlateRect Bound;
-	for (auto Node : Nodes)
+	for (const UEdGraphNode* Node : Nodes)
 	{
-		FVector2D Pos = GetNodePosition(Node);
-		FVector2D Size = GetNodeSize(Node);
-		FSlateRect NodeBound = FSlateRect::FromPointAndExtent(Pos, Size);
+		const FVector2D Pos = GetNodePosition(Node);
+		const FVector2D Size = GetNodeSize(Node);
+		const FSlateRect NodeBound = FSlateRect::FromPointAndExtent(Pos, Size);
 		Bound = Bound.IsValid() ? Bound.Expand(NodeBound) : NodeBound;
 	}
 	return Bound;
 }
 
-bool FFormatter::PreCommand()
+TOptional<GraphFormatter::FGraphFormattingStyle> FFormatter::PreCommand()
 {
 	CancelPendingFormat();
-	if (!CurrentEditor) { return false; }
+	if (!CurrentEditor) { return {}; }
 	CurrentGraph = CurrentEditor->GetCurrentGraph();
-	if (!CurrentGraph) { return false; }
+	if (!CurrentGraph) { return {}; }
 	CurrentPanel = GetCurrentPanel();
-	if (!CurrentPanel) { return false; }
+	if (!CurrentPanel) { return {}; }
 	if (!CurrentPanel->IsGraphEditable())
 	{
 		ReportReadOnlyGraph();
-		return false;
+		return {};
 	}
 
 	CurrentPanel->Update();
 	CurrentPanel->SlatePrepass();
-
-	const UFormatterSettings* Settings = GetDefault<UFormatterSettings>();
-	FFormatterGraph::HorizontalSpacing = Settings->HorizontalSpacing;
-	FFormatterGraph::VerticalSpacing = Settings->VerticalSpacing;
-	FFormatterGraph::SpacingFactorOfGroup = Settings->SpacingFactorOfParameterGroup;
-	FFormatterGraph::MaxLayerNodes = Settings->MaxLayerNodes;
-	FFormatterGraph::MaxOrderingIterations = Settings->MaxOrderingIterations;
-	FFormatterGraph::PositioningAlgorithm = Settings->PositioningAlgorithm;
-	return true;
+	return GraphFormatter::FGraphFormattingStyle::LoadForGraph(*CurrentGraph);
 }
 
 void FFormatter::PostCommand() { }
 
-bool FFormatter::Translate(const TSet<UEdGraphNode*>& Nodes, FVector2D Offset) const
+ENodesMoved FFormatter::Translate(const TSet<UEdGraphNode*>& Nodes, FVector2D Offset) const
 {
-	if (!CurrentEditor) { return false; }
-	UEdGraph* Graph = CurrentEditor->GetCurrentGraph();
-	if (!Graph) { return false; }
-	if (Offset.X == 0 && Offset.Y == 0) { return false; }
-	bool bModified = false;
+	if (!CurrentEditor || !CurrentEditor->GetCurrentGraph()) { return ENodesMoved::None; }
+	if (Offset.X == 0 && Offset.Y == 0) { return ENodesMoved::None; }
+	ENodesMoved Moved = ENodesMoved::None;
 	for (UEdGraphNode* Node : Nodes)
 	{
 		if (!Node) { continue; }
-		const int32 NewX = FMath::RoundToInt(static_cast<double>(Node->NodePosX) + Offset.X);
-		const int32 NewY = FMath::RoundToInt(static_cast<double>(Node->NodePosY) + Offset.Y);
-		if (Node->NodePosX != NewX || Node->NodePosY != NewY)
-		{
-			Node->Modify();
-			Node->NodePosX = NewX;
-			Node->NodePosY = NewY;
-			bModified = true;
-		}
+		const int32 NewX = FMath::RoundToInt32(static_cast<double>(Node->NodePosX) + Offset.X);
+		const int32 NewY = FMath::RoundToInt32(static_cast<double>(Node->NodePosY) + Offset.Y);
+		if (Node->NodePosX == NewX && Node->NodePosY == NewY) { continue; }
+		Node->Modify();
+		Node->NodePosX = NewX;
+		Node->NodePosY = NewY;
+		Moved = ENodesMoved::Moved;
 	}
-	return bModified;
+	return Moved;
 }
 
-static TSet<UEdGraphNode*> GetSelectedNodes(const SGraphEditor* GraphEditor)
+namespace
+{
+TSet<UEdGraphNode*> GetSelectedNodes(const SGraphEditor* GraphEditor)
 {
 	TSet<UEdGraphNode*> SelectedGraphNodes;
-	TSet<UObject*> SelectedNodes = GraphEditor->GetSelectedNodes();
-	for (UObject* Node : SelectedNodes)
+	for (UObject* Node : GraphEditor->GetSelectedNodes())
 	{
-		UEdGraphNode* GraphNode = Cast<UEdGraphNode>(Node);
-		if (GraphNode) { SelectedGraphNodes.Add(GraphNode); }
+		if (UEdGraphNode* GraphNode = Cast<UEdGraphNode>(Node)) { SelectedGraphNodes.Add(GraphNode); }
 	}
 	return SelectedGraphNodes;
 }
 
-static bool IsNodeUnderRect(const TSharedRef<SGraphNode> InNodeWidget, const FSlateRect& Rect)
+bool IsNodeUnderRect(const TSharedRef<SGraphNode> InNodeWidget, const FSlateRect& Rect)
 {
-	const FVector2D InNodePosition = InNodeWidget->GetPosition();
+	const FVector2D InNodePosition(InNodeWidget->GetPosition2f());
 	const FVector2D InNodeSize = InNodeWidget->GetDesiredSize();
-	const FSlateRect NodeGeometryGraphSpace(
-		InNodePosition.X, InNodePosition.Y, InNodePosition.X + InNodeSize.X, InNodePosition.Y + InNodeSize.Y
-	);
+	const FSlateRect NodeGeometryGraphSpace(FVector2f(InNodePosition), FVector2f(InNodePosition + InNodeSize));
 	return FSlateRect::IsRectangleContained(Rect, NodeGeometryGraphSpace);
 }
+} // namespace
 
 TSet<UEdGraphNode*> FFormatter::GetNodesUnderComment(const UEdGraphNode_Comment* CommentNode) const
 {
@@ -322,15 +413,15 @@ TSet<UEdGraphNode*> FFormatter::GetNodesUnderComment(const UEdGraphNode_Comment*
 		}
 		return Result;
 	}
-	SGraphNode* CommentNodeWidget = GetWidget(CommentNode);
+	const SGraphNode* CommentNodeWidget = GetWidget(CommentNode);
 	if (!CommentNodeWidget) { return Result; }
-	auto CommentSize = CommentNodeWidget->GetDesiredSize();
+	const FVector2D CommentSize = CommentNodeWidget->GetDesiredSize();
 	if (CommentSize.IsZero()) { return TSet<UEdGraphNode*>(); }
 	SGraphPanel* Panel = GetCurrentPanel();
-	FChildren* PanelChildren = Panel->GetAllChildren();
-	int32 NumChildren = PanelChildren->Num();
-	FVector2D CommentNodePosition = CommentNodeWidget->GetPosition();
-	FSlateRect CommentRect = FSlateRect(CommentNodePosition, CommentNodePosition + CommentSize);
+	FChildren* PanelChildren = Panel->GetVisibleChildren();
+	const int32 NumChildren = PanelChildren->Num();
+	const FVector2D CommentNodePosition(CommentNodeWidget->GetPosition2f());
+	const FSlateRect CommentRect = FSlateRect(CommentNodePosition, CommentNodePosition + CommentSize);
 	for (int32 NodeIndex = 0; NodeIndex < NumChildren; ++NodeIndex)
 	{
 		const TSharedRef<SGraphNode> SomeNodeWidget = StaticCastSharedRef<SGraphNode>(PanelChildren->GetChildAt(NodeIndex));
@@ -343,7 +434,9 @@ TSet<UEdGraphNode*> FFormatter::GetNodesUnderComment(const UEdGraphNode_Comment*
 	return Result;
 }
 
-static void AddCommentContentsRecursively(UEdGraphNode_Comment* Comment, TSet<UEdGraphNode*>& Nodes)
+namespace
+{
+void AddCommentContentsRecursively(UEdGraphNode_Comment* Comment, TSet<UEdGraphNode*>& Nodes)
 {
 	if (!Comment) { return; }
 
@@ -356,7 +449,7 @@ static void AddCommentContentsRecursively(UEdGraphNode_Comment* Comment, TSet<UE
 	}
 }
 
-static TSet<UEdGraphNode*> DoSelectionStrategy(UEdGraph* Graph, TSet<UEdGraphNode*> Selected)
+TSet<UEdGraphNode*> DoSelectionStrategy(UEdGraph* Graph, TSet<UEdGraphNode*> Selected)
 {
 	if (Selected.Num() != 0)
 	{
@@ -378,8 +471,13 @@ static TSet<UEdGraphNode*> DoSelectionStrategy(UEdGraph* Graph, TSet<UEdGraphNod
 	}
 	return SelectedGraphNodes;
 }
+} // namespace
 
-void FFormatter::BeginK2Format(const TSet<UEdGraphNode*>& Nodes, const bool bRouteWires)
+void FFormatter::BeginK2Format(
+	const TSet<UEdGraphNode*>& Nodes,
+	const GraphFormatter::K2::EK2WireRouting WireRouting,
+	const GraphFormatter::EFormatLayout Layout
+)
 {
 	CancelPendingFormat();
 	if (!CurrentEditor || !CurrentGraph || !CurrentPanel || !FSlateApplication::IsInitialized()) { return; }
@@ -387,7 +485,8 @@ void FFormatter::BeginK2Format(const TSet<UEdGraphNode*>& Nodes, const bool bRou
 	PendingK2Format = MakeUnique<FPendingK2Format>();
 	PendingK2Format->Editor = StaticCastSharedRef<SGraphEditor>(CurrentEditor->AsShared());
 	PendingK2Format->Graph = CurrentGraph;
-	PendingK2Format->bRouteWires = bRouteWires;
+	PendingK2Format->WireRouting = WireRouting;
+	PendingK2Format->Layout = Layout;
 	PendingK2Format->Scope.Reserve(Nodes.Num());
 	for (UEdGraphNode* Node : Nodes)
 	{
@@ -404,100 +503,170 @@ void FFormatter::BeginK2Format(const TSet<UEdGraphNode*>& Nodes, const bool bRou
 	K2PostTickHandle = FSlateApplication::Get().OnPostTick().AddRaw(this, &FFormatter::HandleK2PostTick);
 }
 
-void FFormatter::HandlePendingGraphChanged(const FEdGraphEditAction& Action)
+void FFormatter::HandlePendingGraphChanged(const FEdGraphEditAction&)
 {
 	if (PendingK2Format) { PendingK2Format->bGraphChanged = true; }
 }
 
-void FFormatter::HandleK2PostTick(float DeltaTime)
+struct FFormatter::FReadyK2Format
 {
-	if (!PendingK2Format)
+	TSharedPtr<SGraphEditor> Editor;
+	UEdGraph* Graph = nullptr;
+	GraphFormatter::K2::FGraphGeometrySnapshot Geometry;
+	TSet<UEdGraphNode*> Scope;
+	GraphFormatter::K2::EK2WireRouting WireRouting = GraphFormatter::K2::EK2WireRouting::Keep;
+	GraphFormatter::EFormatLayout Layout = GraphFormatter::EFormatLayout::FollowStyle;
+};
+
+namespace
+{
+[[nodiscard]]
+bool IsWorseThanAuthored(const GraphFormatter::K2::FK2FormatResult& Result)
+{ return Result.Status == GraphFormatter::K2::EK2FormatStatus::Formatted && Result.ScoresWorseThanAuthored(); }
+
+void LogK2FormatDiagnostics(const GraphFormatter::K2::FK2FormatResult& Result)
+{
+	const bool bWorseThanAuthored = IsWorseThanAuthored(Result);
+	for (const FString& Diagnostic : Result.Diagnostics)
 	{
-		CancelPendingFormat();
+		if (bWorseThanAuthored && Diagnostic.StartsWith(TEXT("Report: ")))
+		{
+			UE_LOG(LogGraphFormatter, Warning, TEXT("%s"), *Diagnostic);
+		}
+		else
+		{
+			UE_LOG(LogGraphFormatter, Log, TEXT("%s"), *Diagnostic);
+		}
+	}
+}
+
+[[nodiscard]]
+SNotificationItem::ECompletionState K2ResultCompletionState(const GraphFormatter::K2::FK2FormatResult& Result)
+{
+	using GraphFormatter::K2::EK2FormatStatus;
+	const bool bCleanNoChange = Result.Status == EK2FormatStatus::NoChanges && !Result.bSafetyRejected;
+	return Result.Status == EK2FormatStatus::Formatted || bCleanNoChange ? SNotificationItem::CS_Success
+																		 : SNotificationItem::CS_Fail;
+}
+
+void ReportK2FormatResult(const GraphFormatter::K2::FK2FormatResult& Result)
+{
+	LogK2FormatDiagnostics(Result);
+	if (IsWorseThanAuthored(Result))
+	{
+		ShowWorseThanAuthoredNotification(Result);
 		return;
 	}
+	if (Result.Message.IsEmpty()) { return; }
+	ShowFormatterNotification(FText::FromString(Result.Message), K2ResultCompletionState(Result));
+}
 
-	const TSharedPtr<SGraphEditor> Editor = PendingK2Format->Editor.Pin();
-	UEdGraph* Graph = PendingK2Format->Graph.Get();
-	if (!Editor || !Graph || PendingK2Format->bGraphChanged || Editor->GetCurrentGraph() != Graph)
+void ReportGeometryUnavailable(const GraphFormatter::K2::FGraphGeometrySnapshot& Geometry)
+{
+	for (const GraphFormatter::K2::FGraphGeometryDiagnostic& Diagnostic : Geometry.Diagnostics)
+	{
+		UE_LOG(LogGraphFormatter, Warning, TEXT("%s"), *Diagnostic.ToString());
+	}
+	ShowFormatterNotification(
+		LOCTEXT("GeometryUnavailable", "Graph Formatter could not obtain reliable node geometry; no nodes were changed."),
+		SNotificationItem::CS_Fail
+	);
+}
+} // namespace
+
+void FFormatter::HandleK2PostTick(float)
+{
+	TOptional<FReadyK2Format> Ready = TakeReadyK2Format();
+	if (!Ready.IsSet()) { return; }
+	TUniquePtr<GraphFormatter::FGraphFormattingStyle::FScopedRuleOverride> LayoutRules;
+	if (const TOptional<FString> Rules = GraphFormatter::LayoutRuleOverride(Ready->Layout))
+	{
+		LayoutRules = MakeUnique<GraphFormatter::FGraphFormattingStyle::FScopedRuleOverride>(Rules.GetValue());
+	}
+	const GraphFormatter::K2::FK2FormatResult Result = GraphFormatter::K2::FK2GraphFormatter::Format(
+		*Ready->Editor, *Ready->Graph, Ready->Geometry, Ready->Scope, Ready->WireRouting
+	);
+	ReportK2FormatResult(Result);
+}
+
+TOptional<FFormatter::FReadyK2Format> FFormatter::TakeReadyK2Format()
+{
+	const TSharedPtr<SGraphEditor> Editor = PendingK2Format ? PendingK2Format->Editor.Pin() : nullptr;
+	UEdGraph* Graph = PendingK2Format ? PendingK2Format->Graph.Get() : nullptr;
+	if (GetPendingFormatState(Editor.Get(), Graph) == EPendingFormatState::Stale)
 	{
 		CancelPendingFormat();
-		return;
+		return {};
 	}
+	SGraphPanel* Panel = TakeEditablePanel(*Editor);
+	if (!Panel) { return {}; }
+	GraphFormatter::K2::FGraphGeometrySnapshot Geometry = GraphFormatter::K2::FGraphGeometrySnapshot::Capture(*Panel);
+	if (Geometry.ShouldRetry() && PendingK2Format->RetryCount++ == 0)
+	{
+		Panel->Update();
+		return {};
+	}
+	if (!Geometry.IsReady())
+	{
+		CancelPendingFormat();
+		ReportGeometryUnavailable(Geometry);
+		return {};
+	}
+	FReadyK2Format Ready{ Editor,
+						  Graph,
+						  MoveTemp(Geometry),
+						  LivePendingScope(*Graph),
+						  PendingK2Format->WireRouting,
+						  PendingK2Format->Layout };
+	CancelPendingFormat();
+	return Ready;
+}
 
+EPendingFormatState FFormatter::GetPendingFormatState(const SGraphEditor* Editor, const UEdGraph* Graph) const
+{
+	const bool bCurrent = PendingK2Format && Editor && Graph && !PendingK2Format->bGraphChanged
+					   && Editor->GetCurrentGraph() == Graph
+					   && GetPendingSelection(*Editor) == EPendingSelection::Unchanged;
+	return bCurrent ? EPendingFormatState::Current : EPendingFormatState::Stale;
+}
+
+EPendingSelection FFormatter::GetPendingSelection(const SGraphEditor& Editor) const
+{
 	TSet<TWeakObjectPtr<UEdGraphNode>> CurrentSelection;
-	for (UEdGraphNode* Node : GetSelectedNodes(Editor.Get()))
+	for (UEdGraphNode* Node : GetSelectedNodes(&Editor))
 	{
 		CurrentSelection.Add(Node);
 	}
-	if (CurrentSelection.Num() != PendingK2Format->ExplicitSelection.Num()
-		|| !CurrentSelection.Includes(PendingK2Format->ExplicitSelection))
-	{
-		CancelPendingFormat();
-		return;
-	}
+	const bool bUnchanged = CurrentSelection.Num() == PendingK2Format->ExplicitSelection.Num()
+						 && CurrentSelection.Includes(PendingK2Format->ExplicitSelection);
+	return bUnchanged ? EPendingSelection::Unchanged : EPendingSelection::Changed;
+}
 
-	SGraphPanel* Panel = Editor->GetGraphPanel();
+SGraphPanel* FFormatter::TakeEditablePanel(const SGraphEditor& Editor)
+{
+	SGraphPanel* Panel = Editor.GetGraphPanel();
 	if (!Panel)
 	{
 		CancelPendingFormat();
-		return;
+		return nullptr;
 	}
 	if (!Panel->IsGraphEditable())
 	{
 		CancelPendingFormat();
 		ReportReadOnlyGraph();
-		return;
+		return nullptr;
 	}
+	return Panel;
+}
 
-	GraphFormatter::K2::FGraphGeometrySnapshot Geometry = GraphFormatter::K2::FGraphGeometrySnapshot::Capture(*Panel);
-	if (Geometry.ShouldRetry() && PendingK2Format->RetryCount++ == 0)
-	{
-		Panel->Update();
-		return;
-	}
-	if (!Geometry.IsReady())
-	{
-		for (const GraphFormatter::K2::FGraphGeometryDiagnostic& Diagnostic : Geometry.Diagnostics)
-		{
-			UE_LOG(LogGraphFormatter, Warning, TEXT("%s"), *Diagnostic.ToString());
-		}
-		const bool bShowNotification = GetDefault<UFormatterSettings>()->bShowLayoutNotifications;
-		CancelPendingFormat();
-		if (bShowNotification)
-		{
-			ShowFormatterNotification(
-				LOCTEXT("GeometryUnavailable", "Graph Formatter could not obtain reliable node geometry; no nodes were changed."),
-				SNotificationItem::CS_Fail
-			);
-		}
-		return;
-	}
-
+TSet<UEdGraphNode*> FFormatter::LivePendingScope(const UEdGraph& Graph) const
+{
 	TSet<UEdGraphNode*> Scope;
 	for (const TWeakObjectPtr<UEdGraphNode>& WeakNode : PendingK2Format->Scope)
 	{
-		if (UEdGraphNode* Node = WeakNode.Get(); Node && Node->GetGraph() == Graph) { Scope.Add(Node); }
+		if (UEdGraphNode* Node = WeakNode.Get(); Node && Node->GetGraph() == &Graph) { Scope.Add(Node); }
 	}
-	const bool bRouteWires = PendingK2Format->bRouteWires;
-	CancelPendingFormat();
-
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
-	const GraphFormatter::K2::FK2FormatResult Result =
-		GraphFormatter::K2::FK2GraphFormatter::Format(*Editor, *Graph, Geometry, Scope, bRouteWires, Settings);
-	for (const FString& Diagnostic : Result.Diagnostics)
-	{
-		UE_LOG(LogGraphFormatter, Log, TEXT("%s"), *Diagnostic);
-	}
-	if (Settings.bShowLayoutNotifications && !Result.Message.IsEmpty())
-	{
-		const SNotificationItem::ECompletionState State =
-			Result.Status == GraphFormatter::K2::EK2FormatStatus::Formatted
-					|| (Result.Status == GraphFormatter::K2::EK2FormatStatus::NoChanges && !Result.bSafetyRejected)
-				? SNotificationItem::CS_Success
-				: SNotificationItem::CS_Fail;
-		ShowFormatterNotification(FText::FromString(Result.Message), State);
-	}
+	return Scope;
 }
 
 void FFormatter::CancelPendingFormat()
@@ -519,171 +688,256 @@ void FFormatter::CancelPendingFormat()
 	PendingK2Format.Reset();
 }
 
-void FFormatter::Format(const bool bRouteWires, const bool bAllowDeferredK2)
+namespace
 {
-	if (!PreCommand()) { return; }
-	auto SelectedNodes = GetSelectedNodes(CurrentEditor);
-	SelectedNodes = DoSelectionStrategy(CurrentGraph, SelectedNodes);
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
-	const GraphFormatter::FGraphFormattingStyle Style =
-		GraphFormatter::FGraphFormattingStyle::LoadForGraph(Settings, *CurrentGraph);
-	if (Style.bDisableFormat)
+[[nodiscard]]
+EFormatterLayoutDirection LayoutDirectionOf(const FFormatter& Formatter)
+{ return Formatter.IsVerticalLayout ? EFormatterLayoutDirection::Vertical : EFormatterLayoutDirection::Horizontal; }
+
+[[nodiscard]]
+FFormatterLayoutSettings MakeGenericLayoutSettings(const GraphFormatter::FGraphFormattingStyle& Style)
+{
+	FFormatterLayoutSettings Settings;
+	Settings.PositioningAlgorithm = Style.GenericAlgorithm;
+	Settings.CommentBorder = Style.GenericCommentPadding;
+	Settings.HorizontalSpacing = Style.GenericLayerGap;
+	Settings.VerticalSpacing = Style.GenericNodeGap;
+	Settings.bEnableBlueprintParameterGroup = Style.bGenericGroupBlueprintInputs;
+	Settings.SpacingFactorOfGroup = FVector2D(Style.GenericInputGroupSpacingScale);
+	Settings.MaxOrderingIterations = Style.GenericCrossingReductionSweeps;
+	return Settings;
+}
+
+[[nodiscard]]
+bool CompareBehaviorTreeNodes(const FFormatterNode& A, const FFormatterNode& B)
+{
+	const FVector2D APosition = A.GetPosition();
+	const FVector2D BPosition = B.GetPosition();
+	if (!FMath::IsNearlyEqual(APosition.X, BPosition.X)) { return APosition.X < BPosition.X; }
+	if (!FMath::IsNearlyEqual(APosition.Y, BPosition.Y)) { return APosition.Y < BPosition.Y; }
+	return A.Guid < B.Guid;
+}
+
+[[nodiscard]]
+bool HasLayoutBoundsChanged(const UEdGraphNode& Node, const FBox2D& Rect)
+{
+	const bool bMoved = Node.NodePosX != FMath::RoundToInt(Rect.Min.X) || Node.NodePosY != FMath::RoundToInt(Rect.Min.Y);
+	const bool bResized = Node.IsA(UEdGraphNode_Comment::StaticClass())
+					   && !FVector2D(Node.NodeWidth, Node.NodeHeight).Equals(Rect.GetSize(), 0.5);
+	return bMoved || bResized;
+}
+
+[[nodiscard]]
+TArray<TPair<UEdGraphNode*, FBox2D>> ChangedLayoutBounds(const TMap<void*, FBox2D>& BoundMap)
+{
+	TArray<TPair<UEdGraphNode*, FBox2D>> Changes;
+	for (const TPair<void*, FBox2D>& Bound : BoundMap)
 	{
-		UE_LOG(LogGraphFormatter, Log, TEXT("Formatting is disabled for this asset by %s."), *Style.SourcePath);
-		if (Settings.bShowLayoutNotifications)
+		UEdGraphNode* Node = static_cast<UEdGraphNode*>(Bound.Key);
+		if (Node && HasLayoutBoundsChanged(*Node, Bound.Value)) { Changes.Emplace(Node, Bound.Value); }
+	}
+	return Changes;
+}
+
+void ApplyLayoutBounds(UEdGraph& Graph, const TConstArrayView<TPair<UEdGraphNode*, FBox2D>> Changes)
+{
+	Graph.Modify();
+	for (const TPair<UEdGraphNode*, FBox2D>& Change : Changes)
+	{
+		UEdGraphNode* Node = Change.Key;
+		const FBox2D& Rect = Change.Value;
+		Node->Modify();
+		Node->NodePosX = FMath::RoundToInt(Rect.Min.X);
+		Node->NodePosY = FMath::RoundToInt(Rect.Min.Y);
+		if (UEdGraphNode_Comment* CommentNode = Cast<UEdGraphNode_Comment>(Node))
 		{
-			ShowFormatterNotification(
-				FText::Format(
-					LOCTEXT("FormattingDisabled", "Formatting is disabled for this asset by {0}."),
-					FText::FromString(Style.SourcePath)
-				),
-				SNotificationItem::CS_None
-			);
+			CommentNode->SetBounds(FSlateRect(Rect.Min, Rect.Max));
 		}
-		PostCommand();
+	}
+}
+
+void NotifyGraphEdited(UEdGraph& Graph)
+{
+	if (UBlueprint* Blueprint = FBlueprintEditorUtils::FindBlueprintForGraph(&Graph))
+	{
+		FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	}
+	else
+	{
+		Graph.MarkPackageDirty();
+	}
+	Graph.NotifyGraphChanged();
+}
+} // namespace
+
+void FFormatter::Format(const GraphFormatter::FFormatChoice Choice)
+{
+	const TOptional<GraphFormatter::FGraphFormattingStyle> Style = PreCommand();
+	if (!Style.IsSet()) { return; }
+	FormatCurrentGraph(*Style, Choice);
+	PostCommand();
+}
+
+void FFormatter::FormatCurrentGraph(const GraphFormatter::FGraphFormattingStyle& Style, const GraphFormatter::FFormatChoice Choice)
+{
+	const TSet<UEdGraphNode*> Nodes = DoSelectionStrategy(CurrentGraph, GetSelectedNodes(CurrentEditor));
+	if (GateDisabledFormatting(Style) == EFormatGate::Stop) { return; }
+	if (GraphFormatter::K2::FK2GraphFormatter::CanFormat(*CurrentGraph, Nodes))
+	{
+		BeginK2Format(Nodes, GraphFormatter::ResolveWireRouting(Choice.Wires, Style), Choice.Layout);
 		return;
 	}
-	const bool bEffectiveRouteWires = bRouteWires || Style.bRouteWiresOnFormat;
-	if (bAllowDeferredK2 && Settings.bEnableK2Formatter
-		&& GraphFormatter::K2::FK2GraphFormatter::CanFormat(*CurrentGraph, SelectedNodes))
+	FormatGenericGraph(Nodes, Style, Choice);
+}
+
+void FFormatter::FormatGenericGraph(
+	const TSet<UEdGraphNode*>& Nodes, const GraphFormatter::FGraphFormattingStyle& Style, const GraphFormatter::FFormatChoice Choice
+)
+{
+	if (Choice.Layout == GraphFormatter::EFormatLayout::Tidy)
 	{
-		BeginK2Format(SelectedNodes, bEffectiveRouteWires);
-		PostCommand();
+		UE_LOG(LogGraphFormatter, Warning, TEXT("Tidy needs a Blueprint graph; no nodes were moved."));
 		return;
 	}
-	auto Graph = UEGraphAdapter::Build(SelectedNodes, IsVerticalLayout);
-	if (IsBehaviorTree)
-	{
-		Graph->NodeComparer = [](const FFormatterNode& A, const FFormatterNode& B)
-		{
-			const FVector2D APosition = A.GetPosition();
-			const FVector2D BPosition = B.GetPosition();
-			if (!FMath::IsNearlyEqual(APosition.X, BPosition.X)) { return APosition.X < BPosition.X; }
-			if (!FMath::IsNearlyEqual(APosition.Y, BPosition.Y)) { return APosition.Y < BPosition.Y; }
-			return A.Guid < B.Guid;
-		};
-	}
-	Graph->Format();
-	auto BoundMap = Graph->GetBoundMap();
-	delete Graph;
-	TArray<TPair<UEdGraphNode*, FBox2D>> ChangedNodes;
-	for (auto [Node, Rect] : BoundMap)
-	{
-		UEdGraphNode* UEdNode = static_cast<UEdGraphNode*>(Node);
-		if (!UEdNode) { continue; }
-		const FVector2D RectMinimum = Rect.Min;
-		const bool bPositionChanged = UEdNode->NodePosX != FMath::RoundToInt(RectMinimum.X)
-								   || UEdNode->NodePosY != FMath::RoundToInt(RectMinimum.Y);
-		bool bBoundsChanged = false;
-		if (UEdNode->IsA(UEdGraphNode_Comment::StaticClass()))
-		{
-			const FVector2D CurrentSize(UEdNode->NodeWidth, UEdNode->NodeHeight);
-			bBoundsChanged = !CurrentSize.Equals(Rect.GetSize(), 0.5);
-		}
-		if (bPositionChanged || bBoundsChanged) { ChangedNodes.Emplace(UEdNode, Rect); }
-	}
-	if (!ChangedNodes.IsEmpty())
-	{
-		const FScopedTransaction Transaction(FFormatterCommands::Get().FormatGraph->GetLabel());
-		CurrentGraph->Modify();
-		for (const TPair<UEdGraphNode*, FBox2D>& Change : ChangedNodes)
-		{
-			UEdGraphNode* Node = Change.Key;
-			const FBox2D& Rect = Change.Value;
-			Node->Modify();
-			const FVector2D RectMinimum = Rect.Min;
-			const FVector2D RectMaximum = Rect.Max;
-			Node->NodePosX = FMath::RoundToInt(RectMinimum.X);
-			Node->NodePosY = FMath::RoundToInt(RectMinimum.Y);
-			if (UEdGraphNode_Comment* CommentNode = Cast<UEdGraphNode_Comment>(Node))
-			{
-				CommentNode->SetBounds(FSlateRect(RectMinimum, RectMaximum));
-			}
-		}
-		if (UBlueprint* Blueprint = FBlueprintEditorUtils::FindBlueprintForGraph(CurrentGraph))
-		{
-			FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
-		}
-		CurrentGraph->NotifyGraphChanged();
-	}
-	if (bEffectiveRouteWires)
+	if (GateInvalidStyle(Style) == EFormatGate::Stop) { return; }
+	if (FormatWithGenericLayout(Nodes, MakeGenericLayoutSettings(Style)) == EFormatGate::Stop) { return; }
+	if (Choice.Wires == GraphFormatter::EFormatWires::Route)
 	{
 		UE_LOG(LogGraphFormatter, Warning, TEXT("Wire routing is available only through the semantic K2 formatter."));
 	}
-	PostCommand();
+}
+
+EFormatGate FFormatter::FormatWithGenericLayout(const TSet<UEdGraphNode*>& Nodes, const FFormatterLayoutSettings& Settings)
+{
+	const TArray<TPair<UEdGraphNode*, FBox2D>> Changes = ComputeGenericLayout(Nodes, Settings);
+	if (Changes.IsEmpty()) { return EFormatGate::Proceed; }
+	const FScopedTransaction Transaction(FFormatterCommands::Get().FormatGraph->GetLabel());
+	if (GateUndoUnavailable(Transaction) == EFormatGate::Stop) { return EFormatGate::Stop; }
+	ApplyLayoutBounds(*CurrentGraph, Changes);
+	NotifyGraphEdited(*CurrentGraph);
+	return EFormatGate::Proceed;
+}
+
+TArray<TPair<UEdGraphNode*, FBox2D>> FFormatter::ComputeGenericLayout(
+	const TSet<UEdGraphNode*>& Nodes, const FFormatterLayoutSettings& Settings
+) const
+{
+	const FFormatterGraphConfig Config{ LayoutDirectionOf(*this), EFormatterGraphKind::Ordinary, Settings };
+	const TUniquePtr<FFormatterGraph> Graph(UEGraphAdapter::Build(Nodes, Config));
+	if (IsBehaviorTree) { Graph->NodeComparer = &CompareBehaviorTreeNodes; }
+	Graph->Format();
+	return ChangedLayoutBounds(Graph->GetBoundMap());
+}
+
+namespace
+{
+struct FFlowAxis
+{
+	EFormatterLayoutDirection Direction = EFormatterLayoutDirection::Horizontal;
+
+	[[nodiscard]]
+	bool IsVertical() const
+	{ return Direction == EFormatterLayoutDirection::Vertical; }
+
+	[[nodiscard]]
+	FVector Forward() const
+	{ return IsVertical() ? FVector(0, 1, 0) : FVector(1, 0, 0); }
+
+	[[nodiscard]]
+	FVector Backward() const
+	{ return IsVertical() ? FVector(0, -1, 0) : FVector(-1, 0, 0); }
+
+	[[nodiscard]]
+	FVector FarEdge(const FSlateRect& Bound) const
+	{ return IsVertical() ? FVector(0, Bound.Bottom, 0) : FVector(Bound.Right, 0, 0); }
+
+	[[nodiscard]]
+	FVector NearEdge(const FSlateRect& Bound) const
+	{ return IsVertical() ? FVector(0, Bound.Top, 0) : FVector(Bound.Left, 0, 0); }
+};
+
+[[nodiscard]]
+FVector2D ProjectAlongRay(const FVector2D& Origin, const FVector& Direction, const FVector& Target)
+{
+	const FRay Ray(FVector(Origin.X, Origin.Y, 0), Direction, true);
+	return FVector2D(Ray.PointAt(Ray.GetParameter(Target)));
+}
+
+struct FPlaceBlockMove
+{
+	GraphFormatter::FPlaceBlockSides Sides;
+	TSet<UEdGraphNode*> Moved;
+};
+
+[[nodiscard]]
+TOptional<FPlaceBlockMove> PlanPlaceBlockMove(
+	const FFormatter& Formatter, const TSet<UEdGraphNode*>& Selected, const EFormatterPinDirection Side
+)
+{
+	const TOptional<FVector2D> LinkedCenter = UEGraphAdapter::GetNodesConnectCenter(Selected, Side);
+	if (!LinkedCenter.IsSet()) { return {}; }
+	const TSet<UEdGraphNode*> Linked = UEGraphAdapter::GetNodesConnected(Selected, Side);
+	const FVector2D SelectedCenter =
+		UEGraphAdapter::GetNodesConnectCenter(Selected, Side, EFormatterConnectCenterSide::SelectedPins).Get(*LinkedCenter);
+	const bool bLinkedUpstream = Side == EFormatterPinDirection::In;
+	FPlaceBlockMove Move;
+	Move.Sides.UpstreamCenter = bLinkedUpstream ? *LinkedCenter : SelectedCenter;
+	Move.Sides.UpstreamBound = Formatter.GetNodesBound(bLinkedUpstream ? Linked : Selected);
+	Move.Sides.DownstreamCenter = bLinkedUpstream ? SelectedCenter : *LinkedCenter;
+	Move.Sides.DownstreamBound = Formatter.GetNodesBound(bLinkedUpstream ? Selected : Linked);
+	Move.Moved = bLinkedUpstream ? Selected : Linked;
+	return Move;
+}
+
+[[nodiscard]]
+ENodesMoved PlaceBlockAlong(
+	const FFormatter& Formatter,
+	const TSet<UEdGraphNode*>& Selected,
+	const EFormatterPinDirection Side,
+	const FFormatterLayoutSettings& Settings
+)
+{
+	const TOptional<FPlaceBlockMove> Move = PlanPlaceBlockMove(Formatter, Selected, Side);
+	if (!Move.IsSet()) { return ENodesMoved::None; }
+	const FVector2D Offset = GraphFormatter::ComputePlaceBlockOffset(Move->Sides, LayoutDirectionOf(Formatter), Settings);
+	return Formatter.Translate(Move->Moved, Offset);
+}
+} // namespace
+
+FVector2D GraphFormatter::ComputePlaceBlockOffset(
+	const FPlaceBlockSides& Sides, const EFormatterLayoutDirection Direction, const FFormatterLayoutSettings& Settings
+)
+{
+	const FFlowAxis Axis{ Direction };
+	const FVector2D To = ProjectAlongRay(Sides.UpstreamCenter, Axis.Forward(), Axis.FarEdge(Sides.UpstreamBound))
+					   + Settings.LayerGap(Direction, EFormatterGraphKind::Ordinary);
+	const FVector2D From = ProjectAlongRay(Sides.DownstreamCenter, Axis.Backward(), Axis.NearEdge(Sides.DownstreamBound));
+	return To - From;
 }
 
 void FFormatter::PlaceBlock()
 {
-	if (!PreCommand()) { return; }
-	auto SelectedNodes = GetSelectedNodes(CurrentEditor);
-	auto ConnectedNodesLeft = UEGraphAdapter::GetNodesConnected(SelectedNodes, EFormatterPinDirection::In);
-	FVector2D ConnectCenter;
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
+	const TOptional<GraphFormatter::FGraphFormattingStyle> Style = PreCommand();
+	if (!Style.IsSet()) { return; }
+	PlaceSelectedBlock(*Style);
+	PostCommand();
+}
+
+void FFormatter::PlaceSelectedBlock(const GraphFormatter::FGraphFormattingStyle& Style)
+{
+	if (GateDisabledFormatting(Style) == EFormatGate::Stop || GateInvalidStyle(Style) == EFormatGate::Stop) { return; }
+	const FFormatterLayoutSettings Settings = MakeGenericLayoutSettings(Style);
+	const TSet<UEdGraphNode*> Selected = GetSelectedNodes(CurrentEditor);
 	FScopedTransaction Transaction(FFormatterCommands::Get().PlaceBlock->GetLabel());
-	bool bModified = false;
-	if (UEGraphAdapter::GetNodesConnectCenter(SelectedNodes, ConnectCenter, EFormatterPinDirection::In))
-	{
-		auto Center = FVector(ConnectCenter.X, ConnectCenter.Y, 0);
-		auto Direction = IsVerticalLayout ? FVector(0, 1, 0) : FVector(1, 0, 0);
-		auto RightRay = FRay(Center, Direction, true);
-		FSlateRect Bound = GetNodesBound(ConnectedNodesLeft);
-		auto RightBound = IsVerticalLayout ? FVector(0, Bound.Bottom, 0) : FVector(Bound.Right, 0, 0);
-		auto LinkedCenter3D = RightRay.PointAt(RightRay.GetParameter(RightBound));
-		auto LinkedCenterTo =
-			FVector2D(LinkedCenter3D)
-			+ (IsVerticalLayout ? FVector2D(0, Settings.HorizontalSpacing) : FVector2D(Settings.HorizontalSpacing, 0));
-		UEGraphAdapter::GetNodesConnectCenter(SelectedNodes, ConnectCenter, EFormatterPinDirection::In, true);
-		Center = FVector(ConnectCenter.X, ConnectCenter.Y, 0);
-		Direction = IsVerticalLayout ? FVector(0, -1, 0) : FVector(-1, 0, 0);
-		auto LeftRay = FRay(Center, Direction, true);
-		Bound = GetNodesBound(SelectedNodes);
-		auto LeftBound = IsVerticalLayout ? FVector(0, Bound.Top, 0) : FVector(Bound.Left, 0, 0);
-		LinkedCenter3D = LeftRay.PointAt(LeftRay.GetParameter(LeftBound));
-		auto LinkedCenterFrom = FVector2D(LinkedCenter3D);
-		FVector2D Offset = LinkedCenterTo - LinkedCenterFrom;
-		bModified |= Translate(SelectedNodes, Offset);
-	}
-	auto ConnectedNodesRight = UEGraphAdapter::GetNodesConnected(SelectedNodes, EFormatterPinDirection::Out);
-	if (UEGraphAdapter::GetNodesConnectCenter(SelectedNodes, ConnectCenter, EFormatterPinDirection::Out))
-	{
-		auto Center = FVector(ConnectCenter.X, ConnectCenter.Y, 0);
-		auto Direction = IsVerticalLayout ? FVector(0, -1, 0) : FVector(-1, 0, 0);
-		auto LeftRay = FRay(Center, Direction, true);
-		FSlateRect Bound = GetNodesBound(ConnectedNodesRight);
-		auto LeftBound = IsVerticalLayout ? FVector(0, Bound.Top, 0) : FVector(Bound.Left, 0, 0);
-		auto LinkedCenter3D = LeftRay.PointAt(LeftRay.GetParameter(LeftBound));
-		auto LinkedCenterTo =
-			FVector2D(LinkedCenter3D)
-			- (IsVerticalLayout ? FVector2D(0, Settings.HorizontalSpacing) : FVector2D(Settings.HorizontalSpacing, 0));
-		UEGraphAdapter::GetNodesConnectCenter(SelectedNodes, ConnectCenter, EFormatterPinDirection::Out, true);
-		Center = FVector(ConnectCenter.X, ConnectCenter.Y, 0);
-		Direction = IsVerticalLayout ? FVector(0, 1, 0) : FVector(1, 0, 0);
-		auto RightRay = FRay(Center, Direction, true);
-		Bound = GetNodesBound(SelectedNodes);
-		auto RightBound = IsVerticalLayout ? FVector(0, Bound.Bottom, 0) : FVector(Bound.Right, 0, 0);
-		LinkedCenter3D = RightRay.PointAt(RightRay.GetParameter(RightBound));
-		auto LinkedCenterFrom = FVector2D(LinkedCenter3D);
-		FVector2D Offset = LinkedCenterFrom - LinkedCenterTo;
-		bModified |= Translate(ConnectedNodesRight, Offset);
-	}
-	if (bModified)
-	{
-		if (UBlueprint* Blueprint = FBlueprintEditorUtils::FindBlueprintForGraph(CurrentGraph))
-		{
-			FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
-		}
-		else
-		{
-			CurrentGraph->MarkPackageDirty();
-		}
-		CurrentGraph->NotifyGraphChanged();
-	}
-	else
+	if (GateUndoUnavailable(Transaction) == EFormatGate::Stop) { return; }
+	const ENodesMoved SelectionMoved = PlaceBlockAlong(*this, Selected, EFormatterPinDirection::In, Settings);
+	const ENodesMoved ConsumersMoved = PlaceBlockAlong(*this, Selected, EFormatterPinDirection::Out, Settings);
+	if (SelectionMoved == ENodesMoved::None && ConsumersMoved == ENodesMoved::None)
 	{
 		Transaction.Cancel();
+		return;
 	}
-	PostCommand();
+	NotifyGraphEdited(*CurrentGraph);
 }
 
 FFormatter& FFormatter::Instance()

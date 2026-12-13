@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <utility>
 #include <vector>
 #include <map>
@@ -24,6 +25,36 @@ enum class pin_type_t
 {
 	in,
 	out,
+};
+
+enum class link_direction_t : uint8_t
+{
+	incoming,
+	outgoing,
+};
+
+enum class layout_direction_t : uint8_t
+{
+	horizontal,
+	vertical,
+};
+
+enum class sweep_direction_t : uint8_t
+{
+	up,
+	down,
+};
+
+enum class pin_index_update_t : uint8_t
+{
+	skip,
+	recalculate,
+};
+
+enum class cut_side_t : uint8_t
+{
+	tail,
+	head,
 };
 
 struct vector2_t
@@ -92,9 +123,7 @@ struct node_t
 	void* user_ptr = nullptr;
 	int rank{ -1 };
 	float layer_order = -1.0f;
-	// Is the node belongs to the head component?
 	bool belongs_to_head = false;
-	// Is the node belongs to the tail component?
 	bool belongs_to_tail = false;
 	vector2_t position{ 0, 0 };
 	vector2_t size{ 50, 50 };
@@ -105,18 +134,20 @@ struct node_t
 	bool is_descendant_of(node_t* node) const;
 	void set_position(vector2_t p);
 	pin_t* add_pin(pin_type_t type);
-	std::vector<edge_t*> get_edges_linked_to_layer(const std::vector<node_t*>& layer, bool is_in) const;
+	std::vector<edge_t*> get_edges_linked_to_layer(const std::vector<node_t*>& layer, link_direction_t direction) const;
 	bool is_crossing_inner_segment(const std::vector<node_t*>& lower_layer, const std::vector<node_t*>& upper_layer) const;
-	float get_barycenter_in_layer(const std::vector<node_t*>& layer, bool is_in) const;
+	float get_barycenter_in_layer(const std::vector<node_t*>& layer, link_direction_t direction) const;
 	std::set<node_t*> get_direct_connected_nodes(const std::function<bool(edge_t*)>& filter) const;
 	std::set<node_t*> get_out_nodes() const;
 	std::set<node_t*> get_in_nodes() const;
 	node_t* get_median_upper() const;
 	std::vector<node_t*> get_uppers() const;
 	std::vector<node_t*> get_lowers() const;
-	float get_max_weight(bool is_in) const;
-	float get_max_weight_to_node(const node_t* node, bool is_in) const;
-	float get_linked_position_to_node(const node_t* node, bool is_in, bool is_horizontal_dir = true) const;
+	float get_max_weight(link_direction_t direction) const;
+	float get_max_weight_to_node(const node_t* node, link_direction_t direction) const;
+	float get_linked_position_to_node(
+		const node_t* node, link_direction_t direction, layout_direction_t layout = layout_direction_t::horizontal
+	) const;
 	void update_pins_offset();
 	void set_sub_graph(connected_graph_t* g);
 
@@ -141,7 +172,7 @@ struct tree_t
 private:
 	void reset_head_or_tail() const;
 	void split_to_head_tail(edge_t* edge);
-	void mark_head_or_tail(node_t* n, edge_t* cut_edge, bool is_head);
+	void mark_head_or_tail(node_t* n, edge_t* cut_edge, cut_side_t side);
 	static void add_to_weights(const edge_t* edge, int& head_to_tail_weight, int& tail_to_head_weight);
 };
 
@@ -242,7 +273,7 @@ struct connected_graph_t : public graph_t
 
 	void assign_coordinate();
 	std::vector<rect_t> get_layers_bound() const;
-	void sort_layers(std::vector<std::vector<node_t*>>& layer_vec, bool is_down) const;
+	void sort_layers(std::vector<std::vector<node_t*>>& layer_vec, sweep_direction_t direction) const;
 	tree_t feasible_tree() const;
 	std::string generate_test_code();
 
@@ -250,8 +281,7 @@ struct connected_graph_t : public graph_t
 	static std::vector<edge_t*> get_edges_between_two_layers(
 		const std::vector<node_t*>& lower, const std::vector<node_t*>& upper, const node_t* excluded_node = nullptr
 	);
-	static size_t crossing(const std::vector<std::vector<node_t*>>& order, bool calculate_pins_index);
-	static void test();
+	static size_t crossing(const std::vector<std::vector<node_t*>>& order, pin_index_update_t pin_index_update);
 
 private:
 	void init_rank() const;

@@ -12,17 +12,24 @@ class UEdGraphPin;
 
 namespace GraphFormatter::K2
 {
-/**
- * The execution output that continues the straight line (R1, Docs/FORMATTING_STYLES.md). One output
- * linked: that one. Several: the arm that reaches the most nodes, so the arm with extra steps before
- * a merge and the continuing arm of an early exit both win. Ties and Sequence nodes (every output
- * runs) use pin order. Reroute knots are followed, never counted. The other arms keep pin order:
- * an output above the spine pin is drawn above the line, one below it below.
- */
+enum class EArmEnd : uint8
+{
+	Continues,
+	DeadEnd,
+};
+
+struct FSpineArm
+{
+	int32 ReachedNodes{ 0 };
+	EArmEnd End{ EArmEnd::Continues };
+};
+
+[[nodiscard]]
+int32 ChooseFirstNotDeadEndUnlessShortArm(TConstArrayView<FSpineArm> Arms);
+
 [[nodiscard]]
 const UEdGraphPin* FindSpineExecutionOutput(const UEdGraphNode& Node);
 
-/** True for the spine output above, and for the first linked execution input in pin order. */
 [[nodiscard]]
 bool IsSpineExecutionPin(const UEdGraphPin& Pin);
 } // namespace GraphFormatter::K2

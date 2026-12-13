@@ -20,6 +20,9 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
  *
  * Author(s):   Michael Wybrow
+ *
+ * Modified by GraphFormatter contributors on 2026-12-12: added the includes
+ * and forward declarations this header needs to compile on its own.
 */
 
 // @file    debughandler.h
@@ -28,8 +31,12 @@
 #ifndef AVOID_DEBUGHANDLER_H
 #define AVOID_DEBUGHANDLER_H
 
+#include <set>
+#include <vector>
+
 #include "libavoid/assertions.h"
 #include "libavoid/dllexport.h"
+#include "libavoid/geomtypes.h"
 
 // Add -DDEBUGHANDLER to compile in debug handler with optimisations enabled.
 #ifndef NDEBUG
@@ -37,6 +44,9 @@
 #endif
 
 namespace Avoid {
+
+class ConnRef;
+class VertInf;
 
 // @brief You can subclass DebugHandler and register an instance with Router
 //        to recieve debugging information.

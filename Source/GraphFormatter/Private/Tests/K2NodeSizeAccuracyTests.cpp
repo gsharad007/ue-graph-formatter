@@ -34,14 +34,6 @@
 #include "UObject/UObjectGlobals.h"
 #include "Widgets/SWindow.h"
 
-/**
- * Measures whether the node sizes the formatter reads match what the editor draws.
- *
- * Ground truth is each node's Slate geometry captured at 1:1 zoom while the node is fully inside the
- * view. The probe compares it with the sizes captured at zoom-to-fit (what a user pressing Format on
- * a zoomed-out graph gets) and the persisted/fallback sizes headless runs use, then formats copies
- * with each geometry and counts overlaps and wires under nodes against the true sizes.
- */
 namespace GraphFormatter::K2::Tests
 {
 namespace NodeSizeAccuracyPrivate
@@ -112,7 +104,6 @@ struct FLayoutDefects
 	int32 Overlaps = 0;
 	int32 WiresUnderNodes = 0;
 	int32 HiddenOverlaps = 0;
-	/** Row-sharing neighbours closer than one layout cell (128) horizontally. */
 	int32 TightGaps = 0;
 	int32 HiddenTightGaps = 0;
 };
@@ -122,9 +113,8 @@ constexpr double LayoutCell = 128.0;
 class FNodeSizeProbe
 {
 public:
-	FNodeSizeProbe(UBlueprint& InWorking, UEdGraph& InGraph, UFormatterSettings& InSettings, FString InLabel)
+	FNodeSizeProbe(UBlueprint& InWorking, UEdGraph& InGraph, FString InLabel)
 		: Working(&InWorking)
-		, Settings(&InSettings)
 		, Graph(&InGraph)
 		, Label(MoveTemp(InLabel))
 	{
@@ -224,16 +214,16 @@ private:
 		}
 		const double StepX = ViewWidth - ViewMargin * 2.0 - 640.0;
 		const double StepY = ViewHeight - ViewMargin * 2.0 - 320.0;
-		for (double Y = Bounds.Min.Y - ViewMargin * 2.0; Y < Bounds.Max.Y; Y += StepY)
+		const FVector2D First(Bounds.Min.X - ViewMargin * 2.0, Bounds.Min.Y - ViewMargin * 2.0);
+		for (int32 Row = 0; First.Y + StepY * Row < Bounds.Max.Y; ++Row)
 		{
-			for (double X = Bounds.Min.X - ViewMargin * 2.0; X < Bounds.Max.X; X += StepX)
+			for (int32 Column = 0; First.X + StepX * Column < Bounds.Max.X; ++Column)
 			{
-				Views.Add(FVector2D(X, Y));
+				Views.Add(FVector2D(First.X + StepX * Column, First.Y + StepY * Row));
 			}
 		}
 	}
 
-	/** The panel's own widget geometry: what the editor actually draws, independent of Capture. */
 	[[nodiscard]]
 	TMap<const UEdGraphNode*, FVector2D> ReadRenderedSizes(const SGraphPanel& Panel) const
 	{
@@ -428,12 +418,13 @@ private:
 		Remapped.Status = EGraphGeometrySnapshotStatus::Ready;
 		if (Geometry != nullptr) { Remapped = Geometry->RemapToGraph(*Graph, *Copy); }
 		const FLayoutDefects Before = MeasureAgainstTruth(*Copy, Geometry);
-		const FK2FormatResult Result = FK2GraphFormatter::Format(*Copy, Remapped, ScopeOf(*Copy), false, *Settings);
+		const FK2FormatResult Result = FK2GraphFormatter::Format(*Copy, Remapped, ScopeOf(*Copy), EK2WireRouting::Keep);
 		const FLayoutDefects After = MeasureAgainstTruth(*Copy, Geometry);
 		FGraphGeometrySnapshot SecondGeometry;
 		SecondGeometry.Status = EGraphGeometrySnapshotStatus::Ready;
 		if (Geometry != nullptr) { SecondGeometry = Geometry->RemapToGraph(*Graph, *Copy); }
-		const FK2FormatResult Second = FK2GraphFormatter::Format(*Copy, SecondGeometry, ScopeOf(*Copy), false, *Settings);
+		const FK2FormatResult Second =
+			FK2GraphFormatter::Format(*Copy, SecondGeometry, ScopeOf(*Copy), EK2WireRouting::Keep);
 		Test.AddInfo(
 			FString::Printf(
 				TEXT(
@@ -615,10 +606,6 @@ private:
 		FFileHelper::SaveStringToFile(Json, *(Directory / (Label.Replace(TEXT("."), TEXT("_")) + TEXT(".json"))));
 	}
 
-	/**
-	 * A node widget outside any panel reports DefaultDetail LOD, so its prepassed desired size is
-	 * the 1:1 size regardless of the user's zoom or whether the node is on screen.
-	 */
 	void MeasureStandaloneWidgets(FAutomationTestBase& Test, TSharedRef<FJsonObject> Report)
 	{
 		StandaloneGeometry = FitGeometry;
@@ -688,7 +675,6 @@ private:
 	}
 
 	TStrongObjectPtr<UBlueprint> Working;
-	TStrongObjectPtr<UFormatterSettings> Settings;
 	TArray<TStrongObjectPtr<UBlueprint>> Copies;
 	UEdGraph* Graph = nullptr;
 	FString Label;
@@ -725,11 +711,8 @@ bool StartProbe(FAutomationTestBase& Test, const TCHAR* AssetPath, const FName G
 	if (!Test.TestNotNull(TEXT("creates a transient copy"), Working)) { return false; }
 	UEdGraph* Graph = FindGraph(*Working, GraphName);
 	if (!Test.TestNotNull(TEXT("finds the probe graph"), Graph)) { return false; }
-	UFormatterSettings* Settings = NewObject<UFormatterSettings>(GetTransientPackage());
-	Settings->bEnableK2Formatter = true;
-	Settings->bUseProjectFormattingStyle = true;
 	const TSharedPtr<FNodeSizeProbe> Probe = MakeShared<FNodeSizeProbe>(
-		*Working, *Graph, *Settings, FString::Printf(TEXT("%s.%s"), *Source->GetName(), *GraphName.ToString())
+		*Working, *Graph, FString::Printf(TEXT("%s.%s"), *Source->GetName(), *GraphName.ToString())
 	);
 	if (!Probe->Open(Test)) { return false; }
 	ADD_LATENT_AUTOMATION_COMMAND(FNodeSizeProbeCommand(Probe, &Test));
@@ -740,7 +723,7 @@ bool StartProbe(FAutomationTestBase& Test, const TCHAR* AssetPath, const FName G
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2NodeSizeAccuracyDuplicateTest,
 	"Project.Unit Tests.GraphFormatter.K2.NodeSizeAccuracy.GivenATransientCopyThenNodesMeasureAsInTheSource",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2NodeSizeAccuracyDuplicateTest::RunTest(const FString& Parameters)
@@ -750,7 +733,7 @@ bool FK2NodeSizeAccuracyDuplicateTest::RunTest(const FString& Parameters)
 		LoadObject<UBlueprint>(nullptr, TEXT("/Game/Player/HeldObject/BPC_ResourceCarrier.BPC_ResourceCarrier"));
 	if (!TestNotNull(TEXT("loads BPC_ResourceCarrier"), Source)) { return false; }
 	UPackage* SourcePackage = Source->GetOutermost();
-	const bool bWasDirty = SourcePackage != nullptr && SourcePackage->IsDirty();
+	const bool bWasDirty = SourcePackage->IsDirty();
 	UEdGraph* SourceGraph = NodeSizeAccuracyPrivate::FindGraph(*Source, TEXT("DetachActor"));
 	if (!TestNotNull(TEXT("finds DetachActor"), SourceGraph)) { return false; }
 	const TStrongObjectPtr<UBlueprint> Copy(DuplicateBlueprintKeepingName(*Source, TEXT("SizeCopy")));
@@ -775,11 +758,13 @@ bool FK2NodeSizeAccuracyDuplicateTest::RunTest(const FString& Parameters)
 			SourceByName.Add(Pair.Key->GetFName(), NodeSizeAccuracyPrivate::BoundsSize(*Pair.Value.Bounds));
 		}
 	}
+	int32 Compared = 0;
 	int32 Different = 0;
 	for (const TPair<const UEdGraphNode*, FGraphNodeGeometrySnapshot>& Pair : CopySizes.Nodes)
 	{
 		const FVector2D* InSource = SourceByName.Find(Pair.Key->GetFName());
 		if (InSource == nullptr || !Pair.Value.Bounds.IsSet()) { continue; }
+		++Compared;
 		const FVector2D InCopy = NodeSizeAccuracyPrivate::BoundsSize(*Pair.Value.Bounds);
 		AddInfo(
 			FString::Printf(
@@ -795,6 +780,11 @@ bool FK2NodeSizeAccuracyDuplicateTest::RunTest(const FString& Parameters)
 		);
 		Different += InSource->Equals(InCopy, 1.0) ? 0 : 1;
 	}
+	TestTrue(
+		*FString::Printf(TEXT("at least one node is measured in both the source and the copy (%d compared)"), Compared),
+		Compared > 0
+	);
+	TestEqual(TEXT("every node measured in the source is also measured in the copy"), Compared, SourceByName.Num());
 	TestEqual(TEXT("given a transient copy when measured then every node has its source size"), Different, 0);
 	TestEqual(TEXT("measuring the source leaves its package dirty state alone"), SourcePackage->IsDirty(), bWasDirty);
 	return true;
@@ -829,4 +819,4 @@ bool FK2NodeSizeAccuracyResourceCarrierTest::RunTest(const FString& Parameters)
 }
 } // namespace GraphFormatter::K2::Tests
 
-#endif // WITH_DEV_AUTOMATION_TESTS
+#endif

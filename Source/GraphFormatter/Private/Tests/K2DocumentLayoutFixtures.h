@@ -10,11 +10,6 @@
 #include "K2/K2LayoutCore.h"
 #include "Math/UnrealMathUtility.h"
 
-/**
- * Synthetic snapshots and geometry queries shared by the document-rule spec and unit tests.
- * Settings mirror what the adapter resolves for the project style: a 128-unit major cell,
- * 16-unit snap, one-cell spacing and clearance, and a four-cell subsection gutter.
- */
 namespace GraphFormatter::K2Layout::DocumentRulesTests
 {
 inline constexpr double Cell = 128.0;
@@ -58,10 +53,10 @@ inline FLayoutSettings MakeDocumentSettings()
 	Settings.ComponentSpacing = FVector2D{ 4.0 * Cell, 4.0 * Cell };
 	Settings.bOrderSubsectionsByLifecycle = true;
 	Settings.bAlignSubsectionBoundsToCell = true;
-	Settings.bStackInputsFromConsumerTop = true;
-	Settings.BranchSliceGapCells = 4;
+	Settings.bStackInputsBelowReader = true;
+	Settings.BranchPathGapCells = 4;
 	Settings.bColumnEdgeRouteWaypoints = true;
-	Settings.bShiftSubsectionsForDataFlow = true;
+	Settings.bEventGroupDataFlowShiftsRight = true;
 	return Settings;
 }
 
@@ -80,7 +75,6 @@ inline FPortSnapshot MakePort(
 	return Port;
 }
 
-/** An event-like root: no execution input, one or more ordered execution outputs. */
 [[nodiscard]]
 inline FNodeSnapshot MakeRoot(
 	const TCHAR* Key,
@@ -106,7 +100,6 @@ inline FNodeSnapshot MakeRoot(
 	return Node;
 }
 
-/** An impure statement: one execution input, ExecOutputs ordered outputs, and DataInputs data pins. */
 [[nodiscard]]
 inline FNodeSnapshot MakeStatement(
 	const TCHAR* Key,
@@ -137,7 +130,6 @@ inline FNodeSnapshot MakeStatement(
 	return Node;
 }
 
-/** A pure provider with one output and DataInputs data pins. */
 [[nodiscard]]
 inline FNodeSnapshot MakeProvider(
 	const TCHAR* Key, const FVector2D AuthoredPosition, const FVector2D Size = FVector2D{ 160.0, 64.0 }, const int32 DataInputs = 0
@@ -159,7 +151,6 @@ inline FNodeSnapshot MakeProvider(
 	return Node;
 }
 
-/** A statement whose "Value" data output, like a function's return value, feeds other nodes. */
 [[nodiscard]]
 inline FNodeSnapshot MakeProducer(
 	const TCHAR* Key,
@@ -241,7 +232,6 @@ inline FBounds UnionBounds(const FGraphSnapshot& Snapshot, const FLayoutPlan& Pl
 	return Result;
 }
 
-/** Complete node bounds of each planned component, in component-index order. */
 [[nodiscard]]
 inline TArray<FBounds> ComponentBounds(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan)
 {
@@ -286,18 +276,10 @@ inline bool IsPureProvider(const FGraphSnapshot& Snapshot, const FString& Key)
 	return Node != nullptr && Node->bIsPure;
 }
 
-/** First grid line at least one microgrid below Bottom, measured from a grid-aligned origin. */
 [[nodiscard]]
 inline double NextGridLineBelow(const double Bottom)
 { return FMath::CeilToDouble((Bottom + Microgrid) / Cell) * Cell; }
 
-/**
- * Every pin-aligned (horizontal) wire whose straight run passes through the interior of an
- * unrelated node. This is the dominant wire-under-node pattern the adapter's physical gate
- * rejects, measured on plan geometry: a straight Kismet wire renders as its straight segment.
- * Input wires from pure providers are exempt, as in the gate: rule 6 stacks inputs below their
- * consumer, so their wires cross nodes by design.
- */
 [[nodiscard]]
 inline TArray<FString> StraightWiresThroughNodes(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan)
 {
@@ -341,7 +323,6 @@ inline TArray<FString> StraightWiresThroughNodes(const FGraphSnapshot& Snapshot,
 	return Hits;
 }
 
-/** Re-runs the plan with its own output as the authored layout, as the adapter's fixed-point loop does. */
 [[nodiscard]]
 inline FGraphSnapshot WithPlanAsAuthored(const FGraphSnapshot& Snapshot, const FLayoutPlan& Plan)
 {
@@ -356,9 +337,6 @@ inline FGraphSnapshot WithPlanAsAuthored(const FGraphSnapshot& Snapshot, const F
 	return Result;
 }
 
-// ---- Scenarios -----------------------------------------------------------------------------
-
-/** R1: BeginPlay -> A -> Branch; Branch.True -> T; Branch.False -> F. */
 [[nodiscard]]
 inline FGraphSnapshot MakeStraightSpineScenario()
 {
@@ -375,7 +353,6 @@ inline FGraphSnapshot MakeStraightSpineScenario()
 	return Snapshot;
 }
 
-/** R2: four one-statement subsections authored in reverse lifecycle order, plus a second custom event. */
 [[nodiscard]]
 inline FGraphSnapshot MakeLifecycleScenario()
 {
@@ -394,10 +371,6 @@ inline FGraphSnapshot MakeLifecycleScenario()
 	return Snapshot;
 }
 
-/**
- * R6: BeginPlay -> Call(Self, ValueA, ValueB). ValueA has its own pure input ValueA2. The widest
- * provider is deliberately not the first, so a shared left edge is observable.
- */
 [[nodiscard]]
 inline FGraphSnapshot MakeInputStackScenario()
 {
@@ -416,10 +389,6 @@ inline FGraphSnapshot MakeInputStackScenario()
 	return Snapshot;
 }
 
-/**
- * R6 row packing: Call (256 wide) reads four 64-wide inputs. Three fit one row a microgrid apart;
- * the fourth does not fit the rest of the row and starts the next grid line.
- */
 [[nodiscard]]
 inline FGraphSnapshot MakeRowPackingScenario()
 {
@@ -436,7 +405,6 @@ inline FGraphSnapshot MakeRowPackingScenario()
 	return Snapshot;
 }
 
-/** R6 slice width: Call's only input is wider than Call, so the next column must clear the input. */
 [[nodiscard]]
 inline FGraphSnapshot MakeWideInputScenario()
 {
@@ -451,7 +419,6 @@ inline FGraphSnapshot MakeWideInputScenario()
 	return Snapshot;
 }
 
-/** R6 shared input: Shared feeds Early's second input and Late's first input. */
 [[nodiscard]]
 inline FGraphSnapshot MakeSharedInputScenario()
 {
@@ -467,11 +434,6 @@ inline FGraphSnapshot MakeSharedInputScenario()
 	return Snapshot;
 }
 
-/**
- * Light feeds only inputs: AReadLate (read by Late) and ZReadEarly (read by Early). The later reader's
- * input has the smaller key, so ownership by key alone would stack Light under Late
- * (BPC_SoftRevealSource, GetComponentByClass).
- */
 [[nodiscard]]
 inline FGraphSnapshot MakeInputOnlySharedScenario()
 {
@@ -491,13 +453,14 @@ inline FGraphSnapshot MakeInputOnlySharedScenario()
 	return Snapshot;
 }
 
-/**
- * Else-if chain (BP_GYM_AnalogicInteraction_Lever_3.OnStopInteraction): B1..B3 continue through
- * `else` (pin 1, the spine: it reaches the most nodes); each `then` (pin 0, above) goes to a short
- * arm S1..S3. The chain BeginPlay, A, B1, B2, B3, End must stay one straight line.
- */
+enum class EElseIfArmMerge : uint8
+{
+	Separate,
+	IntoKnots
+};
+
 [[nodiscard]]
-inline FGraphSnapshot MakeElseIfChainScenario(const bool bArmsMergeIntoKnots = false)
+inline FGraphSnapshot MakeElseIfChainScenario(const EElseIfArmMerge ArmMerge = EElseIfArmMerge::Separate)
 {
 	FGraphSnapshot Snapshot;
 	Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
@@ -539,9 +502,8 @@ inline FGraphSnapshot MakeElseIfChainScenario(const bool bArmsMergeIntoKnots = f
 		Snapshot.Nodes.Add(MakeProvider(*Condition, FVector2D{ 600.0 + 300.0 * Index, 200.0 }));
 		AddData(Snapshot, *Condition, Branches[Index], 0);
 	}
-	if (bArmsMergeIntoKnots)
+	if (ArmMerge == EElseIfArmMerge::IntoKnots)
 	{
-		// Authored exec reroutes reach the core as ordinary one-in, one-out nodes.
 		for (const TCHAR* Knot : { TEXT("K12"), TEXT("K11") })
 		{
 			FNodeSnapshot Node;
@@ -561,11 +523,6 @@ inline FGraphSnapshot MakeElseIfChainScenario(const bool bArmsMergeIntoKnots = f
 	return Snapshot;
 }
 
-/**
- * The exact execution shape of BP_GYM_AnalogicInteraction_Lever_3.OnStopInteraction: Event, Rotate
- * (Target input above), five Branches chained through `else`; S1 and S2 merge into knot K12, K12 and
- * S3 into K11 (dead end), S4 ends, B5 splits into S5 (`then`) and S6 (`else`).
- */
 [[nodiscard]]
 inline FGraphSnapshot MakeLeverChainScenario()
 {
@@ -657,7 +614,6 @@ inline FGraphSnapshot MakeLeverChainScenario()
 	return Snapshot;
 }
 
-/** Mesh is read directly by Late and, through Check, by Early: the earlier indirect reader wins. */
 [[nodiscard]]
 inline FGraphSnapshot MakeIndirectEarlierReaderScenario()
 {
@@ -675,7 +631,6 @@ inline FGraphSnapshot MakeIndirectEarlierReaderScenario()
 	return Snapshot;
 }
 
-/** Marks the data input Port of Node as its Target (`self`) pin. */
 inline void MarkSelfTarget(FNodeSnapshot& Node, const TCHAR* Port)
 {
 	for (FPortSnapshot& Candidate : Node.Ports)
@@ -684,11 +639,6 @@ inline void MarkSelfTarget(FNodeSnapshot& Node, const TCHAR* Port)
 	}
 }
 
-/**
- * Target inputs: BeginPlay -> Call -> Next. GetChild feeds the Target pin (In0) of both Call and
- * Next; Value feeds Call's second input. GetChild reads its own Target from GetComponent and an
- * ordinary input from Index; Value reads its Target from ValueOwner.
- */
 [[nodiscard]]
 inline FGraphSnapshot MakeTargetInputScenario()
 {
@@ -720,10 +670,6 @@ inline FGraphSnapshot MakeTargetInputScenario()
 	return Snapshot;
 }
 
-/**
- * Target input on a lower branch arm: BeginPlay -> Branch; True -> T1 with an ordinary input
- * TInput; False -> F1 whose Target pin reads FTarget. FTarget must clear T1's stack.
- */
 [[nodiscard]]
 inline FGraphSnapshot MakeBranchTargetInputScenario()
 {
@@ -744,9 +690,6 @@ inline FGraphSnapshot MakeBranchTargetInputScenario()
 	return Snapshot;
 }
 
-/** R7: BeginPlay -> Branch. True -> T1 -> T2 where T2 is tall; False -> F1 with a pure input.
- * Without slices, F1 only clears T1 and sits beside the tall T2.
- */
 [[nodiscard]]
 inline FGraphSnapshot MakeBranchSliceScenario()
 {
@@ -765,7 +708,38 @@ inline FGraphSnapshot MakeBranchSliceScenario()
 	return Snapshot;
 }
 
-/** R7 nesting: Sequence.Then0 -> Inner branch (True -> A1, False -> A2); Sequence.Then1 -> B1. */
+enum class ELoopEntry : uint8
+{
+	Included,
+	Omitted
+};
+
+[[nodiscard]]
+inline FGraphSnapshot MakeLoopThenBranchScenario(const ELoopEntry Entry)
+{
+	FGraphSnapshot Snapshot;
+	if (Entry == ELoopEntry::Included)
+	{
+		Snapshot.Nodes.Add(MakeRoot(TEXT("BeginPlay"), EntryPointPriority::BeginPlay, FVector2D{ 0.0, 0.0 }));
+	}
+	Snapshot.Nodes.Add(MakeStatement(TEXT("A"), FVector2D{ 300.0, 0.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("B"), FVector2D{ 600.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("Branch"), FVector2D{ 900.0, 0.0 }, FVector2D{ 176.0, 96.0 }, 2));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("T1"), FVector2D{ 1200.0, 0.0 }, FVector2D{ 224.0, 96.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("T2"), FVector2D{ 1500.0, 0.0 }, FVector2D{ 224.0, 448.0 }));
+	Snapshot.Nodes.Add(MakeStatement(TEXT("F1"), FVector2D{ 1200.0, 300.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
+	Snapshot.Nodes.Add(MakeProvider(TEXT("FInput"), FVector2D{ 1000.0, 300.0 }));
+	if (Entry == ELoopEntry::Included) { AddExec(Snapshot, TEXT("BeginPlay"), 0, TEXT("A")); }
+	AddExec(Snapshot, TEXT("A"), 0, TEXT("B"));
+	AddExec(Snapshot, TEXT("B"), 0, TEXT("Branch"));
+	AddExec(Snapshot, TEXT("B"), 1, TEXT("A"));
+	AddExec(Snapshot, TEXT("Branch"), 0, TEXT("T1"));
+	AddExec(Snapshot, TEXT("T1"), 0, TEXT("T2"));
+	AddExec(Snapshot, TEXT("Branch"), 1, TEXT("F1"));
+	AddData(Snapshot, TEXT("FInput"), TEXT("F1"), 0);
+	return Snapshot;
+}
+
 [[nodiscard]]
 inline FGraphSnapshot MakeNestedSliceScenario()
 {
@@ -784,7 +758,6 @@ inline FGraphSnapshot MakeNestedSliceScenario()
 	return Snapshot;
 }
 
-/** R7 ownership: both branches rejoin at Merge, which must stay in the primary slice. */
 [[nodiscard]]
 inline FGraphSnapshot MakeMergeScenario()
 {
@@ -802,7 +775,6 @@ inline FGraphSnapshot MakeMergeScenario()
 	return Snapshot;
 }
 
-/** R8: Sequence.Then0 -> A -> B -> C and Sequence.Then1 -> C, a long edge spanning A's and B's columns. */
 [[nodiscard]]
 inline FGraphSnapshot MakeLongEdgeScenario()
 {
@@ -820,11 +792,6 @@ inline FGraphSnapshot MakeLongEdgeScenario()
 	return Snapshot;
 }
 
-/**
- * R3 data flow, modelled on a widget create/remove pair: Create (third column of the first
- * subsection) returns a value read by Close in the second subsection, whose value Use reads in
- * the third. With a shared left edge both wires would run backward.
- */
 [[nodiscard]]
 inline FGraphSnapshot MakeCrossSubsectionScenario()
 {
@@ -845,10 +812,6 @@ inline FGraphSnapshot MakeCrossSubsectionScenario()
 	return Snapshot;
 }
 
-/**
- * R3 data loop: each subsection reads in its first column and produces in its second, and
- * First.Give feeds Second.Take while Second.Give feeds First.Take. Both wires cannot run forward.
- */
 [[nodiscard]]
 inline FGraphSnapshot MakeSubsectionLoopScenario()
 {
@@ -868,7 +831,6 @@ inline FGraphSnapshot MakeSubsectionLoopScenario()
 	return Snapshot;
 }
 
-/** R3 data flow upward: BeginPlay's statement reads a value produced on Tick. */
 [[nodiscard]]
 inline FGraphSnapshot MakeUpwardDataScenario()
 {
@@ -885,7 +847,6 @@ inline FGraphSnapshot MakeUpwardDataScenario()
 	return Snapshot;
 }
 
-/** Every rule at once: two subsections, providers, a branch, and a long edge. */
 [[nodiscard]]
 inline FGraphSnapshot MakeKitchenSinkScenario()
 {

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "EdGraph/EdGraphNode.h"
 
 class FConnectedGraph;
 class FFormatterNode;
@@ -28,38 +29,71 @@ enum class EFormatterPinDirection : uint8
 	InOut,
 };
 
+UENUM(BlueprintType)
+enum class EFormatterLayoutDirection : uint8
+{
+	Horizontal UMETA(DisplayName = "Horizontal"),
+	Vertical UMETA(DisplayName = "Vertical"),
+};
+
+enum class EFormatterGraphKind : uint8
+{
+	Ordinary,
+	ParameterGroup,
+};
+
+struct FFormatterLayoutSettings
+{
+	int32 HorizontalSpacing = 100;
+	int32 VerticalSpacing = 80;
+	FVector2D SpacingFactorOfGroup = FVector2D(0.314);
+	int32 MaxOrderingIterations = 10;
+	EGraphFormatterPositioningAlgorithm PositioningAlgorithm =
+		EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodMedian;
+	int32 CommentBorder = 45;
+	bool bEnableBlueprintParameterGroup = true;
+
+	[[nodiscard]]
+	FVector2D LayerGap(EFormatterLayoutDirection Direction, EFormatterGraphKind GraphKind) const;
+};
+
+struct FFormatterGraphConfig
+{
+	EFormatterLayoutDirection LayoutDirection = EFormatterLayoutDirection::Horizontal;
+	EFormatterGraphKind GraphKind = EFormatterGraphKind::Ordinary;
+	FFormatterLayoutSettings Settings;
+
+	[[nodiscard]]
+	FFormatterGraphConfig WithKind(EFormatterGraphKind InGraphKind) const;
+};
+
+enum class EFormatterNodeOwnership : uint8
+{
+	Owned,
+	Released,
+};
+
 class FFormatterPin
 {
 public:
-	// Guid for this Pin, used to mapping different instances to one instance
-	// For example, in a duplicated graph, needs to know the original pin
 	FGuid Guid;
 
-	// User-defined pointer used as a mapping key from a child graph pin to the original graph pin
 	void* OriginalPin{ nullptr };
 
 	EFormatterPinDirection Direction{ EFormatterPinDirection::In };
 
-	// Owner of the pin
 	FFormatterNode* OwningNode{ nullptr };
 
-	// Position relate to Owner
 	FVector2D NodeOffset;
 
-	// When the "Owner" is assigned to a certain layer, this pin's index within that layer
-	// Can be used to detect intersections
 	int32 IndexInLayer{ -1 };
 };
 
-// An edge is defined here as belonging to a specific node,
-// meaning the connection between two nodes, with each edge storing information about the connection between the two nodes
 class FFormatterEdge
 {
 public:
-	// The owner's pin the edge linked to, it can be either an "In" or "Out" direction
 	FFormatterPin* From;
 
-	// Indicates which pin this edge is connected to, it can be either an "In" or "Out" direction
 	FFormatterPin* To;
 	float Weight = 1;
 	bool IsCrossing(const FFormatterEdge* Edge) const;
@@ -80,38 +114,26 @@ public:
 	static void CalculatePinsIndex(const TArray<TArray<FFormatterNode*>>& Order);
 	static int32 CalculateCrossing(const TArray<TArray<FFormatterNode*>>& Order);
 
-	// Guid for this node, used to mapping different instances to one instance
-	// For example, in a duplicated graph, needs to know the original pin
 	FGuid Guid;
 
-	// Custom pointer for user-defined nodes tracking
 	void* OriginalNode = nullptr;
 
-	// Indicating whether this node is a subgraph
 	FFormatterGraph* SubGraph = nullptr;
 
-	// Representing the size of the node or the bounding box size of a subgraph
 	FVector2D Size;
 
-	// Edges with an "In" direction "From" pin
 	TArray<FFormatterEdge*> InEdges;
 
-	// Edges with an "Out" direction "From" pin
 	TArray<FFormatterEdge*> OutEdges;
 
-	// All pins with an "In" direction
 	TArray<FFormatterPin*> InPins;
 
-	// All pins with an "Out" direction
 	TArray<FFormatterPin*> OutPins;
 
-	// Path depth used in the longest path layering algorithm
 	int32 PathDepth;
 
-	// Stable spatial index assigned whenever this node is placed in a layer.
 	int32 IndexInLayer{ -1 };
 
-	// Positioning priority used in priority positioning algorithm
 	int32 PositioningPriority;
 
 	FFormatterNode(const FFormatterNode& Other);
@@ -137,7 +159,11 @@ public:
 	int32 GetOutputPinIndex(FFormatterPin* OutputPin) const;
 	TArray<FFormatterEdge*> GetEdgeLinkedToLayer(const TArray<FFormatterNode*>& Layer, EEdGraphPinDirection Direction) const;
 	float CalcBarycenter(const TArray<FFormatterNode*>& Layer, EEdGraphPinDirection Direction) const;
-	float GetLinkedPositionToNode(const FFormatterNode* Node, EEdGraphPinDirection Direction, bool IsHorizontalDirection = true);
+	float GetLinkedPositionToNode(
+		const FFormatterNode* Node,
+		EEdGraphPinDirection Direction,
+		EFormatterLayoutDirection LayoutDirection = EFormatterLayoutDirection::Horizontal
+	);
 	float GetMaxWeight(EEdGraphPinDirection Direction);
 	float GetMaxWeightToNode(const FFormatterNode* Node, EEdGraphPinDirection Direction);
 	int32 CalcPriority(EEdGraphPinDirection Direction) const;
@@ -156,25 +182,15 @@ private:
 class FFormatterGraph
 {
 public:
-	static TArray<FBox2D> CalculateLayersBound(
-		TArray<TArray<FFormatterNode*>>& InLayeredNodes, bool IsHorizontalDirection = true, bool IsParameterGroup = false
-	);
-	inline static int32 HorizontalSpacing = 100;
-	inline static int32 VerticalSpacing = 80;
-	inline static FVector2D SpacingFactorOfGroup = FVector2D(0.314);
-	// Retained for settings and API compatibility. A topology rank is no longer
-	// split into artificial ranks merely to satisfy this visual width hint.
-	inline static int32 MaxLayerNodes = 5;
-	inline static int32 MaxOrderingIterations = 10;
-	inline static EGraphFormatterPositioningAlgorithm PositioningAlgorithm =
-		EGraphFormatterPositioningAlgorithm::EFastAndSimpleMethodMedian;
+	[[nodiscard]]
+	static TArray<FBox2D> CalculateLayersBound(const TArray<TArray<FFormatterNode*>>& InLayeredNodes, const FVector2D& LayerGap);
 
 	FFormatterGraph(const FFormatterGraph& Other);
 	virtual ~FFormatterGraph();
-	void DetachAndDestroy();
+	virtual TArray<FFormatterNode*> ReleaseNodes();
 	virtual FFormatterGraph* Clone();
 
-	explicit FFormatterGraph(bool InIsVerticalLayout = false, bool InIsParameterGroup = false);
+	explicit FFormatterGraph(const FFormatterGraphConfig& InConfig);
 
 	void AddNode(FFormatterNode* InNode);
 
@@ -197,10 +213,18 @@ public:
 
 	void SetBorder(float Left, float Top, float Right, float Bottom);
 	FBox2D GetBorder() const;
-	void SetIsParameterGroup(bool InIsParameterGroup);
-	bool GetIsParameterGroup() const;
-	bool GetIsVerticalLayout() const;
-	void SetIsVerticalLayout(bool InIsVerticalLayout);
+	[[nodiscard]]
+	const FFormatterGraphConfig& GetConfig() const
+	{ return Config; }
+	[[nodiscard]]
+	const FFormatterLayoutSettings& GetSettings() const
+	{ return Config.Settings; }
+	[[nodiscard]]
+	EFormatterGraphKind GetGraphKind() const
+	{ return Config.GraphKind; }
+	[[nodiscard]]
+	EFormatterLayoutDirection GetLayoutDirection() const
+	{ return Config.LayoutDirection; }
 	bool (*NodeComparer)(const FFormatterNode& A, const FFormatterNode& B) = nullptr;
 	TMap<void*, FFormatterPin*> OriginalPinsMap;
 	TArray<FFormatterNode*> Nodes;
@@ -212,11 +236,10 @@ protected:
 
 	FBox2D TotalBound = FBox2D(ForceInit);
 	FBox2D Border = { FVector2D(ForceInitToZero), FVector2D(ForceInitToZero) };
-	bool IsParameterGroup = false;
-	bool IsVerticalLayout = false;
 
 private:
-	bool IsNodeDetached = false;
+	FFormatterGraphConfig Config;
+	EFormatterNodeOwnership NodeOwnership = EFormatterNodeOwnership::Owned;
 };
 
 class FDisconnectedGraph : public FFormatterGraph
@@ -224,9 +247,10 @@ class FDisconnectedGraph : public FFormatterGraph
 	TArray<FFormatterGraph*> ConnectedGraphs;
 
 public:
-	explicit FDisconnectedGraph(bool InIsVerticalLayout = false, bool InIsParameterGroup = false);
+	explicit FDisconnectedGraph(const FFormatterGraphConfig& InConfig);
 	void AddGraph(FFormatterGraph* Graph);
 	virtual ~FDisconnectedGraph() override;
+	virtual TArray<FFormatterNode*> ReleaseNodes() override;
 	virtual TMap<void*, FVector2D> GetPinsOffset() override;
 	virtual TArray<FFormatterPin*> GetInputPins() const override;
 	virtual TArray<FFormatterPin*> GetOutputPins() const override;
@@ -239,7 +263,7 @@ public:
 class FConnectedGraph : public FFormatterGraph
 {
 public:
-	FConnectedGraph(bool InIsVerticalLayout = false, bool InIsParameterGroup = false);
+	explicit FConnectedGraph(const FFormatterGraphConfig& InConfig);
 	FConnectedGraph(const FConnectedGraph& Other);
 	virtual FFormatterGraph* Clone() override;
 	void RemoveNode(FFormatterNode* NodeToRemove);

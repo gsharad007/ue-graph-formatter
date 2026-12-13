@@ -6,6 +6,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Templates/ValueOrError.h"
 #include "Widgets/SCompoundWidget.h"
 
 class SGraphEditor;
@@ -44,8 +45,8 @@ private:
 	FReply RevealMapping();
 	FReply ZoomAllToFit();
 	FReply CaptureScreenshots();
-	bool CaptureScreenshotsNow(FString& OutError);
-	bool ApplyCommonView(FString& OutError);
+	TValueOrError<void, FString> CaptureScreenshotsNow();
+	TValueOrError<void, FString> ApplyCommonView();
 	bool IsBallotComplete() const;
 	bool IsCandidateChoice(const FString& Choice) const;
 	bool CanSaveBlindBallot() const;

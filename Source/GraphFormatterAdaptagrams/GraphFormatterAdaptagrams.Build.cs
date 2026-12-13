@@ -1,3 +1,4 @@
+
 // Adaptagrams is isolated in its own dynamically loaded editor-module DLL under LGPL-2.1-or-later.
 
 using UnrealBuildTool;
@@ -7,7 +8,7 @@ public class GraphFormatterAdaptagrams : ModuleRules
 {
 	public GraphFormatterAdaptagrams(ReadOnlyTargetRules Target) : base(Target)
 	{
-		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+		PCHUsage = PCHUsageMode.NoPCHs;
 		IWYUSupport = IWYUSupport.None;
 		CppStandard = CppStandardVersion.Cpp20;
 		bUseUnity = false;

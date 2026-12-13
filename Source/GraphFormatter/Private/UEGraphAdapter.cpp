@@ -1,4 +1,4 @@
-﻿/*---------------------------------------------------------------------------------------------
+/*---------------------------------------------------------------------------------------------
  *  Copyright (c) Howaajin. All rights reserved.
  *  Licensed under the MIT License. See License in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
@@ -6,7 +6,6 @@
 #include "UEGraphAdapter.h"
 
 #include "Formatter.h"
-#include "FormatterSettings.h"
 
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphNode_Comment.h"
@@ -14,14 +13,6 @@
 
 namespace
 {
-bool IsUEGraphGuidBefore(const FGuid& A, const FGuid& B)
-{
-	if (A.A != B.A) { return A.A < B.A; }
-	if (A.B != B.B) { return A.B < B.B; }
-	if (A.C != B.C) { return A.C < B.C; }
-	return A.D < B.D;
-}
-
 FGuid MakeStablePinGuid(const UEdGraphNode& Node, const UEdGraphPin& Pin, const int32 PinOrdinal)
 {
 #if WITH_EDITORONLY_DATA
@@ -42,58 +33,97 @@ FGuid MakeStablePinGuid(const UEdGraphNode& Node, const UEdGraphPin& Pin, const 
 	return Result;
 }
 
-bool IsGraphNodeBefore(const UEdGraphNode& A, const UEdGraphNode& B, bool bVerticalLayout)
+bool IsGraphNodeBefore(const UEdGraphNode& A, const UEdGraphNode& B, EFormatterLayoutDirection LayoutDirection)
 {
-	const int32 APrimary = bVerticalLayout ? A.NodePosX : A.NodePosY;
-	const int32 BPrimary = bVerticalLayout ? B.NodePosX : B.NodePosY;
+	const int32 APrimary = LayoutDirection == EFormatterLayoutDirection::Vertical ? A.NodePosX : A.NodePosY;
+	const int32 BPrimary = LayoutDirection == EFormatterLayoutDirection::Vertical ? B.NodePosX : B.NodePosY;
 	if (APrimary != BPrimary) { return APrimary < BPrimary; }
 
-	const int32 ASecondary = bVerticalLayout ? A.NodePosY : A.NodePosX;
-	const int32 BSecondary = bVerticalLayout ? B.NodePosY : B.NodePosX;
+	const int32 ASecondary = LayoutDirection == EFormatterLayoutDirection::Vertical ? A.NodePosY : A.NodePosX;
+	const int32 BSecondary = LayoutDirection == EFormatterLayoutDirection::Vertical ? B.NodePosY : B.NodePosX;
 	if (ASecondary != BSecondary) { return ASecondary < BSecondary; }
-	if (A.NodeGuid != B.NodeGuid) { return IsUEGraphGuidBefore(A.NodeGuid, B.NodeGuid); }
+	if (A.NodeGuid != B.NodeGuid) { return A.NodeGuid < B.NodeGuid; }
 	return A.GetPathName().Compare(B.GetPathName(), ESearchCase::CaseSensitive) < 0;
 }
 
-bool IsFormatterNodeBefore(const FFormatterNode& A, const FFormatterNode& B, bool bVerticalLayout)
+bool IsFormatterNodeBefore(const FFormatterNode& A, const FFormatterNode& B, EFormatterLayoutDirection LayoutDirection)
 {
 	const FVector2D APosition = A.GetPosition();
 	const FVector2D BPosition = B.GetPosition();
-	const double APrimary = bVerticalLayout ? APosition.X : APosition.Y;
-	const double BPrimary = bVerticalLayout ? BPosition.X : BPosition.Y;
+	const double APrimary = LayoutDirection == EFormatterLayoutDirection::Vertical ? APosition.X : APosition.Y;
+	const double BPrimary = LayoutDirection == EFormatterLayoutDirection::Vertical ? BPosition.X : BPosition.Y;
 	if (APrimary != BPrimary) { return APrimary < BPrimary; }
 
-	const double ASecondary = bVerticalLayout ? APosition.Y : APosition.X;
-	const double BSecondary = bVerticalLayout ? BPosition.Y : BPosition.X;
+	const double ASecondary = LayoutDirection == EFormatterLayoutDirection::Vertical ? APosition.Y : APosition.X;
+	const double BSecondary = LayoutDirection == EFormatterLayoutDirection::Vertical ? BPosition.Y : BPosition.X;
 	if (ASecondary != BSecondary) { return ASecondary < BSecondary; }
-	return IsUEGraphGuidBefore(A.Guid, B.Guid);
+	return A.Guid < B.Guid;
+}
+
+void MarkAdapterComponent(FFormatterNode& Start, const int32 Component, TMap<FFormatterNode*, int32>& ComponentOf)
+{
+	TArray<FFormatterNode*> Stack{ &Start };
+	ComponentOf.Add(&Start, Component);
+	while (!Stack.IsEmpty())
+	{
+		const FFormatterNode* Top = Stack.Pop(EAllowShrinking::No);
+		TArray<FFormatterNode*> Linked = Top->GetSuccessors();
+		Linked.Append(Top->GetPredecessors());
+		for (FFormatterNode* Node : Linked)
+		{
+			if (ComponentOf.Contains(Node)) { continue; }
+			ComponentOf.Add(Node, Component);
+			Stack.Push(Node);
+		}
+	}
+}
+
+[[nodiscard]]
+FConnectedGraph* MakeAdapterComponentGraph(const TArray<FFormatterNode*>& Component, const FFormatterGraphConfig& Config)
+{
+	FConnectedGraph* Graph = new FConnectedGraph(Config);
+	for (FFormatterNode* Node : Component)
+	{
+		Graph->AddNode(Node);
+	}
+	return Graph;
 }
 } // namespace
 
-FFormatterGraph* UEGraphAdapter::Build(TSet<UEdGraphNode*> Nodes, bool InIsVerticalLayout, bool InIsParameterGroup)
+FFormatterGraph* UEGraphAdapter::Build(const TSet<UEdGraphNode*>& Nodes, const FFormatterGraphConfig& Config)
 {
-	auto Graph = new FFormatterGraph(InIsVerticalLayout, InIsParameterGroup);
-	BuildNodesAndEdges(Graph, Graph->Nodes, Graph->OriginalPinsMap, Nodes);
-	auto FoundIsolatedGraphs = FindIsolated(Graph->Nodes);
-	delete Graph;
+	FConnectedGraph* Whole = BuildConnectedGraph(Nodes, Config);
+	const TArray<TArray<FFormatterNode*>> Components = FindComponents(Whole->Nodes);
+	if (Components.Num() <= 1) { return Whole; }
 
-	if (FoundIsolatedGraphs.Num() > 1)
+	Whole->ReleaseNodes();
+	delete Whole;
+	FDisconnectedGraph* DisconnectedGraph = new FDisconnectedGraph(Config);
+	for (const TArray<FFormatterNode*>& Component : Components)
 	{
-		auto DisconnectedGraph = new FDisconnectedGraph(InIsVerticalLayout, InIsParameterGroup);
-		for (const auto& IsolatedNodes : FoundIsolatedGraphs)
-		{
-			auto NewGraph = BuildConnectedGraph(IsolatedNodes, InIsVerticalLayout, InIsParameterGroup);
-			DisconnectedGraph->AddGraph(NewGraph);
-		}
-		return DisconnectedGraph;
+		DisconnectedGraph->AddGraph(MakeAdapterComponentGraph(Component, Config));
 	}
-	else
-	{
-		return BuildConnectedGraph(Nodes, InIsVerticalLayout, InIsParameterGroup);
-	}
+	return DisconnectedGraph;
 }
 
-TArray<UEdGraphNode_Comment*> UEGraphAdapter::GetSortedCommentNodes(TSet<UEdGraphNode*> SelectedNodes)
+TArray<TArray<FFormatterNode*>> UEGraphAdapter::FindComponents(const TArray<FFormatterNode*>& Nodes)
+{
+	TMap<FFormatterNode*, int32> ComponentOf;
+	int32 ComponentCount = 0;
+	for (FFormatterNode* Node : Nodes)
+	{
+		if (!ComponentOf.Contains(Node)) { MarkAdapterComponent(*Node, ComponentCount++, ComponentOf); }
+	}
+	TArray<TArray<FFormatterNode*>> Result;
+	Result.SetNum(ComponentCount);
+	for (FFormatterNode* Node : Nodes)
+	{
+		Result[ComponentOf.FindChecked(Node)].Add(Node);
+	}
+	return Result;
+}
+
+TArray<UEdGraphNode_Comment*> UEGraphAdapter::GetSortedCommentNodes(const TSet<UEdGraphNode*>& SelectedNodes)
 {
 	TArray<UEdGraphNode_Comment*> CommentNodes;
 	for (auto Node : SelectedNodes)
@@ -108,99 +138,100 @@ TArray<UEdGraphNode_Comment*> UEGraphAdapter::GetSortedCommentNodes(TSet<UEdGrap
 		[](const UEdGraphNode_Comment& A, const UEdGraphNode_Comment& B)
 		{
 			if (A.CommentDepth != B.CommentDepth) { return A.CommentDepth < B.CommentDepth; }
-			return IsGraphNodeBefore(A, B, false);
+			return IsGraphNodeBefore(A, B, EFormatterLayoutDirection::Horizontal);
 		}
 	);
 	return CommentNodes;
 }
 
 FFormatterNode* UEGraphAdapter::CollapseCommentNode(
-	UEdGraphNode* CommentNode, TSet<UEdGraphNode*> NodesUnderComment, bool InIsVerticalLayout
+	UEdGraphNode* CommentNode, const TSet<UEdGraphNode*>& NodesUnderComment, const FFormatterGraphConfig& ParentConfig
 )
 {
 	FFormatterNode* Node = FormatterNodeFromUEGraphNode(CommentNode);
 	if (NodesUnderComment.Num() > 0)
 	{
-		auto SubGraph = Build(NodesUnderComment, InIsVerticalLayout);
-		float BorderHeight = FFormatter::Instance().GetCommentNodeTitleHeight(CommentNode);
-		const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
-		SubGraph->SetBorder(
-			Settings.CommentBorder, BorderHeight + Settings.CommentBorder, Settings.CommentBorder, Settings.CommentBorder
-		);
+		FFormatterGraph* SubGraph = Build(NodesUnderComment, ParentConfig.WithKind(EFormatterGraphKind::Ordinary));
+		const float BorderHeight = FFormatter::Instance().GetCommentNodeTitleHeight(CommentNode);
+		const int32 Border = ParentConfig.Settings.CommentBorder;
+		SubGraph->SetBorder(Border, BorderHeight + Border, Border, Border);
 		Node->SetSubGraph(SubGraph);
 	}
 	return Node;
 }
 
-FFormatterNode* UEGraphAdapter::CollapseGroup(UEdGraphNode* MainNode, TSet<UEdGraphNode*> Group, bool InIsVerticalLayout)
+FFormatterNode* UEGraphAdapter::CollapseGroup(
+	UEdGraphNode* MainNode, const TSet<UEdGraphNode*>& Group, const FFormatterGraphConfig& ParentConfig
+)
 {
 	FFormatterNode* Node = new FFormatterNode();
 	Node->Guid = MainNode->NodeGuid;
 	Node->SetPosition(FVector2D(MainNode->NodePosX, MainNode->NodePosY));
 	Node->OriginalNode = MainNode;
-	FConnectedGraph* SubGraph = BuildConnectedGraph(Group, InIsVerticalLayout, true);
+	FConnectedGraph* SubGraph = BuildConnectedGraph(Group, ParentConfig.WithKind(EFormatterGraphKind::ParameterGroup));
 	Node->SetSubGraph(SubGraph);
 	SubGraph->SetBorder(0, 0, 0, 0);
 	return Node;
 }
 
+namespace
+{
+[[nodiscard]]
+bool PinFollowsDirection(const UEdGraphPin& Pin, const EFormatterPinDirection Option)
+{
+	return Option == EFormatterPinDirection::InOut
+		|| (Option == EFormatterPinDirection::In && Pin.Direction == EGPD_Input)
+		|| (Option == EFormatterPinDirection::Out && Pin.Direction == EGPD_Output);
+}
+
+[[nodiscard]]
+TArray<UEdGraphNode*> LinkedNodesAlong(const UEdGraphNode& Node, const EFormatterPinDirection Option)
+{
+	TArray<UEdGraphNode*> Linked;
+	for (const UEdGraphPin* Pin : Node.Pins)
+	{
+		if (Pin == nullptr || !PinFollowsDirection(*Pin, Option)) { continue; }
+		for (const UEdGraphPin* LinkedPin : Pin->LinkedTo)
+		{
+			if (LinkedPin != nullptr) { Linked.Add(LinkedPin->GetOwningNodeUnchecked()); }
+		}
+	}
+	return Linked;
+}
+} // namespace
+
 TSet<UEdGraphNode*> UEGraphAdapter::GetDirectConnected(const TSet<UEdGraphNode*>& SelectedNodes, EFormatterPinDirection Option)
 {
 	TSet<UEdGraphNode*> DirectConnectedNodes;
-	for (auto Node : SelectedNodes)
+	for (const UEdGraphNode* Node : SelectedNodes)
 	{
-		for (auto Pin : Node->Pins)
+		for (UEdGraphNode* LinkedNode : LinkedNodesAlong(*Node, Option))
 		{
-			if (Option == EFormatterPinDirection::In && Pin->Direction == EGPD_Input
-				|| Option == EFormatterPinDirection::Out && Pin->Direction == EGPD_Output
-				|| Option == EFormatterPinDirection::InOut)
-			{
-				for (auto LinkedPin : Pin->LinkedTo)
-				{
-					auto LinkedNode = LinkedPin->GetOwningNodeUnchecked();
-					if (!SelectedNodes.Contains(LinkedNode)) { DirectConnectedNodes.Add(LinkedNode); }
-				}
-			}
+			if (!SelectedNodes.Contains(LinkedNode)) { DirectConnectedNodes.Add(LinkedNode); }
 		}
 	}
 	return DirectConnectedNodes;
 }
 
-static void GetNodesConnectedRecursively(UEdGraphNode* RootNode, const TSet<UEdGraphNode*>& Excluded, TSet<UEdGraphNode*>& OutSet)
-{
-	TSet<UEdGraphNode*> Set;
-	for (auto Pin : RootNode->Pins)
-	{
-		for (auto LinkedToPin : Pin->LinkedTo)
-		{
-			auto LinkedNode = LinkedToPin->GetOwningNodeUnchecked();
-			if (!Excluded.Contains(LinkedNode) && !OutSet.Contains(LinkedNode)) { Set.Add(LinkedNode); }
-		}
-	}
-	if (Set.Num())
-	{
-		OutSet.Append(Set);
-		for (auto Node : Set)
-		{
-			GetNodesConnectedRecursively(Node, Excluded, OutSet);
-		}
-	}
-}
-
 TSet<UEdGraphNode*> UEGraphAdapter::GetNodesConnected(const TSet<UEdGraphNode*>& SelectedNodes, EFormatterPinDirection Option)
 {
-	TSet<UEdGraphNode*> DirectConnectedNodes = GetDirectConnected(SelectedNodes, Option);
-	TSet<UEdGraphNode*> Result;
-	Result.Append(DirectConnectedNodes);
-	for (auto Node : DirectConnectedNodes)
+	TSet<UEdGraphNode*> Result = GetDirectConnected(SelectedNodes, Option);
+	TArray<UEdGraphNode*> Pending = Result.Array();
+	while (!Pending.IsEmpty())
 	{
-		GetNodesConnectedRecursively(Node, SelectedNodes, Result);
+		const UEdGraphNode* Node = Pending.Pop(EAllowShrinking::No);
+		for (UEdGraphNode* LinkedNode : LinkedNodesAlong(*Node, Option))
+		{
+			if (SelectedNodes.Contains(LinkedNode) || Result.Contains(LinkedNode)) { continue; }
+			Result.Add(LinkedNode);
+			Pending.Add(LinkedNode);
+		}
 	}
 	return Result;
 }
 
-bool UEGraphAdapter::GetNodesConnectCenter(
-	const TSet<UEdGraphNode*>& SelectedNodes, FVector2D& OutCenter, EFormatterPinDirection Option, bool bInvert
+TOptional<FVector2D> UEGraphAdapter::GetNodesConnectCenter(
+	const TSet<UEdGraphNode*>& SelectedNodes, EFormatterPinDirection Option, EFormatterConnectCenterSide Side
 )
 {
 	FBox2D Bound(ForceInit);
@@ -218,8 +249,12 @@ bool UEGraphAdapter::GetNodesConnectCenter(
 					auto LinkedNode = LinkedPin->GetOwningNodeUnchecked();
 					if (!SelectedNodes.Contains(LinkedNode))
 					{
-						auto Pos = FFormatter::Instance().GetNodePosition(bInvert ? Node : LinkedNode);
-						auto PinOffset = FFormatter::Instance().GetPinOffset(bInvert ? Pin : LinkedPin);
+						auto Pos = FFormatter::Instance().GetNodePosition(
+							Side == EFormatterConnectCenterSide::SelectedPins ? Node : LinkedNode
+						);
+						auto PinOffset = FFormatter::Instance().GetPinOffset(
+							Side == EFormatterConnectCenterSide::SelectedPins ? Pin : LinkedPin
+						);
 						auto LinkedPos = Pos + PinOffset;
 						FBox2D PosZeroBound = FBox2D(LinkedPos, LinkedPos);
 						Bound = Bound.bIsValid ? Bound + PosZeroBound : PosZeroBound;
@@ -228,19 +263,12 @@ bool UEGraphAdapter::GetNodesConnectCenter(
 			}
 		}
 	}
-	if (Bound.bIsValid)
-	{
-		OutCenter = Bound.GetCenter();
-		return true;
-	}
-	else
-	{
-		return false;
-	}
+	if (!Bound.bIsValid) { return {}; }
+	return Bound.GetCenter();
 }
 
 TSet<UEdGraphNode*> UEGraphAdapter::FindParamGroupForExecNode(
-	UEdGraphNode* Node, const TSet<UEdGraphNode*> Included, const TSet<UEdGraphNode*>& Excluded
+	UEdGraphNode* Node, const TSet<UEdGraphNode*>& Included, const TSet<UEdGraphNode*>& Excluded
 )
 {
 	TSet<UEdGraphNode*> VisitedNodes;
@@ -268,73 +296,65 @@ TSet<UEdGraphNode*> UEGraphAdapter::FindParamGroupForExecNode(
 	return VisitedNodes;
 }
 
-void UEGraphAdapter::BuildNodes(FFormatterGraph* Graph, TSet<UEdGraphNode*> SelectedNodes)
+namespace
+{
+void CollapseSelectedComments(FFormatterGraph& Graph, TSet<UEdGraphNode*>& SelectedNodes)
 {
 	while (true)
 	{
-		TArray<UEdGraphNode_Comment*> SortedCommentNodes = GetSortedCommentNodes(SelectedNodes);
-		if (SortedCommentNodes.Num() != 0)
+		const TArray<UEdGraphNode_Comment*> SortedCommentNodes = UEGraphAdapter::GetSortedCommentNodes(SelectedNodes);
+		if (SortedCommentNodes.IsEmpty()) { return; }
+		const int32 Depth = SortedCommentNodes[0]->CommentDepth;
+		for (UEdGraphNode_Comment* CommentNode : SortedCommentNodes)
 		{
-			// Topmost comment node has smallest negative depth value
-			const int32 Depth = SortedCommentNodes[0]->CommentDepth;
-
-			// Collapse all topmost comment nodes into virtual nodes.
-			for (auto CommentNode : SortedCommentNodes)
-			{
-				if (CommentNode->CommentDepth == Depth)
-				{
-					auto NodesUnderComment =
-						FFormatter::Instance().GetNodesUnderComment(Cast<UEdGraphNode_Comment>(CommentNode));
-					NodesUnderComment = SelectedNodes.Intersect(NodesUnderComment);
-					SelectedNodes = SelectedNodes.Difference(NodesUnderComment);
-					FFormatterNode* CollapsedNode =
-						CollapseCommentNode(CommentNode, NodesUnderComment, FFormatter::Instance().IsVerticalLayout);
-					Graph->AddNode(CollapsedNode);
-					SelectedNodes.Remove(CommentNode);
-				}
-				else
-				{
-					break;
-				}
-			}
-		}
-		else
-		{
-			break;
+			if (CommentNode->CommentDepth != Depth) { break; }
+			const TSet<UEdGraphNode*> NodesUnderComment =
+				SelectedNodes.Intersect(FFormatter::Instance().GetNodesUnderComment(CommentNode));
+			SelectedNodes = SelectedNodes.Difference(NodesUnderComment);
+			Graph.AddNode(UEGraphAdapter::CollapseCommentNode(CommentNode, NodesUnderComment, Graph.GetConfig()));
+			SelectedNodes.Remove(CommentNode);
 		}
 	}
+}
 
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
-	if (FFormatter::Instance().IsBlueprint && !Graph->GetIsParameterGroup() && Settings.bEnableBlueprintParameterGroup)
+void CollapseParameterGroups(FFormatterGraph& Graph, TSet<UEdGraphNode*>& SelectedNodes)
+{
+	TArray<UEdGraphNode*> ExecNodes;
+	for (UEdGraphNode* Node : SelectedNodes)
 	{
-		TArray<UEdGraphNode*> ExecNodes;
-		for (auto Node : SelectedNodes)
-		{
-			if (HasExecPin(Node)) { ExecNodes.Add(Node); }
-		}
-		ExecNodes.Sort([Graph](const UEdGraphNode& A, const UEdGraphNode& B)
-					   { return IsGraphNodeBefore(A, B, Graph->GetIsVerticalLayout()); });
+		if (UEGraphAdapter::HasExecPin(Node)) { ExecNodes.Add(Node); }
+	}
+	const EFormatterLayoutDirection Direction = Graph.GetLayoutDirection();
+	ExecNodes.Sort([Direction](const UEdGraphNode& A, const UEdGraphNode& B)
+				   { return IsGraphNodeBefore(A, B, Direction); });
+	const TSet<UEdGraphNode*> ParameterCandidates = SelectedNodes;
+	TSet<UEdGraphNode*> ClaimedParameterNodes;
+	for (UEdGraphNode* Node : ExecNodes)
+	{
+		TSet<UEdGraphNode*> Group =
+			UEGraphAdapter::FindParamGroupForExecNode(Node, ParameterCandidates, ClaimedParameterNodes);
+		if (Group.Num() < 2) { continue; }
+		Graph.AddNode(UEGraphAdapter::CollapseGroup(Node, Group, Graph.GetConfig()));
+		Group.Remove(Node);
+		ClaimedParameterNodes.Append(Group);
+		SelectedNodes = SelectedNodes.Difference(Group);
+		SelectedNodes.Remove(Node);
+	}
+}
+} // namespace
 
-		const TSet<UEdGraphNode*> ParameterCandidates = SelectedNodes;
-		TSet<UEdGraphNode*> ClaimedParameterNodes;
-		for (auto Node : ExecNodes)
-		{
-			TSet<UEdGraphNode*> Group = FindParamGroupForExecNode(Node, ParameterCandidates, ClaimedParameterNodes);
-			if (Group.Num() >= 2)
-			{
-				FFormatterNode* CollapsedNode = CollapseGroup(Node, Group, FFormatter::Instance().IsVerticalLayout);
-				Graph->AddNode(CollapsedNode);
-				Group.Remove(Node);
-				ClaimedParameterNodes.Append(Group);
-				SelectedNodes = SelectedNodes.Difference(Group);
-				SelectedNodes.Remove(Node);
-			}
-		}
+void UEGraphAdapter::BuildNodes(FFormatterGraph* Graph, TSet<UEdGraphNode*> SelectedNodes)
+{
+	CollapseSelectedComments(*Graph, SelectedNodes);
+	if (FFormatter::Instance().IsBlueprint && Graph->GetGraphKind() == EFormatterGraphKind::Ordinary
+		&& Graph->GetSettings().bEnableBlueprintParameterGroup)
+	{
+		CollapseParameterGroups(*Graph, SelectedNodes);
 	}
 
 	TArray<UEdGraphNode*> RemainingNodes = SelectedNodes.Array();
 	RemainingNodes.Sort([Graph](const UEdGraphNode& A, const UEdGraphNode& B)
-						{ return IsGraphNodeBefore(A, B, Graph->GetIsVerticalLayout()); });
+						{ return IsGraphNodeBefore(A, B, Graph->GetLayoutDirection()); });
 	for (auto Node : RemainingNodes)
 	{
 		FFormatterNode* NodeData = FormatterNodeFromUEGraphNode(Node);
@@ -342,12 +362,14 @@ void UEGraphAdapter::BuildNodes(FFormatterGraph* Graph, TSet<UEdGraphNode*> Sele
 	}
 }
 
-void UEGraphAdapter::BuildEdges(TArray<FFormatterNode*>& Nodes, TMap<void*, FFormatterPin*>& PinsMap, TSet<UEdGraphNode*> SelectedNodes)
+void UEGraphAdapter::BuildEdges(
+	const TArray<FFormatterNode*>& Nodes, const TMap<void*, FFormatterPin*>& PinsMap, const TSet<UEdGraphNode*>& SelectedNodes
+)
 {
-	for (auto Node : Nodes)
+	for (FFormatterNode* Node : Nodes)
 	{
-		auto Edges = GetEdgeForNode(Node, PinsMap, SelectedNodes);
-		for (auto Edge : Edges)
+		const TArray<FFormatterEdge> Edges = GetEdgeForNode(Node, PinsMap, SelectedNodes);
+		for (const FFormatterEdge& Edge : Edges)
 		{
 			Node->Connect(Edge.From, Edge.To, Edge.Weight);
 		}
@@ -357,13 +379,13 @@ void UEGraphAdapter::BuildEdges(TArray<FFormatterNode*>& Nodes, TMap<void*, FFor
 void UEGraphAdapter::BuildNodesAndEdges(
 	FFormatterGraph* Graph,
 	TArray<FFormatterNode*>& Nodes,
-	TMap<void*, FFormatterPin*>& PinsMap,
+	const TMap<void*, FFormatterPin*>& PinsMap,
 	const TSet<UEdGraphNode*>& SelectedNodes
 )
 {
 	BuildNodes(Graph, SelectedNodes);
 	Nodes.Sort([Graph](const FFormatterNode& A, const FFormatterNode& B)
-			   { return IsFormatterNodeBefore(A, B, Graph->GetIsVerticalLayout()); });
+			   { return IsFormatterNodeBefore(A, B, Graph->GetLayoutDirection()); });
 	BuildEdges(Nodes, PinsMap, SelectedNodes);
 }
 
@@ -375,7 +397,7 @@ static float GetEdgeWeight(UEdGraphPin* StartPin)
 }
 
 TArray<FFormatterEdge> UEGraphAdapter::GetEdgeForNode(
-	FFormatterNode* Node, TMap<void*, FFormatterPin*>& PinsMap, TSet<UEdGraphNode*> SelectedNodes
+	const FFormatterNode* Node, const TMap<void*, FFormatterPin*>& PinsMap, const TSet<UEdGraphNode*>& SelectedNodes
 )
 {
 	TArray<FFormatterEdge> Result;
@@ -389,7 +411,7 @@ TArray<FFormatterEdge> UEGraphAdapter::GetEdgeForNode(
 			SortedInnerNodes.Add(static_cast<UEdGraphNode*>(InnerNode));
 		}
 		SortedInnerNodes.Sort([Node](const UEdGraphNode& A, const UEdGraphNode& B)
-							  { return IsGraphNodeBefore(A, B, Node->SubGraph->GetIsVerticalLayout()); });
+							  { return IsGraphNodeBefore(A, B, Node->SubGraph->GetLayoutDirection()); });
 		for (UEdGraphNode* SelectedNode : SortedInnerNodes)
 		{
 			for (auto Pin : SelectedNode->Pins)
@@ -401,8 +423,8 @@ TArray<FFormatterEdge> UEGraphAdapter::GetEdgeForNode(
 					{
 						continue;
 					}
-					FFormatterPin* From = PinsMap[Pin];
-					FFormatterPin* To = PinsMap[LinkedToPin];
+					FFormatterPin* From = PinsMap.FindChecked(Pin);
+					FFormatterPin* To = PinsMap.FindChecked(LinkedToPin);
 					Result.Add(FFormatterEdge{ From, To, GetEdgeWeight(Pin) });
 				}
 			}
@@ -417,55 +439,11 @@ TArray<FFormatterEdge> UEGraphAdapter::GetEdgeForNode(
 			{
 				const auto LinkedToNode = LinkedToPin->GetOwningNodeUnchecked();
 				if (!SelectedNodes.Contains(LinkedToNode)) { continue; }
-				FFormatterPin* From = PinsMap[Pin];
-				FFormatterPin* To = PinsMap[LinkedToPin];
+				FFormatterPin* From = PinsMap.FindChecked(Pin);
+				FFormatterPin* To = PinsMap.FindChecked(LinkedToPin);
 				Result.Add(FFormatterEdge{ From, To, GetEdgeWeight(Pin) });
 			}
 		}
-	}
-	return Result;
-}
-
-TArray<TSet<UEdGraphNode*>> UEGraphAdapter::FindIsolated(const TArray<FFormatterNode*>& Nodes)
-{
-	TArray<TSet<UEdGraphNode*>> Result;
-	TSet<FFormatterNode*> CheckedNodes;
-	TArray<FFormatterNode*> Stack;
-	for (auto Node : Nodes)
-	{
-		if (!CheckedNodes.Contains(Node))
-		{
-			CheckedNodes.Add(Node);
-			Stack.Push(Node);
-		}
-		TSet<UEdGraphNode*> IsolatedNodes;
-		while (Stack.Num() != 0)
-		{
-			FFormatterNode* Top = Stack.Pop();
-			IsolatedNodes.Add(static_cast<UEdGraphNode*>(Top->OriginalNode));
-			if (Top->SubGraph != nullptr)
-			{
-				TSet<void*> OriginalNodes = Top->SubGraph->GetOriginalNodes();
-
-				for (auto OriginalNode : OriginalNodes)
-				{
-					UEdGraphNode* N = static_cast<UEdGraphNode*>(OriginalNode);
-					IsolatedNodes.Add(N);
-				}
-			}
-			TArray<FFormatterNode*> ConnectedNodes = Top->GetSuccessors();
-			TArray<FFormatterNode*> Predecessors = Top->GetPredecessors();
-			ConnectedNodes.Append(Predecessors);
-			for (auto ConnectedNode : ConnectedNodes)
-			{
-				if (!CheckedNodes.Contains(ConnectedNode))
-				{
-					Stack.Push(ConnectedNode);
-					CheckedNodes.Add(ConnectedNode);
-				}
-			}
-		}
-		if (IsolatedNodes.Num() != 0) { Result.Add(IsolatedNodes); }
 	}
 	return Result;
 }
@@ -509,11 +487,9 @@ FFormatterNode* UEGraphAdapter::FormatterNodeFromUEGraphNode(UEdGraphNode* InNod
 	return Node;
 }
 
-FConnectedGraph* UEGraphAdapter::BuildConnectedGraph(
-	const TSet<UEdGraphNode*>& SelectedNodes, bool InIsVerticalLayout, bool InIsParameterGroup
-)
+FConnectedGraph* UEGraphAdapter::BuildConnectedGraph(const TSet<UEdGraphNode*>& SelectedNodes, const FFormatterGraphConfig& Config)
 {
-	FConnectedGraph* Graph = new FConnectedGraph(InIsVerticalLayout, InIsParameterGroup);
+	FConnectedGraph* Graph = new FConnectedGraph(Config);
 	BuildNodesAndEdges(Graph, Graph->Nodes, Graph->OriginalPinsMap, SelectedNodes);
 	return Graph;
 }

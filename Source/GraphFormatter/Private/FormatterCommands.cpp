@@ -12,18 +12,49 @@ void FFormatterCommands::RegisterCommands()
 	UI_COMMAND(
 		FormatGraph,
 		"Format Graph",
-		"Format this graph with the semantic K2 layout or deterministic generic fallback",
+		"Format: lay out this graph (or the selected nodes) with the folder's .graph-format rules. The arrow next "
+		"to it has the reroute options.",
 		EUserInterfaceActionType::Button,
 		FInputChord()
 	);
 	UI_COMMAND(
 		FormatGraphWithRouting,
 		"Format + Route Wires",
-		"Format the graph and add standard reroute nodes only where wires remain crossing, obstructed, backward, or "
-		"unusually long",
+		"Format, then add reroute nodes where wires still cross, pass under nodes, run backward or are very long",
 		EUserInterfaceActionType::Button,
 		FInputChord()
 	);
+	UI_COMMAND(
+		FormatGraphKeepWires,
+		"Format Without New Reroutes",
+		"Format, but add no reroute nodes and keep your reroute nodes, even when the .graph-format file sets "
+		"RouteWiresOnFormat",
+		EUserInterfaceActionType::Button,
+		FInputChord()
+	);
+	UI_COMMAND(
+		TidyGraph,
+		"Tidy Graph",
+		"Tidy: keep each event group where you put it and repair overlaps and wires (PreserveHumanLayout for "
+		"this press). The arrow next to it has the reroute options.",
+		EUserInterfaceActionType::Button,
+		FInputChord()
+	);
+	UI_COMMAND(
+		TidyGraphWithRouting,
+		"Tidy + Route Wires",
+		"Tidy, then add reroute nodes where wires still cross, pass under nodes, run backward or are very long",
+		EUserInterfaceActionType::Button,
+		FInputChord()
+	);
+	UI_COMMAND(
+		TidyGraphKeepWires,
+		"Tidy Without New Reroutes",
+		"Tidy, but add no reroute nodes, even when the .graph-format file sets RouteWiresOnFormat",
+		EUserInterfaceActionType::Button,
+		FInputChord()
+	);
+
 	UI_COMMAND(
 		CompareFormatters,
 		"Compare A/B/C/D",
@@ -35,7 +66,8 @@ void FFormatterCommands::RegisterCommands()
 	UI_COMMAND(
 		StraightenConnections,
 		"Flat Spline Rendering",
-		"Toggle Unreal's global zero-tangent spline rendering; this does not move nodes or route wires",
+		"Draw Blueprint wires the other way from the folder's .graph-format WireDrawing value, for this editor session "
+		"only. Nothing is saved, no node moves and no wire is routed",
 		EUserInterfaceActionType::ToggleButton,
 		FInputChord()
 	);

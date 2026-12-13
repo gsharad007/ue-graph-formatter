@@ -29,7 +29,6 @@ namespace GraphFormatter::K2::Tests
 {
 namespace LiveSlateRegressionPrivate
 {
-// This bounds retries while still allowing the off-screen graph window to receive normal Slate ticks.
 constexpr int32 MaximumGeometryTickAttempts = 120;
 
 [[nodiscard]]
@@ -162,23 +161,27 @@ FString DescribeResult(const FK2FormatResult& Result)
 	return Description;
 }
 
+enum class ESourcePackageState : uint8
+{
+	Clean,
+	Dirty
+};
+
 class FLoomLiftCatWalkLiveSlateState
 {
 public:
 	FLoomLiftCatWalkLiveSlateState(
 		UBlueprint& InSourceBlueprint,
 		UBlueprint& InWorkingBlueprint,
-		UFormatterSettings& InSettings,
 		UEdGraph& InWorkingGraph,
 		FString InSourceState,
-		const bool bInSourcePackageWasDirty
+		const ESourcePackageState InSourcePackageState
 	)
 		: SourceBlueprint(&InSourceBlueprint)
 		, WorkingBlueprint(&InWorkingBlueprint)
-		, Settings(&InSettings)
 		, WorkingGraph(&InWorkingGraph)
 		, SourceState(MoveTemp(InSourceState))
-		, bSourcePackageWasDirty(bInSourcePackageWasDirty)
+		, bSourcePackageWasDirty(InSourcePackageState == ESourcePackageState::Dirty)
 		, TopologyBefore(CaptureTopology(InWorkingGraph))
 		, InitialNodeCount(InWorkingGraph.Nodes.Num())
 		, InitialNodePositions(CaptureNodePositions(InWorkingGraph))
@@ -228,25 +231,17 @@ public:
 			bRequestedZoomToFit = true;
 			return false;
 		}
-		if (!FSlateApplication::Get().IsTicking())
-		{
-			// EditorCommandServer-driven automation advances latent commands without guaranteeing
-			// that this auxiliary window is painted. A widgets-only Slate tick produces the real
-			// node and pin geometry which this regression is specifically intended to exercise.
-			FSlateApplication::Get().Tick(ESlateTickType::Widgets);
-		}
+		if (!FSlateApplication::Get().IsTicking()) { FSlateApplication::Get().Tick(ESlateTickType::Widgets); }
 
 		const FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::Capture(*Panel);
-		FString GeometryError;
-		if (!Benchmark::FGraphFormatterBenchmark::ValidateGeometryForComparison(*WorkingGraph, Geometry, GeometryError))
-		{
-			return RetryOrFail(Test, GeometryError);
-		}
+		const TValueOrError<void, FString> Valid =
+			Benchmark::FGraphFormatterBenchmark::ValidateGeometryForComparison(*WorkingGraph, Geometry);
+		if (Valid.HasError()) { return RetryOrFail(Test, Valid.GetError()); }
 
 		if (Stage == EStage::InitialFormat)
 		{
 			const FK2FormatResult FirstResult =
-				FK2GraphFormatter::Format(*GraphEditor, *WorkingGraph, Geometry, Scope, false, *Settings);
+				FK2GraphFormatter::Format(*GraphEditor, *WorkingGraph, Geometry, Scope, EK2WireRouting::Keep);
 			const FString ResultDescription = DescribeResult(FirstResult);
 			Test.AddInfo(TEXT("First live formatting pass: ") + ResultDescription);
 			Test.AddInfo(TEXT("First live formatting moves: ") + DescribePositionChanges(*WorkingGraph, InitialNodePositions));
@@ -284,7 +279,7 @@ public:
 		}
 
 		const FK2FormatResult SecondResult =
-			FK2GraphFormatter::Format(*GraphEditor, *WorkingGraph, Geometry, Scope, false, *Settings);
+			FK2GraphFormatter::Format(*GraphEditor, *WorkingGraph, Geometry, Scope, EK2WireRouting::Keep);
 		const FString ResultDescription = DescribeResult(SecondResult);
 		Test.TestFalse(
 			*FString::Printf(TEXT("the fixed-point pass is not safety-rejected: %s"), *ResultDescription),
@@ -295,13 +290,15 @@ public:
 			SecondResult.Status,
 			EK2FormatStatus::NoChanges
 		);
+		const FString SecondPassChanges = DescribePositionChanges(*WorkingGraph, FirstPassPositions);
 		Test.TestEqual(
-			*FString::Printf(
-				TEXT("the fixed-point pass moves no nodes; changed: %s"),
-				*DescribePositionChanges(*WorkingGraph, FirstPassPositions)
-			),
+			*FString::Printf(TEXT("the fixed-point pass moves no nodes; changed: %s"), *SecondPassChanges),
 			SecondResult.MovedNodeCount,
 			0
+		);
+		Test.TestTrue(
+			*FString::Printf(TEXT("the fixed-point pass leaves every node position unchanged; changed: %s"), *SecondPassChanges),
+			CaptureNodePositions(*WorkingGraph).OrderIndependentCompareEqual(FirstPassPositions)
 		);
 		Test.TestTrue(TEXT("the fixed-point pass preserves every pin link"), CaptureTopology(*WorkingGraph) == TopologyBefore);
 		if (UEdGraph* CurrentSourceGraph = FindGraph(*SourceBlueprint, TEXT("EventGraph")))
@@ -359,7 +356,6 @@ private:
 
 	TStrongObjectPtr<UBlueprint> SourceBlueprint;
 	TStrongObjectPtr<UBlueprint> WorkingBlueprint;
-	TStrongObjectPtr<UFormatterSettings> Settings;
 	UEdGraph* WorkingGraph = nullptr;
 	FString SourceState;
 	bool bSourcePackageWasDirty = false;
@@ -387,7 +383,7 @@ bool FLoomLiftCatWalkLiveSlateCommand::Update()
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FLoomLiftCatWalkLiveSlateRegressionTest,
 	"Project.Unit Tests.GraphFormatter.K2.LiveSlate.LoomLiftCatWalkEventGraph",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FLoomLiftCatWalkLiveSlateRegressionTest::RunTest(const FString& Parameters)
@@ -408,12 +404,14 @@ bool FLoomLiftCatWalkLiveSlateRegressionTest::RunTest(const FString& Parameters)
 	UEdGraph* WorkingGraph = LiveSlateRegressionPrivate::FindGraph(*WorkingBlueprint, TEXT("EventGraph"));
 	if (!TestNotNull(TEXT("finds the transient EventGraph"), WorkingGraph)) { return false; }
 
-	UFormatterSettings* Settings = NewObject<UFormatterSettings>(GetTransientPackage());
-	Settings->bEnableK2Formatter = true;
-	Settings->bUseProjectFormattingStyle = true;
 	const TSharedPtr<LiveSlateRegressionPrivate::FLoomLiftCatWalkLiveSlateState> State =
 		MakeShared<LiveSlateRegressionPrivate::FLoomLiftCatWalkLiveSlateState>(
-			*SourceBlueprint, *WorkingBlueprint, *Settings, *WorkingGraph, SourceState, bSourcePackageWasDirty
+			*SourceBlueprint,
+			*WorkingBlueprint,
+			*WorkingGraph,
+			SourceState,
+			bSourcePackageWasDirty ? LiveSlateRegressionPrivate::ESourcePackageState::Dirty
+								   : LiveSlateRegressionPrivate::ESourcePackageState::Clean
 		);
 	if (!State->OpenWindow(*this)) { return false; }
 	ADD_LATENT_AUTOMATION_COMMAND(LiveSlateRegressionPrivate::FLoomLiftCatWalkLiveSlateCommand(State, this));
@@ -421,4 +419,4 @@ bool FLoomLiftCatWalkLiveSlateRegressionTest::RunTest(const FString& Parameters)
 }
 } // namespace GraphFormatter::K2::Tests
 
-#endif // WITH_DEV_AUTOMATION_TESTS
+#endif

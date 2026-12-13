@@ -24,6 +24,12 @@ constexpr double MinimumGeometryExtent = 0.01;
 constexpr double PositionAgreementTolerance = 0.5;
 constexpr double MaximumPinOverflow = 128.0;
 
+enum class EPanelGeometry : uint8
+{
+	Unusable,
+	Usable,
+};
+
 [[nodiscard]]
 FVector2D ToVector2D(const FVector2f Value) noexcept
 { return FVector2D{ static_cast<double>(Value.X), static_cast<double>(Value.Y) }; }
@@ -72,10 +78,10 @@ void AddDiagnostic(
 
 [[nodiscard]]
 TOptional<FVector2D> ResolveSlateGraphPosition(
-	const SGraphPanel& Panel, const FGeometry& PanelGeometry, const FGeometry& NodeGeometry, const bool bPanelGeometryUsable
+	const SGraphPanel& Panel, const FGeometry& PanelGeometry, const FGeometry& NodeGeometry, const EPanelGeometry PanelGeometryState
 )
 {
-	if (!bPanelGeometryUsable) { return {}; }
+	if (PanelGeometryState != EPanelGeometry::Usable) { return {}; }
 
 	const FVector2f NodeAbsolutePosition = NodeGeometry.GetAbsolutePosition();
 	const FVector2f NodePanelPosition = PanelGeometry.AbsoluteToLocal(NodeAbsolutePosition);
@@ -119,40 +125,34 @@ struct FDetachedNodeMeasure
 	int32 VisiblePinCount = 0;
 };
 
-/**
- * WORKAROUND: panel tick geometry depends on zoom. Below full detail, pin names and add-pin buttons
- * collapse (SGraphPin::UseLowDetailPinNames, SGraphNode::IsAddPinButtonVisible), so a zoomed-out
- * node measures up to ~200 units narrower than it draws at 1:1, and culled nodes keep stale
- * geometry. A widget with no owner panel reports DefaultDetail, so it measures the 1:1 layout.
- */
-[[nodiscard]]
-TOptional<FDetachedNodeMeasure> MeasureDetachedNode(UEdGraphNode& Node)
+struct FVisiblePinWidgets
 {
-	if (Node.IsA<UEdGraphNode_Comment>() || !FSlateApplication::IsInitialized()) { return {}; }
-	const TSharedPtr<SGraphNode> Widget = FNodeFactory::CreateNodeWidget(&Node);
-	if (!Widget.IsValid()) { return {}; }
-	Widget->SlatePrepass(1.0f);
-	FDetachedNodeMeasure Measure;
-	Measure.Size = ToVector2D(Widget->GetDesiredSize());
-	if (!IsUsableSize(Measure.Size)) { return {}; }
-	// Both knot pins overlay at the knot centre, which is the formatter's knot wire model; edge
-	// anchors of those overlaid pin widgets would misplace every aligned reroute by half a knot.
-	if (Node.IsA<UK2Node_Knot>()) { return Measure; }
-
-	TSet<TSharedRef<SWidget>> PinWidgets;
+	TSet<TSharedRef<SWidget>> Widgets;
 	TMap<TSharedRef<SWidget>, const UEdGraphPin*> PinsByWidget;
+};
+
+[[nodiscard]]
+FVisiblePinWidgets CollectVisiblePinWidgets(SGraphNode& Widget, const UEdGraphNode& Node)
+{
+	FVisiblePinWidgets Visible;
 	for (const UEdGraphPin* Pin : Node.Pins)
 	{
-		const TSharedPtr<SGraphPin> PinWidget = Pin != nullptr ? Widget->FindWidgetForPin(const_cast<UEdGraphPin*>(Pin))
+		const TSharedPtr<SGraphPin> PinWidget = Pin != nullptr ? Widget.FindWidgetForPin(const_cast<UEdGraphPin*>(Pin))
 															   : nullptr;
 		if (!PinWidget.IsValid() || !PinWidget->GetVisibility().IsVisible()) { continue; }
-		PinWidgets.Add(PinWidget.ToSharedRef());
-		PinsByWidget.Add(PinWidget.ToSharedRef(), Pin);
+		Visible.Widgets.Add(PinWidget.ToSharedRef());
+		Visible.PinsByWidget.Add(PinWidget.ToSharedRef(), Pin);
 	}
-	Measure.VisiblePinCount = PinWidgets.Num();
-	const FGeometry Root = FGeometry::MakeRoot(FVector2f(Measure.Size), FSlateLayoutTransform());
+	return Visible;
+}
+
+[[nodiscard]]
+TMap<TSharedRef<SWidget>, FArrangedWidget> ArrangePinWidgets(
+	const TSharedRef<SWidget>& Widget, const FGeometry& Root, const TSet<TSharedRef<SWidget>>& PinWidgets
+)
+{
 	TMap<TSharedRef<SWidget>, FArrangedWidget> Arranged;
-	TArray<FArrangedWidget> Pending{ FArrangedWidget(Widget.ToSharedRef(), Root) };
+	TArray<FArrangedWidget> Pending{ FArrangedWidget(Widget, Root) };
 	for (int32 Index = 0; Index < Pending.Num() && Arranged.Num() < PinWidgets.Num(); ++Index)
 	{
 		FArrangedChildren Children(EVisibility::Visible);
@@ -167,14 +167,38 @@ TOptional<FDetachedNodeMeasure> MeasureDetachedNode(UEdGraphNode& Node)
 			}
 		}
 	}
-	for (const TPair<TSharedRef<SWidget>, FArrangedWidget>& Pair : Arranged)
+	return Arranged;
+}
+
+[[nodiscard]]
+FVector2D PinOffsetIn(const FGeometry& Root, const FArrangedWidget& PinWidget, const UEdGraphPin& Pin)
+{
+	const float HorizontalCoordinate = Pin.Direction == EGPD_Input ? 0.0f : 1.0f;
+	const FVector2f Anchor = PinWidget.Geometry.GetAbsolutePositionAtCoordinates(FVector2f{ HorizontalCoordinate, 0.5f });
+	return ToVector2D(Root.AbsoluteToLocal(Anchor));
+}
+
+// WORKAROUND: SGraphPin::UseLowDetailPinNames shrinks zoomed-out panel nodes; a panel-less widget measures at 1:1.
+[[nodiscard]]
+TOptional<FDetachedNodeMeasure> MeasureDetachedNode(UEdGraphNode& Node)
+{
+	if (Node.IsA<UEdGraphNode_Comment>() || !FSlateApplication::IsInitialized()) { return {}; }
+	const TSharedPtr<SGraphNode> Widget = FNodeFactory::CreateNodeWidget(&Node);
+	if (!Widget.IsValid()) { return {}; }
+	Widget->SlatePrepass(1.0f);
+	FDetachedNodeMeasure Measure;
+	Measure.Size = ToVector2D(Widget->GetDesiredSize());
+	if (!IsUsableSize(Measure.Size)) { return {}; }
+	if (Node.IsA<UK2Node_Knot>()) { return Measure; }
+	const FVisiblePinWidgets Visible = CollectVisiblePinWidgets(*Widget, Node);
+	Measure.VisiblePinCount = Visible.Widgets.Num();
+	const FGeometry Root = FGeometry::MakeRoot(FVector2f(Measure.Size), FSlateLayoutTransform());
+	for (const TPair<TSharedRef<SWidget>, FArrangedWidget>& Pair :
+		 ArrangePinWidgets(Widget.ToSharedRef(), Root, Visible.Widgets))
 	{
-		const UEdGraphPin* Pin = PinsByWidget.FindRef(Pair.Key);
+		const UEdGraphPin* Pin = Visible.PinsByWidget.FindRef(Pair.Key);
 		if (Pin == nullptr) { continue; }
-		const float HorizontalCoordinate = Pin->Direction == EGPD_Input ? 0.0f : 1.0f;
-		const FVector2f Anchor =
-			Pair.Value.Geometry.GetAbsolutePositionAtCoordinates(FVector2f{ HorizontalCoordinate, 0.5f });
-		const FVector2D Offset = ToVector2D(Root.AbsoluteToLocal(Anchor));
+		const FVector2D Offset = PinOffsetIn(Root, Pair.Value, *Pin);
 		if (IsFinite(Offset) && IsInsideNodeAllowance(Offset, Measure.Size)) { Measure.PinOffsets.Add(Pin, Offset); }
 	}
 	return Measure;
@@ -224,194 +248,205 @@ TOptional<FVector2D> ResolvePersistedNodeSize(const UEdGraphNode& Node) noexcept
 	return IsUsableSize(Size) ? TOptional<FVector2D>{ Size } : TOptional<FVector2D>{};
 }
 
-void CapturePin(
-	FGraphGeometrySnapshot& Snapshot,
-	const UEdGraphNode& Node,
-	const SGraphNode& NodeWidget,
-	const FGeometry& NodeGeometry,
-	const FVector2D NodePosition,
-	const FVector2D NodeSize,
-	UEdGraphPin* Pin
-)
+struct FPinCaptureContext
+{
+	FGraphGeometrySnapshot& Snapshot;
+	const UEdGraphNode& Node;
+	const SGraphNode& NodeWidget;
+	const FGeometry& NodeGeometry;
+	FVector2D NodePosition = FVector2D::ZeroVector;
+	FVector2D NodeSize = FVector2D::ZeroVector;
+};
+
+void ReportPinInfo(const FPinCaptureContext& Context, const EGraphGeometryDiagnosticCode Code, const UEdGraphPin& Pin, FString Detail)
+{
+	AddDiagnostic(Context.Snapshot, Code, EGraphGeometryDiagnosticSeverity::Info, &Context.Node, &Pin, MoveTemp(Detail));
+}
+
+void ReportNullPin(const FPinCaptureContext& Context)
+{
+	AddDiagnostic(
+		Context.Snapshot,
+		EGraphGeometryDiagnosticCode::NullPin,
+		EGraphGeometryDiagnosticSeverity::Error,
+		&Context.Node,
+		nullptr,
+		FString::Printf(TEXT("Node '%s' contains a null pin."), *Context.Node.GetName())
+	);
+}
+
+[[nodiscard]]
+TSharedPtr<SGraphPin> VisiblePinWidget(const FPinCaptureContext& Context, UEdGraphPin& Pin)
+{
+	const TSharedPtr<SGraphPin> PinWidget = Context.NodeWidget.FindWidgetForPin(&Pin);
+	if (!PinWidget.IsValid())
+	{
+		ReportPinInfo(
+			Context,
+			EGraphGeometryDiagnosticCode::MissingPinWidget,
+			Pin,
+			FString::Printf(TEXT("No Slate widget is available for pin '%s'."), *Pin.PinName.ToString())
+		);
+		return nullptr;
+	}
+	if (!PinWidget->GetVisibility().IsVisible())
+	{
+		ReportPinInfo(
+			Context,
+			EGraphGeometryDiagnosticCode::PinNotVisible,
+			Pin,
+			FString::Printf(TEXT("Pin '%s' is not visible and has no visual anchor."), *Pin.PinName.ToString())
+		);
+		return nullptr;
+	}
+	return PinWidget;
+}
+
+[[nodiscard]]
+FVector2D PinAnchorInNode(const FGeometry& NodeGeometry, const FGeometry& PinGeometry, const EEdGraphPinDirection Direction)
+{
+	const float HorizontalCoordinate = Direction == EGPD_Input ? 0.0f : 1.0f;
+	const FVector2f PinAnchorAbsolute =
+		PinGeometry.GetAbsolutePositionAtCoordinates(FVector2f{ HorizontalCoordinate, 0.5f });
+	return ToVector2D(NodeGeometry.AbsoluteToLocal(PinAnchorAbsolute));
+}
+
+[[nodiscard]]
+TOptional<FVector2D> MeasurePinOffset(const FPinCaptureContext& Context, const UEdGraphPin& Pin, const SGraphPin& PinWidget)
+{
+	const FGeometry& PinGeometry = PinWidget.GetTickSpaceGeometry();
+	if (!IsUsableSize(ToVector2D(PinGeometry.GetLocalSize())))
+	{
+		ReportPinInfo(
+			Context,
+			EGraphGeometryDiagnosticCode::PinGeometryUnavailable,
+			Pin,
+			FString::Printf(TEXT("Pin '%s' has missing or zero tick geometry."), *Pin.PinName.ToString())
+		);
+		return {};
+	}
+	const FVector2D NodeOffset = PinAnchorInNode(Context.NodeGeometry, PinGeometry, Pin.Direction);
+	if (!IsFinite(NodeOffset) || !IsInsideNodeAllowance(NodeOffset, Context.NodeSize))
+	{
+		ReportPinInfo(
+			Context,
+			EGraphGeometryDiagnosticCode::PinAnchorOutsideNode,
+			Pin,
+			FString::Printf(TEXT("Pin '%s' tick geometry is stale or outside its node."), *Pin.PinName.ToString())
+		);
+		return {};
+	}
+	return NodeOffset;
+}
+
+void AddPinSnapshot(const FPinCaptureContext& Context, const UEdGraphPin& Pin, const FVector2D& NodeOffset)
+{
+	FGraphPinGeometrySnapshot PinSnapshot;
+	PinSnapshot.PinId = Pin.PinId;
+	PinSnapshot.NodeGuid = Context.Node.NodeGuid;
+	PinSnapshot.NodeOffset = NodeOffset;
+	PinSnapshot.Anchor = Context.NodePosition + NodeOffset;
+	Context.Snapshot.Pins.Add(&Pin, MoveTemp(PinSnapshot));
+	++Context.Snapshot.CapturedPinCount;
+}
+
+void CapturePin(const FPinCaptureContext& Context, UEdGraphPin* Pin)
 {
 	if (Pin == nullptr)
 	{
-		AddDiagnostic(
-			Snapshot,
-			EGraphGeometryDiagnosticCode::NullPin,
-			EGraphGeometryDiagnosticSeverity::Error,
-			&Node,
-			nullptr,
-			FString::Printf(TEXT("Node '%s' contains a null pin."), *Node.GetName())
-		);
+		ReportNullPin(Context);
 		return;
 	}
-
-	const TSharedPtr<SGraphPin> PinWidget = NodeWidget.FindWidgetForPin(Pin);
-	if (!PinWidget.IsValid())
-	{
-		AddDiagnostic(
-			Snapshot,
-			EGraphGeometryDiagnosticCode::MissingPinWidget,
-			EGraphGeometryDiagnosticSeverity::Info,
-			&Node,
-			Pin,
-			FString::Printf(TEXT("No Slate widget is available for pin '%s'."), *Pin->PinName.ToString())
-		);
-		return;
-	}
-
-	if (!PinWidget->GetVisibility().IsVisible())
-	{
-		AddDiagnostic(
-			Snapshot,
-			EGraphGeometryDiagnosticCode::PinNotVisible,
-			EGraphGeometryDiagnosticSeverity::Info,
-			&Node,
-			Pin,
-			FString::Printf(TEXT("Pin '%s' is not visible and has no visual anchor."), *Pin->PinName.ToString())
-		);
-		return;
-	}
-
-	++Snapshot.RequestedVisiblePinCount;
-	const FGeometry& PinGeometry = PinWidget->GetTickSpaceGeometry();
-	const FVector2D PinSize = ToVector2D(PinGeometry.GetLocalSize());
-	if (!IsUsableSize(PinSize))
-	{
-		AddDiagnostic(
-			Snapshot,
-			EGraphGeometryDiagnosticCode::PinGeometryUnavailable,
-			EGraphGeometryDiagnosticSeverity::Info,
-			&Node,
-			Pin,
-			FString::Printf(TEXT("Pin '%s' has missing or zero tick geometry."), *Pin->PinName.ToString())
-		);
-		return;
-	}
-
-	const float HorizontalCoordinate = Pin->Direction == EGPD_Input ? 0.0f : 1.0f;
-	const FVector2f PinAnchorAbsolute =
-		PinGeometry.GetAbsolutePositionAtCoordinates(FVector2f{ HorizontalCoordinate, 0.5f });
-	const FVector2D NodeOffset = ToVector2D(NodeGeometry.AbsoluteToLocal(PinAnchorAbsolute));
-	if (!IsFinite(NodeOffset) || !IsInsideNodeAllowance(NodeOffset, NodeSize))
-	{
-		AddDiagnostic(
-			Snapshot,
-			EGraphGeometryDiagnosticCode::PinAnchorOutsideNode,
-			EGraphGeometryDiagnosticSeverity::Info,
-			&Node,
-			Pin,
-			FString::Printf(TEXT("Pin '%s' tick geometry is stale or outside its node."), *Pin->PinName.ToString())
-		);
-		return;
-	}
-
-	FGraphPinGeometrySnapshot PinSnapshot;
-	PinSnapshot.PinId = Pin->PinId;
-	PinSnapshot.NodeGuid = Node.NodeGuid;
-	PinSnapshot.NodeOffset = NodeOffset;
-	PinSnapshot.Anchor = NodePosition + NodeOffset;
-	Snapshot.Pins.Add(Pin, MoveTemp(PinSnapshot));
-	++Snapshot.CapturedPinCount;
+	const TSharedPtr<SGraphPin> PinWidget = VisiblePinWidget(Context, *Pin);
+	if (!PinWidget.IsValid()) { return; }
+	++Context.Snapshot.RequestedVisiblePinCount;
+	const TOptional<FVector2D> NodeOffset = MeasurePinOffset(Context, *Pin, *PinWidget);
+	if (!NodeOffset.IsSet()) { return; }
+	AddPinSnapshot(Context, *Pin, *NodeOffset);
 }
 
-void CaptureNode(
-	FGraphGeometrySnapshot& Snapshot,
-	const SGraphPanel& Panel,
-	const FGeometry& PanelGeometry,
-	const bool bPanelGeometryUsable,
-	UEdGraphNode& Node
-)
+[[nodiscard]]
+FGraphNodeGeometrySnapshot PersistedNodeSnapshot(const UEdGraphNode& Node)
 {
 	FGraphNodeGeometrySnapshot NodeSnapshot;
 	NodeSnapshot.NodeGuid = Node.NodeGuid;
 	NodeSnapshot.PersistedPosition = FVector2D{ static_cast<double>(Node.NodePosX), static_cast<double>(Node.NodePosY) };
 	NodeSnapshot.Position = NodeSnapshot.PersistedPosition;
+	return NodeSnapshot;
+}
 
-	if (!Node.NodeGuid.IsValid())
+void ReportInvalidNodeGuid(FGraphGeometrySnapshot& Snapshot, const UEdGraphNode& Node)
+{
+	if (Node.NodeGuid.IsValid()) { return; }
+	AddDiagnostic(
+		Snapshot,
+		EGraphGeometryDiagnosticCode::InvalidNodeGuid,
+		EGraphGeometryDiagnosticSeverity::Info,
+		&Node,
+		nullptr,
+		FString::Printf(TEXT("Node '%s' has no valid GUID."), *Node.GetName())
+	);
+}
+
+void AddPersistedSizeNode(
+	FGraphGeometrySnapshot& Snapshot,
+	UEdGraphNode& Node,
+	FGraphNodeGeometrySnapshot NodeSnapshot,
+	const EGraphGeometryDiagnosticCode Code,
+	FString Detail
+)
+{
+	const TOptional<FVector2D> PersistedSize = ResolvePersistedNodeSize(Node);
+	if (PersistedSize.IsSet())
 	{
-		AddDiagnostic(
-			Snapshot,
-			EGraphGeometryDiagnosticCode::InvalidNodeGuid,
-			EGraphGeometryDiagnosticSeverity::Info,
-			&Node,
-			nullptr,
-			FString::Printf(TEXT("Node '%s' has no valid GUID."), *Node.GetName())
-		);
+		NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, PersistedSize.GetValue());
+		NodeSnapshot.SizeSource = EGraphNodeSizeSource::PersistedNode;
+		++Snapshot.CapturedNodeBoundsCount;
 	}
+	const EGraphGeometryDiagnosticSeverity Severity = PersistedSize.IsSet() ? EGraphGeometryDiagnosticSeverity::Info
+																			: EGraphGeometryDiagnosticSeverity::Retryable;
+	AddDiagnostic(Snapshot, Code, Severity, &Node, nullptr, MoveTemp(Detail));
+	Snapshot.Nodes.Add(&Node, MoveTemp(NodeSnapshot));
+}
 
-	const TSharedPtr<SGraphNode> NodeWidget = Panel.GetNodeWidgetFromGuid(Node.NodeGuid);
-	if (!NodeWidget.IsValid())
-	{
-		const TOptional<FVector2D> PersistedSize = ResolvePersistedNodeSize(Node);
-		if (PersistedSize.IsSet())
-		{
-			NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, PersistedSize.GetValue());
-			NodeSnapshot.SizeSource = EGraphNodeSizeSource::PersistedNode;
-			++Snapshot.CapturedNodeBoundsCount;
-		}
-		AddDiagnostic(
-			Snapshot,
-			EGraphGeometryDiagnosticCode::MissingNodeWidget,
-			PersistedSize.IsSet() ? EGraphGeometryDiagnosticSeverity::Info : EGraphGeometryDiagnosticSeverity::Retryable,
-			&Node,
-			nullptr,
-			FString::Printf(TEXT("No Slate widget is available for node '%s'."), *Node.GetName())
-		);
-		Snapshot.Nodes.Add(&Node, MoveTemp(NodeSnapshot));
-		return;
-	}
-
-	if (NodeWidget->GetNodeObj() != &Node)
-	{
-		const TOptional<FVector2D> PersistedSize = ResolvePersistedNodeSize(Node);
-		if (PersistedSize.IsSet())
-		{
-			NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, PersistedSize.GetValue());
-			NodeSnapshot.SizeSource = EGraphNodeSizeSource::PersistedNode;
-			++Snapshot.CapturedNodeBoundsCount;
-		}
-		AddDiagnostic(
-			Snapshot,
-			EGraphGeometryDiagnosticCode::NodeWidgetMismatch,
-			PersistedSize.IsSet() ? EGraphGeometryDiagnosticSeverity::Info : EGraphGeometryDiagnosticSeverity::Retryable,
-			&Node,
-			nullptr,
-			FString::Printf(TEXT("The Slate widget for node '%s' references another graph node."), *Node.GetName())
-		);
-		Snapshot.Nodes.Add(&Node, MoveTemp(NodeSnapshot));
-		return;
-	}
-
-	const FGeometry& NodeGeometry = NodeWidget->GetTickSpaceGeometry();
-	const FVector2D SlateSize = ToVector2D(NodeGeometry.GetLocalSize());
-	const TOptional<FVector2D> SlatePosition =
-		ResolveSlateGraphPosition(Panel, PanelGeometry, NodeGeometry, bPanelGeometryUsable);
+void ApplySlatePosition(
+	FGraphGeometrySnapshot& Snapshot,
+	const UEdGraphNode& Node,
+	FGraphNodeGeometrySnapshot& NodeSnapshot,
+	const TOptional<FVector2D>& SlatePosition
+)
+{
 	if (SlatePosition.IsSet() && SlatePosition.GetValue().Equals(NodeSnapshot.PersistedPosition, PositionAgreementTolerance))
 	{
 		NodeSnapshot.Position = SlatePosition.GetValue();
 		NodeSnapshot.PositionSource = EGraphNodePositionSource::SlateGeometry;
-	}
-	else
-	{
-		AddDiagnostic(
-			Snapshot,
-			EGraphGeometryDiagnosticCode::NodePositionFallback,
-			EGraphGeometryDiagnosticSeverity::Info,
-			&Node,
-			nullptr,
-			FString::Printf(TEXT("Node '%s' is using its persisted NodePosX/Y position."), *Node.GetName())
-		);
-	}
-
-	if (const TOptional<FDetachedNodeMeasure> Detached = MeasureDetachedNode(Node); Detached.IsSet())
-	{
-		AddDetachedNode(Snapshot, Node, MoveTemp(NodeSnapshot), Detached.GetValue());
 		return;
 	}
+	AddDiagnostic(
+		Snapshot,
+		EGraphGeometryDiagnosticCode::NodePositionFallback,
+		EGraphGeometryDiagnosticSeverity::Info,
+		&Node,
+		nullptr,
+		FString::Printf(TEXT("Node '%s' is using its persisted NodePosX/Y position."), *Node.GetName())
+	);
+}
 
-	const TOptional<FVector2D> NodeSize = ResolveNodeSize(Node, *NodeWidget, SlateSize, NodeSnapshot.SizeSource);
+[[nodiscard]]
+TOptional<FDetachedNodeMeasure> MeasureWhenPinsAreUnfiltered(const SGraphPanel& Panel, UEdGraphNode& Node)
+{
+	// WHY: SGraphNode::ShouldPinBeHidden reads the owner panel's pin filter, and a detached widget has no panel.
+	if (Panel.GetPinVisibility() != SGraphEditor::Pin_Show) { return {}; }
+	return MeasureDetachedNode(Node);
+}
+
+void CaptureLiveNode(
+	FGraphGeometrySnapshot& Snapshot, UEdGraphNode& Node, const SGraphNode& NodeWidget, FGraphNodeGeometrySnapshot NodeSnapshot
+)
+{
+	const FGeometry& NodeGeometry = NodeWidget.GetTickSpaceGeometry();
+	const FVector2D SlateSize = ToVector2D(NodeGeometry.GetLocalSize());
+	const TOptional<FVector2D> NodeSize = ResolveNodeSize(Node, NodeWidget, SlateSize, NodeSnapshot.SizeSource);
 	if (!NodeSize.IsSet())
 	{
 		AddDiagnostic(
@@ -425,7 +460,6 @@ void CaptureNode(
 		Snapshot.Nodes.Add(&Node, MoveTemp(NodeSnapshot));
 		return;
 	}
-
 	if (NodeSnapshot.SizeSource != EGraphNodeSizeSource::SlateGeometry)
 	{
 		AddDiagnostic(
@@ -437,20 +471,54 @@ void CaptureNode(
 			FString::Printf(TEXT("Node '%s' is using a fallback size."), *Node.GetName())
 		);
 	}
-
 	NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, NodeSize.GetValue());
 	++Snapshot.CapturedNodeBoundsCount;
-
-	const bool bNodeTickGeometryUsable = IsUsableSize(SlateSize);
-	if (bNodeTickGeometryUsable)
+	if (IsUsableSize(SlateSize))
 	{
+		const FPinCaptureContext Context{ Snapshot,           Node, NodeWidget, NodeGeometry, NodeSnapshot.Position,
+										  NodeSize.GetValue() };
 		for (UEdGraphPin* Pin : Node.Pins)
 		{
-			CapturePin(Snapshot, Node, *NodeWidget, NodeGeometry, NodeSnapshot.Position, NodeSize.GetValue(), Pin);
+			CapturePin(Context, Pin);
 		}
 	}
-
 	Snapshot.Nodes.Add(&Node, MoveTemp(NodeSnapshot));
+}
+
+void CaptureNode(
+	FGraphGeometrySnapshot& Snapshot,
+	const SGraphPanel& Panel,
+	const FGeometry& PanelGeometry,
+	const EPanelGeometry PanelGeometryState,
+	UEdGraphNode& Node
+)
+{
+	FGraphNodeGeometrySnapshot NodeSnapshot = PersistedNodeSnapshot(Node);
+	ReportInvalidNodeGuid(Snapshot, Node);
+	const TSharedPtr<SGraphNode> NodeWidget = Panel.GetNodeWidgetFromGuid(Node.NodeGuid);
+	if (!NodeWidget.IsValid())
+	{
+		const FString Detail = FString::Printf(TEXT("No Slate widget is available for node '%s'."), *Node.GetName());
+		AddPersistedSizeNode(Snapshot, Node, MoveTemp(NodeSnapshot), EGraphGeometryDiagnosticCode::MissingNodeWidget, Detail);
+		return;
+	}
+	if (NodeWidget->GetNodeObj() != &Node)
+	{
+		const FString Detail =
+			FString::Printf(TEXT("The Slate widget for node '%s' references another graph node."), *Node.GetName());
+		AddPersistedSizeNode(Snapshot, Node, MoveTemp(NodeSnapshot), EGraphGeometryDiagnosticCode::NodeWidgetMismatch, Detail);
+		return;
+	}
+	const FGeometry& NodeGeometry = NodeWidget->GetTickSpaceGeometry();
+	ApplySlatePosition(
+		Snapshot, Node, NodeSnapshot, ResolveSlateGraphPosition(Panel, PanelGeometry, NodeGeometry, PanelGeometryState)
+	);
+	if (const TOptional<FDetachedNodeMeasure> Detached = MeasureWhenPinsAreUnfiltered(Panel, Node))
+	{
+		AddDetachedNode(Snapshot, Node, MoveTemp(NodeSnapshot), Detached.GetValue());
+		return;
+	}
+	CaptureLiveNode(Snapshot, Node, *NodeWidget, MoveTemp(NodeSnapshot));
 }
 } // namespace
 
@@ -556,6 +624,7 @@ FGraphGeometrySnapshot FGraphGeometrySnapshot::Capture(const SGraphPanel& Panel,
 			TEXT("Capture may be retried after the graph panel receives a Slate tick.")
 		);
 	}
+	const EPanelGeometry PanelGeometryState = bPanelGeometryUsable ? EPanelGeometry::Usable : EPanelGeometry::Unusable;
 
 	TSet<const UEdGraphNode*> VisitedNodes;
 	for (UEdGraphNode* Node : NodesToCapture)
@@ -587,10 +656,35 @@ FGraphGeometrySnapshot FGraphGeometrySnapshot::Capture(const SGraphPanel& Panel,
 			continue;
 		}
 
-		CaptureNode(Snapshot, Panel, PanelGeometry, bPanelGeometryUsable, *Node);
+		CaptureNode(Snapshot, Panel, PanelGeometry, PanelGeometryState, *Node);
 	}
 	return Snapshot;
 }
+
+namespace
+{
+void AddUnmeasuredDetachedNode(FGraphGeometrySnapshot& Snapshot, UEdGraphNode& Node, FGraphNodeGeometrySnapshot NodeSnapshot)
+{
+	if (const TOptional<FVector2D> PersistedSize = ResolvePersistedNodeSize(Node); PersistedSize.IsSet())
+	{
+		NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, PersistedSize.GetValue());
+		NodeSnapshot.SizeSource = EGraphNodeSizeSource::PersistedNode;
+		++Snapshot.CapturedNodeBoundsCount;
+	}
+	else
+	{
+		AddDiagnostic(
+			Snapshot,
+			EGraphGeometryDiagnosticCode::NodeGeometryUnavailable,
+			EGraphGeometryDiagnosticSeverity::Info,
+			&Node,
+			nullptr,
+			FString::Printf(TEXT("Node '%s' has no measurable widget and no stored size."), *Node.GetName())
+		);
+	}
+	Snapshot.Nodes.Add(&Node, MoveTemp(NodeSnapshot));
+}
+} // namespace
 
 FGraphGeometrySnapshot FGraphGeometrySnapshot::CaptureDetached(const UEdGraph& Graph)
 {
@@ -608,17 +702,20 @@ FGraphGeometrySnapshot FGraphGeometrySnapshot::CaptureDetached(const UEdGraph& G
 		if (const TOptional<FDetachedNodeMeasure> Detached = MeasureDetachedNode(*Node); Detached.IsSet())
 		{
 			AddDetachedNode(Snapshot, *Node, MoveTemp(NodeSnapshot), Detached.GetValue());
-			continue;
 		}
-		if (const TOptional<FVector2D> PersistedSize = ResolvePersistedNodeSize(*Node); PersistedSize.IsSet())
+		else
 		{
-			NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, PersistedSize.GetValue());
-			NodeSnapshot.SizeSource = EGraphNodeSizeSource::PersistedNode;
-			++Snapshot.CapturedNodeBoundsCount;
+			AddUnmeasuredDetachedNode(Snapshot, *Node, MoveTemp(NodeSnapshot));
 		}
-		Snapshot.Nodes.Add(Node, MoveTemp(NodeSnapshot));
 	}
 	return Snapshot;
+}
+
+EGraphGeometryCoverage FGraphGeometrySnapshot::GetCoverage() const noexcept
+{
+	const bool bComplete = IsReady() && CapturedNodeBoundsCount == RequestedNodeCount
+						&& CapturedPinCount == RequestedVisiblePinCount;
+	return bComplete ? EGraphGeometryCoverage::Complete : EGraphGeometryCoverage::Incomplete;
 }
 
 const FGraphNodeGeometrySnapshot* FGraphGeometrySnapshot::FindNode(const UEdGraphNode* Node) const noexcept
@@ -627,92 +724,200 @@ const FGraphNodeGeometrySnapshot* FGraphGeometrySnapshot::FindNode(const UEdGrap
 const FGraphPinGeometrySnapshot* FGraphGeometrySnapshot::FindPin(const UEdGraphPin* Pin) const noexcept
 { return Pins.Find(Pin); }
 
+namespace
+{
+class FTargetNodeIndex
+{
+public:
+	explicit FTargetNodeIndex(const UEdGraph& TargetGraph)
+	{
+		TSet<FGuid> SharedGuids;
+		for (const TObjectPtr<UEdGraphNode>& TargetNodePointer : TargetGraph.Nodes)
+		{
+			UEdGraphNode* TargetNode = TargetNodePointer.Get();
+			if (TargetNode == nullptr) { continue; }
+			ByName.Add(TargetNode->GetFName(), TargetNode);
+			if (!TargetNode->NodeGuid.IsValid()) { continue; }
+			if (ByGuid.Contains(TargetNode->NodeGuid)) { SharedGuids.Add(TargetNode->NodeGuid); }
+			else
+			{
+				ByGuid.Add(TargetNode->NodeGuid, TargetNode);
+			}
+		}
+		for (const FGuid& SharedGuid : SharedGuids)
+		{
+			ByGuid.Remove(SharedGuid);
+		}
+	}
+
+	[[nodiscard]]
+	UEdGraphNode* Find(const UEdGraphNode& SourceNode) const
+	{
+		UEdGraphNode* TargetNode = SourceNode.NodeGuid.IsValid() ? ByGuid.FindRef(SourceNode.NodeGuid) : nullptr;
+		return TargetNode != nullptr ? TargetNode : ByName.FindRef(SourceNode.GetFName());
+	}
+
+private:
+	TMap<FGuid, UEdGraphNode*> ByGuid;
+	TMap<FName, UEdGraphNode*> ByName;
+};
+
+[[nodiscard]]
+FGraphNodeGeometrySnapshot RemapNodeSnapshot(const FGraphNodeGeometrySnapshot& Source, const UEdGraphNode& TargetNode)
+{
+	FGraphNodeGeometrySnapshot NodeSnapshot = Source;
+	NodeSnapshot.NodeGuid = TargetNode.NodeGuid;
+	NodeSnapshot.PersistedPosition = FVector2D(TargetNode.NodePosX, TargetNode.NodePosY);
+	NodeSnapshot.Position = NodeSnapshot.PersistedPosition;
+	NodeSnapshot.PositionSource = EGraphNodePositionSource::PersistedNode;
+	if (!Source.Bounds.IsSet()) { return NodeSnapshot; }
+	const FSlateRect& SourceBounds = Source.Bounds.GetValue();
+	const FVector2D Size(SourceBounds.Right - SourceBounds.Left, SourceBounds.Bottom - SourceBounds.Top);
+	NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, Size);
+	return NodeSnapshot;
+}
+
+[[nodiscard]]
+UEdGraphPin* FindUniquePinWithGuid(const UEdGraphNode& Node, const FGuid& Guid, FGuid UEdGraphPin::* Field)
+{
+	if (!Guid.IsValid()) { return nullptr; }
+	UEdGraphPin* Found = nullptr;
+	for (UEdGraphPin* Candidate : Node.Pins)
+	{
+		if (Candidate == nullptr || Candidate->*Field != Guid) { continue; }
+		if (Found != nullptr) { return nullptr; }
+		Found = Candidate;
+	}
+	return Found;
+}
+
+[[nodiscard]]
+UEdGraphPin* FindPinAtCheckedOrdinal(const UEdGraphPin& SourcePin, const UEdGraphNode& TargetNode)
+{
+	const UEdGraphNode* SourceNode = SourcePin.GetOwningNodeUnchecked();
+	const int32 SourcePinIndex = SourceNode != nullptr ? SourceNode->Pins.IndexOfByKey(&SourcePin) : INDEX_NONE;
+	UEdGraphPin* Candidate = TargetNode.Pins.IsValidIndex(SourcePinIndex) ? TargetNode.Pins[SourcePinIndex] : nullptr;
+	const bool bSamePin = Candidate != nullptr && Candidate->Direction == SourcePin.Direction
+					   && Candidate->PinName == SourcePin.PinName;
+	return bSamePin ? Candidate : nullptr;
+}
+
+[[nodiscard]]
+UEdGraphPin* FindTargetPin(const UEdGraphPin& SourcePin, const UEdGraphNode& TargetNode)
+{
+	if (UEdGraphPin* ById = FindUniquePinWithGuid(TargetNode, SourcePin.PinId, &UEdGraphPin::PinId)) { return ById; }
+	if (UEdGraphPin* ByGuid = FindUniquePinWithGuid(TargetNode, SourcePin.PersistentGuid, &UEdGraphPin::PersistentGuid))
+	{
+		return ByGuid;
+	}
+	return FindPinAtCheckedOrdinal(SourcePin, TargetNode);
+}
+
+template<typename SourceType, typename TargetType, typename ValueType, typename ResolverType>
+[[nodiscard]]
+TMap<const SourceType*, TargetType*> KeepUniqueRemapTargets(const TMap<const SourceType*, ValueType>& Entries, ResolverType&& Resolve)
+{
+	TMap<const SourceType*, TargetType*> Matches;
+	TMap<TargetType*, int32> Claims;
+	for (const TPair<const SourceType*, ValueType>& Entry : Entries)
+	{
+		TargetType* Target = Resolve(Entry.Key);
+		if (Target == nullptr) { continue; }
+		Matches.Add(Entry.Key, Target);
+		++Claims.FindOrAdd(Target);
+	}
+	for (auto It = Matches.CreateIterator(); It; ++It)
+	{
+		if (Claims.FindChecked(It.Value()) > 1) { It.RemoveCurrent(); }
+	}
+	return Matches;
+}
+
+[[nodiscard]]
+FGraphPinGeometrySnapshot RemapPinSnapshot(
+	const FGraphPinGeometrySnapshot& Source, const UEdGraphPin& TargetPin, const UEdGraphNode& TargetNode
+)
+{
+	FGraphPinGeometrySnapshot PinSnapshot = Source;
+	PinSnapshot.PinId = TargetPin.PinId;
+	PinSnapshot.NodeGuid = TargetNode.NodeGuid;
+	PinSnapshot.Anchor = FVector2D(TargetNode.NodePosX, TargetNode.NodePosY) + PinSnapshot.NodeOffset;
+	return PinSnapshot;
+}
+
+class FGeometryRemapper
+{
+public:
+	FGeometryRemapper(const UEdGraph& InSourceGraph, const UEdGraph& TargetGraph)
+		: SourceGraph(InSourceGraph)
+		, Targets(TargetGraph)
+	{
+	}
+
+	void RemapNodes(const TMap<const UEdGraphNode*, FGraphNodeGeometrySnapshot>& Nodes, FGraphGeometrySnapshot& Remapped)
+	{
+		NodeRemap = KeepUniqueRemapTargets<UEdGraphNode, UEdGraphNode>(
+			Nodes, [this](const UEdGraphNode* SourceNode) { return TargetFor(SourceNode); }
+		);
+		for (const TPair<const UEdGraphNode*, UEdGraphNode*>& Match : NodeRemap)
+		{
+			const FGraphNodeGeometrySnapshot& Source = Nodes.FindChecked(Match.Key);
+			Remapped.CapturedNodeBoundsCount += Source.HasBounds() ? 1 : 0;
+			Remapped.Nodes.Add(Match.Value, RemapNodeSnapshot(Source, *Match.Value));
+		}
+	}
+
+	void RemapPins(const TMap<const UEdGraphPin*, FGraphPinGeometrySnapshot>& Pins, FGraphGeometrySnapshot& Remapped) const
+	{
+		const TMap<const UEdGraphPin*, UEdGraphPin*> PinRemap = KeepUniqueRemapTargets<UEdGraphPin, UEdGraphPin>(
+			Pins, [this](const UEdGraphPin* SourcePin) { return TargetPinFor(SourcePin); }
+		);
+		for (const TPair<const UEdGraphPin*, UEdGraphPin*>& Match : PinRemap)
+		{
+			const UEdGraphNode& TargetNode = *Match.Value->GetOwningNode();
+			Remapped.Pins.Add(Match.Value, RemapPinSnapshot(Pins.FindChecked(Match.Key), *Match.Value, TargetNode));
+			++Remapped.CapturedPinCount;
+		}
+	}
+
+private:
+	[[nodiscard]]
+	UEdGraphPin* TargetPinFor(const UEdGraphPin* SourcePin) const
+	{
+		const UEdGraphNode* TargetNode = RemappedOwner(SourcePin);
+		return TargetNode != nullptr ? FindTargetPin(*SourcePin, *TargetNode) : nullptr;
+	}
+	[[nodiscard]]
+	UEdGraphNode* TargetFor(const UEdGraphNode* SourceNode) const
+	{
+		if (SourceNode == nullptr || SourceNode->GetGraph() != &SourceGraph) { return nullptr; }
+		return Targets.Find(*SourceNode);
+	}
+
+	[[nodiscard]]
+	UEdGraphNode* RemappedOwner(const UEdGraphPin* SourcePin) const
+	{
+		const UEdGraphNode* SourceNode = SourcePin != nullptr ? SourcePin->GetOwningNodeUnchecked() : nullptr;
+		UEdGraphNode* const* Found = SourceNode != nullptr ? NodeRemap.Find(SourceNode) : nullptr;
+		return Found != nullptr ? *Found : nullptr;
+	}
+
+	const UEdGraph& SourceGraph;
+	FTargetNodeIndex Targets;
+	TMap<const UEdGraphNode*, UEdGraphNode*> NodeRemap;
+};
+} // namespace
+
 FGraphGeometrySnapshot FGraphGeometrySnapshot::RemapToGraph(const UEdGraph& SourceGraph, UEdGraph& TargetGraph) const
 {
 	FGraphGeometrySnapshot Remapped;
 	Remapped.Status = Status;
 	Remapped.Diagnostics = Diagnostics;
 	Remapped.RequestedNodeCount = RequestedNodeCount;
-	Remapped.CapturedNodeBoundsCount = CapturedNodeBoundsCount;
 	Remapped.RequestedVisiblePinCount = RequestedVisiblePinCount;
-	Remapped.CapturedPinCount = CapturedPinCount;
-
-	TMap<FGuid, UEdGraphNode*> TargetNodesByGuid;
-	TMap<FName, UEdGraphNode*> TargetNodesByName;
-	for (const TObjectPtr<UEdGraphNode>& TargetNodePointer : TargetGraph.Nodes)
-	{
-		UEdGraphNode* TargetNode = TargetNodePointer.Get();
-		if (TargetNode == nullptr) { continue; }
-		if (TargetNode->NodeGuid.IsValid()) { TargetNodesByGuid.Add(TargetNode->NodeGuid, TargetNode); }
-		TargetNodesByName.Add(TargetNode->GetFName(), TargetNode);
-	}
-
-	TMap<const UEdGraphNode*, UEdGraphNode*> NodeRemap;
-	for (const TPair<const UEdGraphNode*, FGraphNodeGeometrySnapshot>& Pair : Nodes)
-	{
-		const UEdGraphNode* SourceNode = Pair.Key;
-		if (SourceNode == nullptr || SourceNode->GetGraph() != &SourceGraph) { continue; }
-		UEdGraphNode* TargetNode = SourceNode->NodeGuid.IsValid() ? TargetNodesByGuid.FindRef(SourceNode->NodeGuid)
-																  : nullptr;
-		if (TargetNode == nullptr) { TargetNode = TargetNodesByName.FindRef(SourceNode->GetFName()); }
-		if (TargetNode == nullptr) { continue; }
-
-		FGraphNodeGeometrySnapshot NodeSnapshot = Pair.Value;
-		NodeSnapshot.NodeGuid = TargetNode->NodeGuid;
-		NodeSnapshot.PersistedPosition = FVector2D(TargetNode->NodePosX, TargetNode->NodePosY);
-		NodeSnapshot.Position = NodeSnapshot.PersistedPosition;
-		NodeSnapshot.PositionSource = EGraphNodePositionSource::PersistedNode;
-		if (Pair.Value.Bounds.IsSet())
-		{
-			const FSlateRect& SourceBounds = Pair.Value.Bounds.GetValue();
-			const FVector2D Size(SourceBounds.Right - SourceBounds.Left, SourceBounds.Bottom - SourceBounds.Top);
-			NodeSnapshot.Bounds = FSlateRect::FromPointAndExtent(NodeSnapshot.Position, Size);
-		}
-		Remapped.Nodes.Add(TargetNode, MoveTemp(NodeSnapshot));
-		NodeRemap.Add(SourceNode, TargetNode);
-	}
-
-	for (const TPair<const UEdGraphPin*, FGraphPinGeometrySnapshot>& Pair : Pins)
-	{
-		const UEdGraphPin* SourcePin = Pair.Key;
-		const UEdGraphNode* SourceNode = SourcePin != nullptr ? SourcePin->GetOwningNodeUnchecked() : nullptr;
-		UEdGraphNode* const* TargetNodePointer = SourceNode != nullptr ? NodeRemap.Find(SourceNode) : nullptr;
-		UEdGraphNode* TargetNode = TargetNodePointer != nullptr ? *TargetNodePointer : nullptr;
-		if (SourcePin == nullptr || TargetNode == nullptr) { continue; }
-
-		UEdGraphPin* TargetPin = nullptr;
-		for (UEdGraphPin* Candidate : TargetNode->Pins)
-		{
-			if (Candidate != nullptr && Candidate->PinId == SourcePin->PinId)
-			{
-				TargetPin = Candidate;
-				break;
-			}
-		}
-		if (TargetPin == nullptr && SourcePin->PersistentGuid.IsValid())
-		{
-			for (UEdGraphPin* Candidate : TargetNode->Pins)
-			{
-				if (Candidate != nullptr && Candidate->PersistentGuid == SourcePin->PersistentGuid)
-				{
-					TargetPin = Candidate;
-					break;
-				}
-			}
-		}
-		if (TargetPin == nullptr)
-		{
-			const int32 SourcePinIndex = SourceNode->Pins.IndexOfByKey(SourcePin);
-			if (TargetNode->Pins.IsValidIndex(SourcePinIndex)) { TargetPin = TargetNode->Pins[SourcePinIndex]; }
-		}
-		if (TargetPin == nullptr) { continue; }
-
-		FGraphPinGeometrySnapshot PinSnapshot = Pair.Value;
-		PinSnapshot.PinId = TargetPin->PinId;
-		PinSnapshot.NodeGuid = TargetNode->NodeGuid;
-		PinSnapshot.Anchor = FVector2D(TargetNode->NodePosX, TargetNode->NodePosY) + PinSnapshot.NodeOffset;
-		Remapped.Pins.Add(TargetPin, MoveTemp(PinSnapshot));
-	}
+	FGeometryRemapper Remapper(SourceGraph, TargetGraph);
+	Remapper.RemapNodes(Nodes, Remapped);
+	Remapper.RemapPins(Pins, Remapped);
 	return Remapped;
 }
 } // namespace GraphFormatter::K2

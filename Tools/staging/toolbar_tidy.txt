@@ -1,0 +1,9 @@
+Source/GraphFormatter/Private/FormatChoice.cpp
+Source/GraphFormatter/Private/FormatterToolbar.cpp
+Source/GraphFormatter/Private/FormatterCommands.cpp
+Source/GraphFormatter/Private/Formatter.cpp
+Source/GraphFormatter/Private/FormatterModule.cpp
+Source/GraphFormatter/Private/GraphFormattingStyle.cpp
+Source/GraphFormatter/Private/Tests/FormatterToolbarTests.cpp
+Source/GraphFormatter/Private/Tests/GraphFormattingStyleTests.cpp
+Source/GraphFormatter/Private/Tests/GraphFormattingStyleRules.Spec.cpp

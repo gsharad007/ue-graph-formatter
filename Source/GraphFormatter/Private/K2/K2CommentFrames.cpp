@@ -5,8 +5,31 @@
 
 #include "K2/K2CommentFrames.h"
 
+#include "K2/K2Geometry.h"
+
 namespace GraphFormatter::K2
 {
+namespace
+{
+constexpr double SliceGapCells = 2.0;
+constexpr double StillNodeOverlapTolerance = 0.0;
+
+[[nodiscard]]
+double CeilToStep(const double Value, const double Step)
+{ return FMath::CeilToDouble(Value / Step) * Step; }
+
+[[nodiscard]]
+FBox2D SnapOutward(const FBox2D& Box, const double Step)
+{
+	FBox2D Snapped = Box;
+	Snapped.Min.X = FMath::FloorToDouble(Box.Min.X / Step) * Step;
+	Snapped.Min.Y = FMath::FloorToDouble(Box.Min.Y / Step) * Step;
+	Snapped.Max.X = FMath::CeilToDouble(Box.Max.X / Step) * Step;
+	Snapped.Max.Y = FMath::CeilToDouble(Box.Max.Y / Step) * Step;
+	return Snapped;
+}
+} // namespace
+
 FBox2D MakeCommentFrame(const TConstArrayView<FBox2D> MemberBoxes, const double Padding, const double Grid)
 {
 	FBox2D Box(EForceInit::ForceInit);
@@ -15,304 +38,526 @@ FBox2D MakeCommentFrame(const TConstArrayView<FBox2D> MemberBoxes, const double 
 		Box += Member;
 	}
 	if (!Box.bIsValid) { return Box; }
-	Box = Box.ExpandBy(FMath::Max(0.0, Padding));
-	const double Step = FMath::Max(1.0, Grid);
-	Box.Min.X = FMath::FloorToDouble(Box.Min.X / Step) * Step;
-	Box.Min.Y = FMath::FloorToDouble(Box.Min.Y / Step) * Step;
-	Box.Max.X = FMath::CeilToDouble(Box.Max.X / Step) * Step;
-	Box.Max.Y = FMath::CeilToDouble(Box.Max.Y / Step) * Step;
-	return Box;
+	return SnapOutward(Box.ExpandBy(FMath::Max(0.0, Padding)), FMath::Max(1.0, Grid));
 }
 
 namespace
 {
+[[nodiscard]]
+FBox2D FrameOfMembers(
+	const TConstArrayView<FBox2D> NodeBoxes, const TConstArrayView<int32> Members, const FCommentFrameSpacing& Spacing
+)
+{
+	TArray<FBox2D> Boxes;
+	Boxes.Reserve(Members.Num());
+	for (const int32 Member : Members)
+	{
+		Boxes.Add(NodeBoxes[Member]);
+	}
+	return MakeCommentFrame(Boxes, Spacing.Padding, Spacing.Grid);
+}
+
+[[nodiscard]]
 TArray<FBox2D> MakeGroupFrames(
-	const TConstArrayView<FBox2D> NodeBoxes, const TConstArrayView<TArray<int32>> Groups, const double Padding, const double Grid
+	const TConstArrayView<FBox2D> NodeBoxes, const TConstArrayView<TArray<int32>> Groups, const FCommentFrameSpacing& Spacing
 )
 {
 	TArray<FBox2D> Frames;
 	Frames.Reserve(Groups.Num());
 	for (const TArray<int32>& Group : Groups)
 	{
-		TArray<FBox2D> Boxes;
-		Boxes.Reserve(Group.Num());
-		for (const int32 Member : Group)
-		{
-			Boxes.Add(NodeBoxes[Member]);
-		}
-		Frames.Add(MakeCommentFrame(Boxes, Padding, Grid));
+		Frames.Add(FrameOfMembers(NodeBoxes, Group, Spacing));
 	}
 	return Frames;
 }
 
-bool SharesMember(const TArray<int32>& First, const TArray<int32>& Second)
+enum class EGroupNesting : uint8
 {
-	return First.ContainsByPredicate([&Second](const int32 Member) { return Second.Contains(Member); });
+	Apart,
+	Nested,
+};
+
+enum class EGroupCover : uint8
+{
+	Partial,
+	Whole,
+};
+
+[[nodiscard]]
+EGroupCover GroupCover(const TArray<int32>& Outer, const TArray<int32>& Inner)
+{
+	const bool bMissing = Inner.ContainsByPredicate([&Outer](const int32 Member) { return !Outer.Contains(Member); });
+	return bMissing ? EGroupCover::Partial : EGroupCover::Whole;
 }
 
-// Same test as the C1 report: touching boxes count as overlapping.
-bool FramesMeet(const TConstArrayView<TArray<int32>> Groups, const TArray<FBox2D>& Frames, const int32 First, const int32 Second)
+[[nodiscard]]
+EGroupNesting GroupNesting(const TArray<int32>& First, const TArray<int32>& Second)
 {
-	return !Groups[First].IsEmpty() && !Groups[Second].IsEmpty() && !SharesMember(Groups[First], Groups[Second])
-		&& Frames[First].Intersect(Frames[Second]);
-}
-bool EnclosesStrictly(const FBox2D& Outer, const FBox2D& Inner)
-{
-	if (!Outer.bIsValid || !Inner.bIsValid) { return false; }
-	const bool bContains = Inner.Min.X >= Outer.Min.X && Inner.Max.X <= Outer.Max.X && Inner.Min.Y >= Outer.Min.Y
-						&& Inner.Max.Y <= Outer.Max.Y;
-	const FVector2D OuterSize = Outer.GetSize();
-	const FVector2D InnerSize = Inner.GetSize();
-	return bContains && (OuterSize.X > InnerSize.X || OuterSize.Y > InnerSize.Y);
+	const bool bNested = GroupCover(First, Second) == EGroupCover::Whole || GroupCover(Second, First) == EGroupCover::Whole;
+	return bNested ? EGroupNesting::Nested : EGroupNesting::Apart;
 }
 
-/** One side shift of Pushed past Kept, moving the nodes at or right of Line in rows BandTop..BandBottom. */
-TOptional<FCommentFrameSideShift> TrySideShift(
-	TConstArrayView<FBox2D> NodeBoxes,
-	TConstArrayView<TArray<int32>> Groups,
-	const TArray<FBox2D>& Frames,
-	double Padding,
-	double Grid,
-	int32 Kept,
-	int32 Pushed,
-	double Line,
-	double Delta,
-	double BandTop,
-	double BandBottom
-);
-} // namespace
+enum class EFrameContact : uint8
+{
+	Apart,
+	Meeting,
+};
 
-TArray<TArray<int32>> SplitCommentSlices(
-	const TConstArrayView<FBox2D> NodeBoxes,
-	const TConstArrayView<bool> Counted,
-	const TConstArrayView<int32> Members,
-	const double Padding,
-	const double Grid,
-	const double SliceGap
+[[nodiscard]]
+EFrameContact FrameContactOf(
+	const TConstArrayView<TArray<int32>> Groups, const TArray<FBox2D>& Frames, const int32 First, const int32 Second
 )
 {
-	const auto BoxOf = [&](const TArray<int32>& Slice)
+	const bool bBothHaveMembers = !Groups[First].IsEmpty() && !Groups[Second].IsEmpty();
+	const bool bMeet = bBothHaveMembers && GroupNesting(Groups[First], Groups[Second]) == EGroupNesting::Apart
+					&& Frames[First].Intersect(Frames[Second]);
+	return bMeet ? EFrameContact::Meeting : EFrameContact::Apart;
+}
+
+class FSliceEnclosure
+{
+public:
+	FSliceEnclosure(
+		const TConstArrayView<FBox2D> InNodeBoxes,
+		const TConstArrayView<EEnclosureCounting> InCounting,
+		const FCommentFrameSpacing& InSpacing
+	)
+		: NodeBoxes(InNodeBoxes)
+		, Counting(InCounting)
+		, Spacing(InSpacing)
 	{
-		TArray<FBox2D> Boxes;
-		for (const int32 Member : Slice)
-		{
-			Boxes.Add(NodeBoxes[Member]);
-		}
-		return MakeCommentFrame(Boxes, Padding, Grid);
-	};
-	const auto CountEnclosed = [&](const FBox2D& Frame, const TConstArrayView<int32> Excluded)
+	}
+
+	[[nodiscard]]
+	int32 Count(const TConstArrayView<int32> Slice, const TConstArrayView<int32> Excluded) const
 	{
-		int32 Count = 0;
+		const FBox2D Frame = FrameOfMembers(NodeBoxes, Slice, Spacing);
+		int32 Enclosed = 0;
 		for (int32 Node = 0; Node < NodeBoxes.Num(); ++Node)
 		{
-			const bool bCounted = Counted.IsValidIndex(Node) && Counted[Node] && !Excluded.Contains(Node);
-			Count += bCounted && EnclosesStrictly(Frame, NodeBoxes[Node]) ? 1 : 0;
+			const bool bCounted = IsCounted(Node) && !Excluded.Contains(Node);
+			Enclosed += bCounted && StrictlyContains(Frame, NodeBoxes[Node]) ? 1 : 0;
 		}
-		return Count;
-	};
-	TArray<int32> Whole(Members.GetData(), Members.Num());
-	TArray<int32> Sorted = Whole;
+		return Enclosed;
+	}
+
+private:
+	[[nodiscard]]
+	bool IsCounted(const int32 Node) const
+	{ return Counting.IsValidIndex(Node) && Counting[Node] == EEnclosureCounting::Count; }
+
+	TConstArrayView<FBox2D> NodeBoxes;
+	TConstArrayView<EEnclosureCounting> Counting;
+	FCommentFrameSpacing Spacing;
+};
+
+[[nodiscard]]
+TArray<int32> MembersTopToBottom(const TConstArrayView<FBox2D> NodeBoxes, const TConstArrayView<int32> Members)
+{
+	TArray<int32> Sorted(Members.GetData(), Members.Num());
 	Sorted.StableSort([&NodeBoxes](const int32 Left, const int32 Right)
 					  { return NodeBoxes[Left].Min.Y < NodeBoxes[Right].Min.Y; });
+	return Sorted;
+}
+
+[[nodiscard]]
+TArray<TArray<int32>> SlicesSeparatedByGap(
+	const TConstArrayView<FBox2D> NodeBoxes, const TArray<int32>& SortedMembers, const double SliceGap
+)
+{
 	TArray<TArray<int32>> Slices;
 	double SliceBottom = TNumericLimits<double>::Lowest();
-	for (const int32 Member : Sorted)
+	for (const int32 Member : SortedMembers)
 	{
 		if (Slices.IsEmpty() || NodeBoxes[Member].Min.Y - SliceBottom >= SliceGap) { Slices.AddDefaulted(); }
 		Slices.Last().Add(Member);
 		SliceBottom = FMath::Max(SliceBottom, NodeBoxes[Member].Max.Y);
 	}
+	return Slices;
+}
+
+void MergeSlicesThatEncloseNoMore(
+	TArray<TArray<int32>>& Slices, const FSliceEnclosure& Enclosure, const TConstArrayView<int32> Members
+)
+{
 	for (int32 Index = Slices.Num() - 1; Index > 0; --Index)
 	{
 		TArray<int32> Joined = Slices[Index - 1];
 		Joined.Append(Slices[Index]);
-		if (CountEnclosed(BoxOf(Joined), Members)
-			<= CountEnclosed(BoxOf(Slices[Index - 1]), Members) + CountEnclosed(BoxOf(Slices[Index]), Members))
-		{
-			Slices[Index - 1].Append(Slices[Index]);
-			Slices.RemoveAt(Index);
-		}
+		const int32 Separate = Enclosure.Count(Slices[Index - 1], Members) + Enclosure.Count(Slices[Index], Members);
+		if (Enclosure.Count(Joined, Members) > Separate) { continue; }
+		Slices[Index - 1].Append(Slices[Index]);
+		Slices.RemoveAt(Index);
 	}
-	if (Slices.Num() < 2) { return { MoveTemp(Whole) }; }
-	int32 SplitEnclosed = 0;
+}
+
+[[nodiscard]]
+int32 EnclosedBySlices(const TArray<TArray<int32>>& Slices, const FSliceEnclosure& Enclosure)
+{
+	int32 Enclosed = 0;
 	for (const TArray<int32>& Slice : Slices)
 	{
-		SplitEnclosed += CountEnclosed(BoxOf(Slice), Slice);
+		Enclosed += Enclosure.Count(Slice, Slice);
 	}
-	if (SplitEnclosed >= CountEnclosed(BoxOf(Whole), Members)) { return { MoveTemp(Whole) }; }
+	return Enclosed;
+}
+} // namespace
+
+TArray<TArray<int32>> SplitCommentSlices(
+	const TConstArrayView<FBox2D> NodeBoxes,
+	const TConstArrayView<EEnclosureCounting> Counting,
+	const TConstArrayView<int32> Members,
+	const FCommentFrameSpacing& Spacing
+)
+{
+	const FSliceEnclosure Enclosure(NodeBoxes, Counting, Spacing);
+	const TArray<int32> SortedMembers = MembersTopToBottom(NodeBoxes, Members);
+	TArray<TArray<int32>> Slices = SlicesSeparatedByGap(NodeBoxes, SortedMembers, SliceGapCells * Spacing.Cell);
+	MergeSlicesThatEncloseNoMore(Slices, Enclosure, Members);
+	TArray<int32> Whole(Members.GetData(), Members.Num());
+	if (Slices.Num() < 2) { return { MoveTemp(Whole) }; }
+	if (EnclosedBySlices(Slices, Enclosure) >= Enclosure.Count(Whole, Members)) { return { MoveTemp(Whole) }; }
 	return Slices;
 }
 
-TOptional<FCommentFrameShift> FindCommentFrameShift(
-	const TConstArrayView<FBox2D> NodeBoxes,
-	const TConstArrayView<TArray<int32>> Groups,
-	const double Padding,
-	const double Grid,
-	const double Cell
-)
+namespace
 {
-	const TArray<FBox2D> Frames = MakeGroupFrames(NodeBoxes, Groups, Padding, Grid);
-	TOptional<FCommentFrameShift> Best;
-	for (int32 First = 0; First < Groups.Num(); ++First)
+struct FFrameScene
+{
+	TConstArrayView<FBox2D> NodeBoxes;
+	TConstArrayView<TArray<int32>> Groups;
+	FCommentFrameSpacing Spacing;
+	TArray<FBox2D> Frames;
+};
+
+[[nodiscard]]
+FFrameScene MakeFrameScene(
+	const TConstArrayView<FBox2D> NodeBoxes, const TConstArrayView<TArray<int32>> Groups, const FCommentFrameSpacing& Spacing
+)
+{ return FFrameScene{ NodeBoxes, Groups, Spacing, MakeGroupFrames(NodeBoxes, Groups, Spacing) }; }
+
+class FDownShiftSearch
+{
+public:
+	explicit FDownShiftSearch(const FFrameScene& InScene)
+		: Scene(InScene)
 	{
-		for (int32 Second = First + 1; Second < Groups.Num(); ++Second)
+	}
+
+	[[nodiscard]]
+	TOptional<FCommentFrameShift> Find() const
+	{
+		TOptional<FCommentFrameShift> Best;
+		for (int32 First = 0; First < Scene.Groups.Num(); ++First)
 		{
-			if (!FramesMeet(Groups, Frames, First, Second)) { continue; }
-			for (const bool bFirstAbove : { true, false })
+			for (int32 Second = First + 1; Second < Scene.Groups.Num(); ++Second)
 			{
-				const int32 Upper = bFirstAbove ? First : Second;
-				const int32 Lower = bFirstAbove ? Second : First;
-				const double Line = Frames[Lower].Min.Y;
-				const bool bSeparated = !Groups[Upper].ContainsByPredicate([&](const int32 Member)
-																		   { return NodeBoxes[Member].Min.Y >= Line; });
-				if (!bSeparated || (Best.IsSet() && Line >= Best->Line)) { continue; }
-				const double Needed = Frames[Upper].Max.Y + FMath::Max(1.0, Grid) - Line;
-				const double Step = FMath::Max(1.0, Cell);
-				Best = FCommentFrameShift{ Line, FMath::CeilToDouble(Needed / Step) * Step };
+				ConsiderPair(First, Second, Best);
 			}
 		}
+		return Best;
 	}
-	return Best;
+
+private:
+	void ConsiderPair(const int32 First, const int32 Second, TOptional<FCommentFrameShift>& Best) const
+	{
+		if (FrameContactOf(Scene.Groups, Scene.Frames, First, Second) == EFrameContact::Apart) { return; }
+		ConsiderUpperLower(First, Second, Best);
+		ConsiderUpperLower(Second, First, Best);
+	}
+
+	void ConsiderUpperLower(const int32 Upper, const int32 Lower, TOptional<FCommentFrameShift>& Best) const
+	{
+		const double Line = Scene.Frames[Lower].Min.Y;
+		const bool bNotHigherThanBest = Best.IsSet() && Line >= Best->Line;
+		if (!IsGroupAboveLine(Upper, Line) || bNotHigherThanBest) { return; }
+		const double Needed = Scene.Frames[Upper].Max.Y + FMath::Max(1.0, Scene.Spacing.Grid) - Line;
+		Best = FCommentFrameShift{ Line, CeilToStep(Needed, FMath::Max(1.0, Scene.Spacing.Cell)) };
+	}
+
+	[[nodiscard]]
+	bool IsGroupAboveLine(const int32 Group, const double Line) const
+	{
+		return !Scene.Groups[Group].ContainsByPredicate([this, Line](const int32 Member)
+														{ return Scene.NodeBoxes[Member].Min.Y >= Line; });
+	}
+
+	const FFrameScene& Scene;
+};
+} // namespace
+
+TOptional<FCommentFrameShift> FindCommentFrameShift(
+	const TConstArrayView<FBox2D> NodeBoxes, const TConstArrayView<TArray<int32>> Groups, const FCommentFrameSpacing& Spacing
+)
+{
+	const FFrameScene Scene = MakeFrameScene(NodeBoxes, Groups, Spacing);
+	return FDownShiftSearch(Scene).Find();
 }
+
+namespace
+{
+struct FBandSpan
+{
+	double Top = 0.0;
+	double Bottom = 0.0;
+};
+
+struct FSideShiftCandidate
+{
+	int32 Kept = INDEX_NONE;
+	int32 Pushed = INDEX_NONE;
+	double Line = 0.0;
+	double Delta = 0.0;
+	FBandSpan Band;
+};
+
+[[nodiscard]]
+bool IsWider(const FBandSpan& Span, const FBandSpan& Other)
+{ return Span.Top < Other.Top || Span.Bottom > Other.Bottom; }
+
+[[nodiscard]]
+TBitArray<> MaskOf(const TArray<int32>& Indices, const int32 Count)
+{
+	TBitArray<> Mask(false, Count);
+	for (const int32 Index : Indices)
+	{
+		Mask[Index] = true;
+	}
+	return Mask;
+}
+
+[[nodiscard]]
+bool IsPartlyMoved(const TArray<int32>& Members, const TBitArray<>& MovedMask)
+{
+	const bool bAnyMoved = Members.ContainsByPredicate([&MovedMask](const int32 Member) { return MovedMask[Member]; });
+	const bool bAnyKept = Members.ContainsByPredicate([&MovedMask](const int32 Member) { return !MovedMask[Member]; });
+	return bAnyMoved && bAnyKept;
+}
+
+[[nodiscard]]
+bool OverlapsStillNode(const FBox2D& Moved, const TBitArray<>& MovedMask, const TArray<FBox2D>& Boxes)
+{
+	for (int32 Other = 0; Other < Boxes.Num(); ++Other)
+	{
+		if (!MovedMask[Other] && HasPositiveAreaIntersection(Moved, Boxes[Other], StillNodeOverlapTolerance))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+class FSideShiftSearch
+{
+public:
+	FSideShiftSearch(const FFrameScene& InScene, const TConstArrayView<int32> InNodeBands)
+		: Scene(InScene)
+		, NodeBands(InNodeBands)
+	{
+	}
+
+	[[nodiscard]]
+	TOptional<FCommentFrameSideShift> Find() const
+	{
+		for (const TPair<int32, int32>& Pair : MeetingPairsLeftToRight())
+		{
+			TOptional<FCommentFrameSideShift> Shift = TryPair(Pair.Key, Pair.Value);
+			if (Shift.IsSet()) { return Shift; }
+		}
+		return {};
+	}
+
+private:
+	[[nodiscard]]
+	TArray<TPair<int32, int32>> MeetingPairsLeftToRight() const
+	{
+		TArray<TPair<int32, int32>> Pairs;
+		for (int32 First = 0; First < Scene.Groups.Num(); ++First)
+		{
+			for (int32 Second = First + 1; Second < Scene.Groups.Num(); ++Second)
+			{
+				if (FrameContactOf(Scene.Groups, Scene.Frames, First, Second) == EFrameContact::Meeting)
+				{
+					Pairs.Add(LeftThenRight(First, Second));
+				}
+			}
+		}
+		Pairs.StableSort([this](const TPair<int32, int32>& Left, const TPair<int32, int32>& Right)
+						 { return Scene.Frames[Left.Value].Min.X < Scene.Frames[Right.Value].Min.X; });
+		return Pairs;
+	}
+
+	[[nodiscard]]
+	TPair<int32, int32> LeftThenRight(const int32 First, const int32 Second) const
+	{
+		const bool bFirstLeft = Scene.Frames[First].Min.X <= Scene.Frames[Second].Min.X;
+		return bFirstLeft ? TPair<int32, int32>(First, Second) : TPair<int32, int32>(Second, First);
+	}
+
+	[[nodiscard]]
+	TOptional<FCommentFrameSideShift> TryPair(const int32 Kept, const int32 Pushed) const
+	{
+		const double Line = Scene.Frames[Pushed].Min.X;
+		const double Overlap = Scene.Frames[Kept].Max.X + FMath::Max(1.0, Scene.Spacing.Grid) - Line;
+		const double Delta = CeilToStep(Overlap, FMath::Max(1.0, Scene.Spacing.Cell));
+		if (Delta <= 0.0) { return {}; }
+		const FBandSpan FramesSpan = FramePairSpan(Kept, Pushed);
+		const FBandSpan PieceSpan = SharedBandSpan(Kept, Pushed, FramesSpan);
+		FSideShiftCandidate Candidate{ Kept, Pushed, Line, Delta, PieceSpan };
+		TOptional<FCommentFrameSideShift> Shift = TrySideShift(Candidate);
+		if (Shift.IsSet() || !IsWider(PieceSpan, FramesSpan)) { return Shift; }
+		Candidate.Band = FramesSpan;
+		return TrySideShift(Candidate);
+	}
+
+	[[nodiscard]]
+	FBandSpan FramePairSpan(const int32 Kept, const int32 Pushed) const
+	{
+		const FBox2D& KeptFrame = Scene.Frames[Kept];
+		const FBox2D& PushedFrame = Scene.Frames[Pushed];
+		return FBandSpan{ FMath::Min(KeptFrame.Min.Y, PushedFrame.Min.Y), FMath::Max(KeptFrame.Max.Y, PushedFrame.Max.Y) };
+	}
+
+	[[nodiscard]]
+	int32 BandOf(const int32 Node) const
+	{ return NodeBands.IsValidIndex(Node) ? NodeBands[Node] : INDEX_NONE; }
+
+	void AddBandsOf(const int32 Group, TSet<int32>& Bands) const
+	{
+		for (const int32 Member : Scene.Groups[Group])
+		{
+			if (BandOf(Member) != INDEX_NONE) { Bands.Add(BandOf(Member)); }
+		}
+	}
+
+	[[nodiscard]]
+	FBandSpan SharedBandSpan(const int32 Kept, const int32 Pushed, const FBandSpan& FramesSpan) const
+	{
+		TSet<int32> Bands;
+		AddBandsOf(Kept, Bands);
+		AddBandsOf(Pushed, Bands);
+		FBandSpan Span = FramesSpan;
+		for (int32 Node = 0; Node < Scene.NodeBoxes.Num(); ++Node)
+		{
+			if (BandOf(Node) == INDEX_NONE || !Bands.Contains(BandOf(Node))) { continue; }
+			Span.Top = FMath::Min(Span.Top, Scene.NodeBoxes[Node].Min.Y);
+			Span.Bottom = FMath::Max(Span.Bottom, Scene.NodeBoxes[Node].Max.Y);
+		}
+		return Span;
+	}
+
+	[[nodiscard]]
+	TOptional<FCommentFrameSideShift> TrySideShift(const FSideShiftCandidate& Candidate) const
+	{
+		TArray<int32> MovedNodes = NodesToPush(Candidate);
+		const TBitArray<> MovedMask = MaskOf(MovedNodes, Scene.NodeBoxes.Num());
+		const TArray<FBox2D> MovedBoxes = ShiftedBoxes(MovedNodes, Candidate.Delta);
+		if (LandsOnStillNode(MovedNodes, MovedMask, MovedBoxes)) { return {}; }
+		if (SplitsThirdComment(Candidate, MovedMask)) { return {}; }
+		const TArray<FBox2D> MovedFrames = MakeGroupFrames(MovedBoxes, Scene.Groups, Scene.Spacing);
+		if (FrameContactOf(Scene.Groups, MovedFrames, Candidate.Kept, Candidate.Pushed) == EFrameContact::Meeting)
+		{
+			return {};
+		}
+		if (CreatesNewFrameOverlap(MovedFrames)) { return {}; }
+		return FCommentFrameSideShift{
+			Candidate.Line, Candidate.Delta,  Candidate.Band.Top,   Candidate.Band.Bottom,
+			Candidate.Kept, Candidate.Pushed, MoveTemp(MovedNodes),
+		};
+	}
+
+	[[nodiscard]]
+	TArray<int32> NodesToPush(const FSideShiftCandidate& Candidate) const
+	{
+		TArray<int32> MovedNodes;
+		for (int32 Node = 0; Node < Scene.NodeBoxes.Num(); ++Node)
+		{
+			const FBox2D& NodeBox = Scene.NodeBoxes[Node];
+			const bool bRightOfLine = NodeBox.Min.X >= Candidate.Line;
+			const bool bInBand = NodeBox.Min.Y < Candidate.Band.Bottom && NodeBox.Max.Y > Candidate.Band.Top;
+			if (bRightOfLine && bInBand && !Scene.Groups[Candidate.Kept].Contains(Node)) { MovedNodes.Add(Node); }
+		}
+		return MovedNodes;
+	}
+
+	[[nodiscard]]
+	TArray<FBox2D> ShiftedBoxes(const TArray<int32>& MovedNodes, const double Delta) const
+	{
+		TArray<FBox2D> MovedBoxes(Scene.NodeBoxes.GetData(), Scene.NodeBoxes.Num());
+		for (const int32 Node : MovedNodes)
+		{
+			MovedBoxes[Node] = Scene.NodeBoxes[Node].ShiftBy(FVector2D(Delta, 0.0));
+		}
+		return MovedBoxes;
+	}
+
+	[[nodiscard]]
+	static bool LandsOnStillNode(const TArray<int32>& MovedNodes, const TBitArray<>& MovedMask, const TArray<FBox2D>& MovedBoxes)
+	{
+		return MovedNodes.ContainsByPredicate([&](const int32 Node)
+											  { return OverlapsStillNode(MovedBoxes[Node], MovedMask, MovedBoxes); });
+	}
+
+	[[nodiscard]]
+	bool SplitsThirdComment(const FSideShiftCandidate& Candidate, const TBitArray<>& MovedMask) const
+	{
+		for (int32 Group = 0; Group < Scene.Groups.Num(); ++Group)
+		{
+			if (GroupRoleFor(Group, Candidate) == EGroupRole::PairOrHolder) { continue; }
+			if (IsPartlyMoved(Scene.Groups[Group], MovedMask)) { return true; }
+		}
+		return false;
+	}
+
+	enum class EGroupRole : uint8
+	{
+		Third,
+		PairOrHolder,
+	};
+
+	[[nodiscard]]
+	EGroupRole GroupRoleFor(const int32 Group, const FSideShiftCandidate& Candidate) const
+	{
+		const TArray<int32>& Members = Scene.Groups[Group];
+		const bool bHoldsPair = GroupCover(Members, Scene.Groups[Candidate.Kept]) == EGroupCover::Whole
+							 && GroupCover(Members, Scene.Groups[Candidate.Pushed]) == EGroupCover::Whole;
+		const bool bPairOrHolder = Group == Candidate.Kept || Group == Candidate.Pushed || bHoldsPair;
+		return bPairOrHolder ? EGroupRole::PairOrHolder : EGroupRole::Third;
+	}
+
+	[[nodiscard]]
+	bool CreatesNewFrameOverlap(const TArray<FBox2D>& MovedFrames) const
+	{
+		for (int32 First = 0; First < Scene.Groups.Num(); ++First)
+		{
+			for (int32 Second = First + 1; Second < Scene.Groups.Num(); ++Second)
+			{
+				if (StartsToMeet(MovedFrames, First, Second)) { return true; }
+			}
+		}
+		return false;
+	}
+
+	[[nodiscard]]
+	bool StartsToMeet(const TArray<FBox2D>& MovedFrames, const int32 First, const int32 Second) const
+	{
+		return FrameContactOf(Scene.Groups, MovedFrames, First, Second) == EFrameContact::Meeting
+			&& FrameContactOf(Scene.Groups, Scene.Frames, First, Second) == EFrameContact::Apart;
+	}
+
+	const FFrameScene& Scene;
+	TConstArrayView<int32> NodeBands;
+};
+} // namespace
 
 TOptional<FCommentFrameSideShift> FindCommentFrameSideShift(
 	const TConstArrayView<FBox2D> NodeBoxes,
 	const TConstArrayView<int32> NodeBands,
 	const TConstArrayView<TArray<int32>> Groups,
-	const double Padding,
-	const double Grid,
-	const double Cell
+	const FCommentFrameSpacing& Spacing
 )
 {
-	const TArray<FBox2D> Frames = MakeGroupFrames(NodeBoxes, Groups, Padding, Grid);
-	const auto BandOf = [&NodeBands](const int32 Node)
-	{ return NodeBands.IsValidIndex(Node) ? NodeBands[Node] : INDEX_NONE; };
-	TArray<TPair<int32, int32>> Pairs;
-	for (int32 First = 0; First < Groups.Num(); ++First)
-	{
-		for (int32 Second = First + 1; Second < Groups.Num(); ++Second)
-		{
-			if (!FramesMeet(Groups, Frames, First, Second)) { continue; }
-			const bool bFirstLeft = Frames[First].Min.X <= Frames[Second].Min.X;
-			Pairs.Add(bFirstLeft ? TPair<int32, int32>(First, Second) : TPair<int32, int32>(Second, First));
-		}
-	}
-	Pairs.StableSort([&Frames](const TPair<int32, int32>& Left, const TPair<int32, int32>& Right)
-					 { return Frames[Left.Value].Min.X < Frames[Right.Value].Min.X; });
-	for (const TPair<int32, int32>& Pair : Pairs)
-	{
-		const int32 Kept = Pair.Key;
-		const int32 Pushed = Pair.Value;
-		const double Line = Frames[Pushed].Min.X;
-		TSet<int32> Bands;
-		const double FramesTop = FMath::Min(Frames[Kept].Min.Y, Frames[Pushed].Min.Y);
-		const double FramesBottom = FMath::Max(Frames[Kept].Max.Y, Frames[Pushed].Max.Y);
-		double PieceTop = FramesTop;
-		double PieceBottom = FramesBottom;
-		for (const int32 Group : { Kept, Pushed })
-		{
-			for (const int32 Member : Groups[Group])
-			{
-				if (BandOf(Member) != INDEX_NONE) { Bands.Add(BandOf(Member)); }
-			}
-		}
-		for (int32 Node = 0; Node < NodeBoxes.Num(); ++Node)
-		{
-			if (BandOf(Node) == INDEX_NONE || !Bands.Contains(BandOf(Node))) { continue; }
-			PieceTop = FMath::Min(PieceTop, NodeBoxes[Node].Min.Y);
-			PieceBottom = FMath::Max(PieceBottom, NodeBoxes[Node].Max.Y);
-		}
-		const double Step = FMath::Max(1.0, Cell);
-		const double Delta = FMath::CeilToDouble((Frames[Kept].Max.X + FMath::Max(1.0, Grid) - Line) / Step) * Step;
-		if (Delta <= 0.0) { continue; }
-		const TOptional<FCommentFrameSideShift> Shift =
-			TrySideShift(NodeBoxes, Groups, Frames, Padding, Grid, Kept, Pushed, Line, Delta, PieceTop, PieceBottom);
-		if (Shift.IsSet()) { return Shift; }
-		const bool bNarrower = PieceTop < FramesTop || PieceBottom > FramesBottom;
-		if (!bNarrower) { continue; }
-		const TOptional<FCommentFrameSideShift> Narrow =
-			TrySideShift(NodeBoxes, Groups, Frames, Padding, Grid, Kept, Pushed, Line, Delta, FramesTop, FramesBottom);
-		if (Narrow.IsSet()) { return Narrow; }
-	}
-	return {};
+	const FFrameScene Scene = MakeFrameScene(NodeBoxes, Groups, Spacing);
+	return FSideShiftSearch(Scene, NodeBands).Find();
 }
-
-namespace
-{
-TOptional<FCommentFrameSideShift> TrySideShift(
-	const TConstArrayView<FBox2D> NodeBoxes,
-	const TConstArrayView<TArray<int32>> Groups,
-	const TArray<FBox2D>& Frames,
-	const double Padding,
-	const double Grid,
-	const int32 Kept,
-	const int32 Pushed,
-	const double Line,
-	const double Delta,
-	const double BandTop,
-	const double BandBottom
-)
-{
-	{
-		TArray<bool> Moves;
-		Moves.Init(false, NodeBoxes.Num());
-		TArray<int32> MovedNodes;
-		for (int32 Node = 0; Node < NodeBoxes.Num(); ++Node)
-		{
-			const FBox2D& NodeBox = NodeBoxes[Node];
-			if (NodeBox.Min.X >= Line && NodeBox.Min.Y < BandBottom && NodeBox.Max.Y > BandTop
-				&& !Groups[Kept].Contains(Node))
-			{
-				Moves[Node] = true;
-				MovedNodes.Add(Node);
-			}
-		}
-		TArray<FBox2D> MovedBoxes(NodeBoxes.GetData(), NodeBoxes.Num());
-		for (const int32 Node : MovedNodes)
-		{
-			MovedBoxes[Node] = NodeBoxes[Node].ShiftBy(FVector2D(Delta, 0.0));
-		}
-		const bool bLandsOnNode = MovedNodes.ContainsByPredicate(
-			[&](const int32 Node)
-			{
-				for (int32 Other = 0; Other < NodeBoxes.Num(); ++Other)
-				{
-					const FBox2D& Box = MovedBoxes[Other];
-					const FBox2D& Moved = MovedBoxes[Node];
-					if (!Moves[Other] && Moved.Min.X < Box.Max.X && Box.Min.X < Moved.Max.X && Moved.Min.Y < Box.Max.Y
-						&& Box.Min.Y < Moved.Max.Y)
-					{
-						return true;
-					}
-				}
-				return false;
-			}
-		);
-		if (bLandsOnNode) { return {}; }
-		bool bSplitsComment = false;
-		for (int32 Group = 0; Group < Groups.Num() && !bSplitsComment; ++Group)
-		{
-			const TArray<int32>& Members = Groups[Group];
-			const bool bHoldsPair = SharesMember(Members, Groups[Kept]) && SharesMember(Members, Groups[Pushed]);
-			if (Group == Kept || Group == Pushed || bHoldsPair) { continue; }
-			const bool bAnyMoved = Members.ContainsByPredicate([&Moves](const int32 Member) { return Moves[Member]; });
-			const bool bAnyKept = Members.ContainsByPredicate([&Moves](const int32 Member) { return !Moves[Member]; });
-			bSplitsComment = bAnyMoved && bAnyKept;
-		}
-		if (bSplitsComment) { return {}; }
-		const TArray<FBox2D> MovedFrames = MakeGroupFrames(MovedBoxes, Groups, Padding, Grid);
-		if (FramesMeet(Groups, MovedFrames, Kept, Pushed)) { return {}; }
-		bool bNewOverlap = false;
-		for (int32 First = 0; First < Groups.Num() && !bNewOverlap; ++First)
-		{
-			for (int32 Second = First + 1; Second < Groups.Num() && !bNewOverlap; ++Second)
-			{
-				bNewOverlap = FramesMeet(Groups, MovedFrames, First, Second) && !FramesMeet(Groups, Frames, First, Second);
-			}
-		}
-		if (bNewOverlap) { return {}; }
-		return FCommentFrameSideShift{ Line, Delta, BandTop, BandBottom, Kept, Pushed, MoveTemp(MovedNodes) };
-	}
-}
-} // namespace
 } // namespace GraphFormatter::K2

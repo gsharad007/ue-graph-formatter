@@ -36,6 +36,8 @@ SUMMED = sorted(
 
 
 def load_run(run: pathlib.Path) -> dict[str, dict]:
+    if not run.is_dir():
+        raise SystemExit(f"run {run} does not exist")
     manifest_path = run / "manifest.json"
     if manifest_path.exists():
         names = json.loads(manifest_path.read_text(encoding="utf-8"))["graphs"]
@@ -44,16 +46,51 @@ def load_run(run: pathlib.Path) -> dict[str, dict]:
     return {name: json.loads((run / name).read_text(encoding="utf-8")) for name in names}
 
 
+def second_pass_changes(record: dict | None) -> int | None:
+    """None (not evaluated) unless the record has after, second and a second press that formatted."""
+    if not isinstance(record, dict):
+        return None
+    second = record.get("second_pass") or {}
+    if second.get("status") not in ("Formatted", "NoChanges"):
+        return None
+    return metrics.second_pass_changes(record.get("after"), record.get("second"))
+
+
 def graph_metrics(record: dict, state: str = "after") -> dict:
     cell = float(record.get("cell") or 128)
     result = metrics.measure(record[state], cell=cell)
     if state == "after":
         result.update(metrics.compare_states(record["before"], record["after"]))
-        second = record.get("second_pass") or {}
-        result["second_pass_moved"] = second.get("moved", 0) + second.get("knots", 0)
+        result["second_pass_changes"] = second_pass_changes(record)
         result["status"] = record["result"]["status"]
         result["safety_rejected"] = record["result"]["safety_rejected"]
     return result
+
+
+def _identity_index(run: dict[str, dict]) -> dict[str, str] | None:
+    index: dict[str, str] = {}
+    for name in sorted(run):
+        identity = run[name].get("graph_path")
+        if not identity:
+            return None
+        if identity in index:
+            print(f"warning: {name} and {index[identity]} both record {identity}; joining {index[identity]}", file=sys.stderr)
+            continue
+        index[identity] = name
+    return index
+
+
+def join_runs(a: dict[str, dict], b: dict[str, dict]) -> tuple[list[tuple[str, str]], str]:
+    """(file in A, file in B) pairs of the same graph, sorted by A's file name, and the join key used.
+
+    File names repeat for same-named assets and graphs and their __N suffixes follow run order, so runs are
+    joined on each record's graph_path (full object path). Runs written before graph_path existed are
+    joined on file name.
+    """
+    index_a, index_b = _identity_index(a), _identity_index(b)
+    if index_a is None or index_b is None:
+        return [(name, name) for name in sorted(set(a) & set(b))], "file name"
+    return sorted((index_a[key], index_b[key]) for key in set(index_a) & set(index_b)), "graph_path"
 
 
 def resolve(run: dict[str, dict], name: str) -> str:
@@ -70,12 +107,23 @@ def positions(state: dict) -> dict:
     return {n["name"]: (n["x"], n["y"]) for n in state["nodes"] if n.get("kind") in metrics.SEMANTIC_KINDS}
 
 
+def _shown(value) -> str:
+    return "not evaluated" if value is None else str(value)
+
+
+def _sum_evaluated(values: list) -> float | None:
+    """Sum of the evaluated values; None when no row was evaluated, so an empty column never reads as zero."""
+    numbers = [v for v in values if isinstance(v, (int, float))]
+    return sum(numbers) if numbers else None
+
+
 def total(rows: list[dict]) -> dict:
-    sums = {key: sum(r.get(key) or 0 for r in rows) for key in SUMMED if key in rows[0]} if rows else {}
+    sums = {key: _sum_evaluated([r.get(key) for r in rows]) for key in SUMMED if key in rows[0]} if rows else {}
     ratios = [r["primary_exec_straight_ratio"] for r in rows if r.get("primary_exec_straight_ratio") is not None]
     sums["primary_exec_straight_ratio"] = sum(ratios) / len(ratios) if ratios else None
     sums["graphs"] = len(rows)
     sums["safety_rejected"] = sum(1 for r in rows if r.get("safety_rejected"))
+    sums["second_pass_not_evaluated"] = sum(1 for r in rows if "second_pass_changes" in r and r["second_pass_changes"] is None)
     return sums
 
 
@@ -91,7 +139,7 @@ def command_report(args) -> int:
             f"{name[:60]:60s} {after['status']:10s} overlaps {before['overlaps']}->{after['overlaps']}  "
             f"under-node {before['wire_through_node']}->{after['wire_through_node']}  "
             f"crossings {before['crossings_total']}->{after['crossings_total']}  "
-            f"back-data {before['backward_data']}->{after['backward_data']}  second-pass {after['second_pass_moved']}"
+            f"back-data {before['backward_data']}->{after['backward_data']}  second-pass {_shown(after['second_pass_changes'])}"
         )
     before_total, after_total = total(rows_before), total(rows)
     print(f"{'total':28s} {'before':>16s} {'after':>16s}")
@@ -104,23 +152,27 @@ def command_report(args) -> int:
 
 def command_compare(args) -> int:
     a, b = load_run(args.run_a), load_run(args.run_b)
-    shared = sorted(set(a) & set(b))
+    shared, joined_by = join_runs(a, b)
     tally: dict[str, dict[str, int]] = {}
-    lines = [f"# Scorecard compare\n\nA = `{args.run_a.name}`, B = `{args.run_b.name}`, {len(shared)} graphs.\n"]
+    lines = [
+        f"# Scorecard compare\n\nA = `{args.run_a.name}`, B = `{args.run_b.name}`, {len(shared)} graphs.\n",
+        f"Joined by {joined_by}; {len(a) - len(shared)} graph(s) of A and {len(b) - len(shared)} of B unmatched.\n",
+    ]
     changed = []
     rows_a, rows_b = [], []
-    for name in shared:
-        ma, mb = graph_metrics(a[name]), graph_metrics(b[name])
+    for name, name_b in shared:
+        ma, mb = graph_metrics(a[name]), graph_metrics(b[name_b])
         rows_a.append(ma)
         rows_b.append(mb)
         verdict = metrics.compare_metrics(ma, mb)
         for key, value in verdict.items():
             tally.setdefault(key, {"better": 0, "worse": 0, "same": 0, "n/a": 0})[value] += 1
-        positions_differ = positions(a[name]["after"]) != positions(b[name]["after"])
+        positions_differ = positions(a[name]["after"]) != positions(b[name_b]["after"])
         if positions_differ:
             better = [k for k, v in verdict.items() if v == "better"]
             worse = [k for k, v in verdict.items() if v == "worse"]
-            changed.append((name, ma["status"], mb["status"], better, worse))
+            shown = f"`{name}`" if name == name_b else f"`{name}` (B: `{name_b}`)"
+            changed.append((shown, ma["status"], mb["status"], better, worse))
     lines.append("| metric | B better | B worse | same |\n|---|---|---|---|")
     for key in sorted(tally):
         t = tally[key]
@@ -132,8 +184,8 @@ def command_compare(args) -> int:
         if ta[key] != tb[key]:
             lines.append(f"| {key} | {ta[key]} | {tb[key]} |")
     lines.append(f"\n## Graphs whose layout differs ({len(changed)})\n")
-    for name, sa, sb, better, worse in changed:
-        lines.append(f"- `{name}` {sa} -> {sb}; B better: {', '.join(better) or '-'}; B worse: {', '.join(worse) or '-'}")
+    for shown, sa, sb, better, worse in changed:
+        lines.append(f"- {shown} {sa} -> {sb}; B better: {', '.join(better) or '-'}; B worse: {', '.join(worse) or '-'}")
     text = "\n".join(lines) + "\n"
     if args.md:
         args.md.write_text(text, encoding="utf-8")
@@ -190,26 +242,30 @@ def command_find(args) -> int:
     return 0
 
 
+def render_side(record: dict, state: str, run_name: str, file_name: str) -> tuple[dict, str, float]:
+    """One render panel: the record's state, titled with its own run and file name, drawn with its own cell."""
+    if state not in record:
+        raise SystemExit(f"{run_name} has no '{state}' state (candidate exists only when the gate changed the layout)")
+    return record[state], f"{run_name} {state}: {file_name}", float(record.get("cell") or 128)
+
+
 def command_render(args) -> int:
     run = load_run(args.run)
     name = resolve(run, args.graph)
     record = run[name]
-    cell = float(record.get("cell") or 128)
     import scorecard_render
 
-    def pick(source: dict, state: str, label: str) -> tuple[dict, str]:
-        if state not in source:
-            raise SystemExit(f"{label} has no '{state}' state (candidate exists only when the gate changed the layout)")
-        return source[state], f"{label} {state}: {name}"
-
     if args.other:
-        other = load_run(args.other)[name]
-        left = pick(record, args.left or "after", args.run.name)
-        right = pick(other, args.right or "after", args.other.name)
+        other_run = load_run(args.other)
+        other_name = dict(join_runs(run, other_run)[0]).get(name)
+        if other_name is None:
+            raise SystemExit(f"{args.other.name} has no graph matching {name}")
+        left = render_side(record, args.left or "after", args.run.name, name)
+        right = render_side(other_run[other_name], args.right or "after", args.other.name, other_name)
     else:
-        left = pick(record, args.left or "before", args.run.name)
-        right = pick(record, args.right or "after", args.run.name)
-    path = scorecard_render.render_comparison(left, right, args.out, cell=cell)
+        left = render_side(record, args.left or "before", args.run.name, name)
+        right = render_side(record, args.right or "after", args.run.name, name)
+    path = scorecard_render.render_comparison(left, right, args.out, cell=left[2])
     print(path)
     return 0
 
@@ -239,7 +295,7 @@ def _render_one(job: tuple[str, str, str]) -> dict:
         (record["before"], f"before: {name}"), (record["after"], f"after: {name}"), pathlib.Path(out_path), cell=cell
     )
     row = {"graph": name, "asset": record["asset"], "status": after["status"], "image": pathlib.Path(out_path).name}
-    row["second_pass_moved"] = after["second_pass_moved"]
+    row["second_pass_changes"] = after["second_pass_changes"]
     row["message"] = record["result"].get("message", "") if after["status"] not in ("Formatted", "NoChanges") else ""
     for key in INDEX_COLUMNS:
         row[f"{key}_before"], row[f"{key}_after"] = before.get(key), after.get(key)

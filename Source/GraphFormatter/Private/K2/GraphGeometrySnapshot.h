@@ -23,6 +23,12 @@ enum class EGraphGeometrySnapshotStatus : uint8
 	InvalidInput,
 };
 
+enum class EGraphGeometryCoverage : uint8
+{
+	Complete,
+	Incomplete,
+};
+
 enum class EGraphGeometryDiagnosticSeverity : uint8
 {
 	Info,
@@ -72,10 +78,6 @@ enum class EGraphNodePositionSource : uint8
 
 enum class EGraphNodeSizeSource : uint8
 {
-	/**
-	 * A panel-free widget for the node, prepassed at scale 1. It reports full detail, so the size is the
-	 * 1:1 rendered size at any editor zoom and for off-screen nodes; panel tick geometry is not.
-	 */
 	DetachedWidget,
 	SlateGeometry,
 	DesiredSize,
@@ -105,14 +107,6 @@ struct FGraphPinGeometrySnapshot
 	FVector2D Anchor = FVector2D::ZeroVector;
 };
 
-/**
- * Read-only graph-space geometry captured from the last Slate tick.
- *
- * Capture never runs a prepass, ticks widgets, changes zoom, or changes the panel view. Persisted node positions,
- * desired/persisted sizes, and deterministic adapter pin offsets are valid fallbacks for off-screen nodes. Missing
- * panel geometry or a node with no measurable/persisted size requests one normal Slate-tick retry and then causes an
- * atomic no-op instead of risking overlap from a guessed node rectangle.
- */
 struct FGraphGeometrySnapshot
 {
 	EGraphGeometrySnapshotStatus Status = EGraphGeometrySnapshotStatus::Ready;
@@ -130,18 +124,9 @@ struct FGraphGeometrySnapshot
 	[[nodiscard]]
 	static FGraphGeometrySnapshot Capture(const SGraphPanel& Panel, TConstArrayView<UEdGraphNode*> NodesToCapture);
 
-	/**
-	 * Measures every node without a graph panel: detached-widget sizes and pin offsets, persisted
-	 * positions. Requires Slate. Gives headless runs the same sizes the editor draws at 1:1.
-	 */
 	[[nodiscard]]
 	static FGraphGeometrySnapshot CaptureDetached(const UEdGraph& Graph);
 
-	/**
-	 * Rebinds measured node sizes and pin offsets to a structurally duplicated graph. Positions and
-	 * absolute pin anchors are rebuilt from the duplicate's persisted coordinates. This lets
-	 * transient formatter comparisons use the exact same visual measurements as the source graph.
-	 */
 	[[nodiscard]]
 	FGraphGeometrySnapshot RemapToGraph(const UEdGraph& SourceGraph, UEdGraph& TargetGraph) const;
 
@@ -152,6 +137,9 @@ struct FGraphGeometrySnapshot
 	[[nodiscard]]
 	bool ShouldRetry() const noexcept
 	{ return Status == EGraphGeometrySnapshotStatus::NeedsRetry; }
+
+	[[nodiscard]]
+	EGraphGeometryCoverage GetCoverage() const noexcept;
 
 	[[nodiscard]]
 	const FGraphNodeGeometrySnapshot* FindNode(const UEdGraphNode* Node) const noexcept;

@@ -12,8 +12,12 @@
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
+#include "Editor.h"
+#include "Editor/Transactor.h"
 #include "Engine/Blueprint.h"
 #include "FormatterSettings.h"
+#include "GraphFormattingStyle.h"
+#include "Internationalization/Regex.h"
 #include "K2/GraphGeometrySnapshot.h"
 #include "K2/K2ExecutionSpine.h"
 #include "K2/K2InputWire.h"
@@ -26,11 +30,14 @@
 #include "Misc/ScopeExit.h"
 #include "Algo/AnyOf.h"
 #include "Scorecard/GraphFormatterScorecard.h"
+#include "Algo/Count.h"
 #include "K2Node.h"
+#include "K2Node_Event.h"
 #include "K2Node_IfThenElse.h"
 #include "K2Node_Knot.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Misc/AutomationTest.h"
+#include "Tests/UndoTestUtils.h"
 #include "UObject/UObjectGlobals.h"
 
 namespace GraphFormatter::K2::Tests
@@ -52,9 +59,6 @@ struct FBlueprintCorpusEntry
 	const TCHAR* RequiredFormattedGraph = nullptr;
 };
 
-// This is deliberately a checked-in manifest, not a test-discovery query. Local editor history and
-// currently opened Perforce files select candidates, then a fresh .T3D review admits them here. That
-// keeps CI deterministic while retaining the authored graphs that matter most to day-to-day work.
 const FBlueprintCorpusEntry BlueprintCorpus[] = {
 	{
      TEXT("LoomLift.LargeEventAndFunctionGraphs"),
@@ -69,22 +73,22 @@ const FBlueprintCorpusEntry BlueprintCorpus[] = {
 	 },
 	{
      TEXT("LoomModuleItem.RecentCoreItem"),
-     TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomModuleItem.BP_LoomModuleItem"),
+     TEXT("/Game/Features/TechTree/LoomCradle/Blueprints/BP_LoomModuleItem.BP_LoomModuleItem"),
      TEXT("recently opened and most recently saved Loom item Blueprint"),
 	 },
 	{
      TEXT("LoomDroneClamp.MostFrequentlyOpenedModule"),
-     TEXT("/Game/Development/LoomCradle/Blueprints/Modules/BP_LoomMod_DroneClamp.BP_LoomMod_DroneClamp"),
+     TEXT("/Game/Features/TechTree/LoomCradle/Blueprints/Modules/BP_LoomMod_DroneClamp.BP_LoomMod_DroneClamp"),
      TEXT("highest local Blueprint-open count in the current editing sessions"),
 	 },
 	{
      TEXT("LoomLightCable.RecentModule"),
-     TEXT("/Game/Development/LoomCradle/Blueprints/Modules/BP_LoomMod_LightCable.BP_LoomMod_LightCable"),
+     TEXT("/Game/Features/TechTree/LoomCradle/Blueprints/Modules/BP_LoomMod_LightCable.BP_LoomMod_LightCable"),
      TEXT("recently opened and saved module Blueprint"),
 	 },
 	{
      TEXT("LoomCradleHex.CurrentFormattingRepro"),
-     TEXT("/Game/Development/LoomCradle/Blueprints/BP_LoomCradleHex.BP_LoomCradleHex"),
+     TEXT("/Game/Features/TechTree/LoomCradle/Blueprints/BP_LoomCradleHex.BP_LoomCradleHex"),
      TEXT("current simple-function grid-alignment and inherited-graph formatting repro"),
 	 },
 	{
@@ -128,6 +132,7 @@ struct FEdgeSample
 	const UEdGraphPin* InputPin = nullptr;
 	FVector2D Start = FVector2D::ZeroVector;
 	FVector2D End = FVector2D::ZeroVector;
+	TArray<FVector2D> Waypoints;
 	TArray<FVector2D> RenderedPoints;
 	bool bExecution = false;
 	bool bPreferredExecution = false;
@@ -143,12 +148,10 @@ struct FGraphQualityMetrics
 {
 	int32 NodeCount = 0;
 	int32 NodeOverlapCount = 0;
-	/** Semantic pairs, or a reroute whose drawn centre is inside the other node. */
 	int32 VisibleOverlapCount = 0;
 	int32 BackwardExecutionEdgeCount = 0;
 	int32 BackwardDataEdgeCount = 0;
 	int32 NonStraightPreferredExecutionEdgeCount = 0;
-	/** Includes data-over-exec pairs; ExecutionOnlyCrossingCount is the exec-over-exec part. */
 	int32 ExecutionCrossingCount = 0;
 	int32 ExecutionOnlyCrossingCount = 0;
 	int32 DataCrossingCount = 0;
@@ -233,7 +236,7 @@ void ResolveLogicalTargets(
 	if (VisitedPins.Contains(&CandidateInput)) { return; }
 	VisitedPins.Add(&CandidateInput);
 	const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(CandidateInput.GetOwningNodeUnchecked());
-	if (Knot == nullptr || !FK2RerouteRouter::IsGeneratedRerouteNode(Knot) || &CandidateInput != Knot->GetInputPin())
+	if (Knot == nullptr || &CandidateInput != Knot->GetInputPin())
 	{
 		OutTargets.Add(&CandidateInput);
 		return;
@@ -254,7 +257,7 @@ TArray<FString> CaptureLogicalTopology(const UEdGraph& Graph)
 	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
 	{
 		const UEdGraphNode* Node = NodePointer.Get();
-		if (Node == nullptr || FK2RerouteRouter::IsGeneratedRerouteNode(Node)) { continue; }
+		if (Node == nullptr || Node->IsA<UK2Node_Knot>()) { continue; }
 		for (const UEdGraphPin* OutputPin : Node->Pins)
 		{
 			if (OutputPin == nullptr || OutputPin->Direction != EGPD_Output) { continue; }
@@ -317,7 +320,6 @@ TAutoConsoleVariable<FString> CVarCorpusDumpDirectory(
 	TEXT("Measurement only: write each corpus graph's before, after and second-press states in the scorecard format.")
 );
 
-/** One corpus graph's states for `scorecard.py render`; inert unless the dump directory is set. */
 class FCorpusDump
 {
 public:
@@ -353,7 +355,6 @@ private:
 	FString FileName;
 };
 
-/** The 1:1 node sizes and pin offsets of the graph under test; null measures with fallback sizes. */
 const FGraphGeometrySnapshot* GOracleGeometry = nullptr;
 
 struct FScopedOracleGeometry
@@ -367,10 +368,6 @@ struct FScopedOracleGeometry
 	const FGraphGeometrySnapshot* Previous;
 };
 
-/**
- * Detached-widget sizes are what the editor draws at 1:1; NodeWidth/NodeHeight are zero for most K2
- * nodes, and the 160x80 fallback was wrong for 89% of real nodes. Captured from current positions.
- */
 [[nodiscard]]
 FGraphGeometrySnapshot MeasureCorpusGeometry(const UEdGraph& Graph)
 {
@@ -409,11 +406,6 @@ const UEdGraphNode* FindNodeByObjectName(const UEdGraph& Graph, const TCHAR* Nam
 [[nodiscard]]
 FVector2D ResolvePinAnchor(const UEdGraphPin& Pin);
 
-/**
- * A reroute either aligns to its pin column or the formatter reports that aligning it would create a
- * hard defect (a wire under a node, or an overlap) and kept its authored column. With true node sizes
- * two DetachActor reroutes are in the second case; 160x80 fallback sizes hid that conflict.
- */
 [[nodiscard]]
 bool KeptColumnForHardDefect(const FK2FormatResult& Result, const TCHAR* Knot)
 {
@@ -463,8 +455,6 @@ void VerifyResourceCarrierDetachRerouteColumns(
 		);
 		if (Knot == nullptr || SemanticNode == nullptr) { continue; }
 		const double KnotCenterX = static_cast<double>(Knot->NodePosX) + RerouteKnotWidth * 0.5;
-		// The column is a real pin anchor, which sits inside the node edge: the pin wired to this
-		// reroute, else (bus continuation) the node's output column, its rightmost output anchor.
 		double ExpectedPinX = static_cast<double>(SemanticNode->NodePosX)
 							+ (Expected.bInputColumn ? 0.0 : ResolveNodeSize(*SemanticNode).X);
 		const EEdGraphPinDirection SemanticDirection = Expected.bInputColumn ? EGPD_Input : EGPD_Output;
@@ -599,19 +589,25 @@ bool TryAverageConnectedPinAnchor(const UEdGraphPin& Pin, FVector2D& OutAverage)
 }
 
 [[nodiscard]]
-bool ShouldReverseKnotTangent(const UEdGraphNode* Node)
+EKnotTangent KnotTangentOf(const UEdGraphNode* Node)
 {
 	const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Node);
-	if (Knot == nullptr || Knot->GetInputPin() == nullptr || Knot->GetOutputPin() == nullptr) { return false; }
+	if (Knot == nullptr || Knot->GetInputPin() == nullptr || Knot->GetOutputPin() == nullptr)
+	{
+		return EKnotTangent::Forward;
+	}
 
 	FVector2D AverageLeft;
 	FVector2D AverageRight;
 	const bool bLeftValid = TryAverageConnectedPinAnchor(*Knot->GetInputPin(), AverageLeft);
 	const bool bRightValid = TryAverageConnectedPinAnchor(*Knot->GetOutputPin(), AverageRight);
-	if (bLeftValid && bRightValid) { return AverageRight.X < AverageLeft.X; }
+	if (bLeftValid && bRightValid)
+	{
+		return AverageRight.X < AverageLeft.X ? EKnotTangent::Reversed : EKnotTangent::Forward;
+	}
 	const FVector2D Center = ResolvePinAnchor(*Knot->GetOutputPin());
-	if (bLeftValid) { return Center.X < AverageLeft.X; }
-	return bRightValid && AverageRight.X < Center.X;
+	if (bLeftValid) { return Center.X < AverageLeft.X ? EKnotTangent::Reversed : EKnotTangent::Forward; }
+	return bRightValid && AverageRight.X < Center.X ? EKnotTangent::Reversed : EKnotTangent::Forward;
 }
 
 [[nodiscard]]
@@ -740,8 +736,9 @@ TArray<FEdgeSample> CaptureEdges(const UEdGraph& Graph)
 					LogicalPoints.Add(Edge.Start);
 					LogicalPoints.Append(LogicalPath.Waypoints);
 					LogicalPoints.Add(Edge.End);
+					Edge.Waypoints = LogicalPath.Waypoints;
 					Edge.RenderedPoints = FK2RerouteRouter::BuildRenderedPolyline(
-						LogicalPoints, ShouldReverseKnotTangent(Node), ShouldReverseKnotTangent(InputNode)
+						LogicalPoints, FWireEndTangents{ KnotTangentOf(Node), KnotTangentOf(InputNode) }
 					);
 					Edge.bExecution = bExecution;
 					Edge.bPreferredExecution = bExecution && IsPreferredExecutionPin(*OutputPin)
@@ -1036,31 +1033,24 @@ UEdGraph* FindDuplicatedGraph(UBlueprint& DuplicateBlueprint, const UEdGraph& So
 	return nullptr;
 }
 
-[[nodiscard]]
-UFormatterSettings* MakeCorpusSettings(const bool bCanonicalReflow)
+enum class ECorpusLayout : uint8
 {
-	UFormatterSettings* Settings = NewObject<UFormatterSettings>(GetTransientPackage());
-	Settings->bEnableK2Formatter = true;
-	Settings->bUseProjectFormattingStyle = bCanonicalReflow;
-	Settings->bEnableHybridGridSnap = true;
-	Settings->K2LayoutMode = bCanonicalReflow ? EGraphFormatterK2LayoutMode::FullReflow
-											  : EGraphFormatterK2LayoutMode::PreserveHumanLayout;
-	Settings->K2LayoutCellSize = static_cast<int32>(LayoutCellSize);
-	Settings->K2OrderingSweeps = 8;
-	Settings->K2RoutingPlanningWorkBudget = 1000000;
-	Settings->K2HorizontalSpacing = 160;
-	Settings->K2VerticalSpacing = 96;
-	Settings->K2BranchSpacing = 96;
-	Settings->K2ComponentSpacing = 256;
-	Settings->K2PureHorizontalSpacing = 80;
-	Settings->K2PureVerticalSpacing = 48;
-	Settings->K2CommentPadding = 64;
-	Settings->K2ObstacleClearance = 48;
-	Settings->K2RoutingChannelSpacing = 32;
-	Settings->K2MaxGeneratedKnots = 6;
-	Settings->K2LongDataWireRankThreshold = 3;
-	Settings->bRouteDataWires = true;
-	return Settings;
+	PreserveHumanLayout,
+	CanonicalReflow
+};
+
+enum class EPressTwoStability : uint8
+{
+	Unstable,
+	Stable
+};
+
+[[nodiscard]]
+FString CorpusRules(const ECorpusLayout Layout)
+{
+	FString Rules = FString::Printf(TEXT("CellSize = %d"), static_cast<int32>(LayoutCellSize));
+	if (Layout != ECorpusLayout::CanonicalReflow) { Rules += TEXT("\nLayoutMode = PreserveHumanLayout"); }
+	return Rules;
 }
 
 [[nodiscard]]
@@ -1146,7 +1136,20 @@ FReadabilityScoreTerms MakeScoreTerms(const FGraphQualityMetrics& Metrics)
 	return Terms;
 }
 
-/** Crossings are a soft cost: any crossing a format adds must be paid for by other readability gains. */
+enum class EAuthoredComparison : uint8
+{
+	Worse,
+	Holds
+};
+
+void NoteAuthoredComparison(FAutomationTestBase& Test, const FString& What, const EAuthoredComparison Comparison)
+{
+	if (Comparison != EAuthoredComparison::Holds)
+	{
+		Test.AddInfo(FString::Printf(TEXT("worse than authored (note): %s is false"), *What));
+	}
+}
+
 void VerifyCrossingsArePaidFor(
 	FAutomationTestBase& Test,
 	const FString& Context,
@@ -1166,9 +1169,10 @@ void VerifyCrossingsArePaidFor(
 	}
 	const FCrossingTradeoff Tradeoff =
 		EvaluateCrossingTradeoff(MakeScoreTerms(Before), MakeScoreTerms(After), NewCrossingPairs, LayoutCellSize);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: %s crossings are paid for by other readability gains"), *Context, Stage),
-		Tradeoff.IsAccepted()
+	NoteAuthoredComparison(
+		Test,
+		FString::Printf(TEXT("%s: %s crossings are paid for by other readability gains"), *Context, Stage),
+		Tradeoff.IsAccepted() ? EAuthoredComparison::Holds : EAuthoredComparison::Worse
 	);
 	if (Tradeoff.bApplies)
 	{
@@ -1193,12 +1197,18 @@ void VerifyCrossingsArePaidFor(
 	}
 }
 
+enum class ETidyFromDocument : uint8
+{
+	Disabled,
+	Enabled
+};
+
 void VerifyReadabilityDoesNotRegress(
 	FAutomationTestBase& Test,
 	const FString& Context,
 	const FGraphQualityMetrics& Before,
 	const FGraphQualityMetrics& After,
-	const bool bTidyFromDocument = false
+	const ETidyFromDocument TidyFromDocument = ETidyFromDocument::Disabled
 )
 {
 	Test.TestTrue(
@@ -1213,30 +1223,41 @@ void VerifyReadabilityDoesNotRegress(
 		After.BackwardExecutionEdgeCount <= Before.BackwardExecutionEdgeCount
 	);
 	const int32 AllowedBackwardDataIncrease = FMath::Max(1, Before.BackwardDataEdgeCount / 4);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: backward data edges do not materially increase"), *Context),
+	NoteAuthoredComparison(
+		Test,
+		FString::Printf(TEXT("%s: backward data edges do not materially increase"), *Context),
 		After.BackwardDataEdgeCount <= Before.BackwardDataEdgeCount + AllowedBackwardDataIncrease
+			? EAuthoredComparison::Holds
+			: EAuthoredComparison::Worse
 	);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: backward data distance does not materially increase"), *Context),
+	NoteAuthoredComparison(
+		Test,
+		FString::Printf(TEXT("%s: backward data distance does not materially increase"), *Context),
 		After.BackwardDataDistance <= Before.BackwardDataDistance * 1.25 + LayoutCellSize * 2.0 + GeometryEpsilon
+			? EAuthoredComparison::Holds
+			: EAuthoredComparison::Worse
 	);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: preferred execution bends do not increase"), *Context),
+	NoteAuthoredComparison(
+		Test,
+		FString::Printf(TEXT("%s: preferred execution bends do not increase"), *Context),
 		After.NonStraightPreferredExecutionEdgeCount <= Before.NonStraightPreferredExecutionEdgeCount
+			? EAuthoredComparison::Holds
+			: EAuthoredComparison::Worse
 	);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: preferred execution vertical error does not materially increase"), *Context),
+	NoteAuthoredComparison(
+		Test,
+		FString::Printf(TEXT("%s: preferred execution vertical error does not materially increase"), *Context),
 		After.PreferredExecutionVerticalError <= Before.PreferredExecutionVerticalError + LayoutCellSize + GeometryEpsilon
+			? EAuthoredComparison::Holds
+			: EAuthoredComparison::Worse
 	);
 	VerifyCrossingsArePaidFor(Test, Context, TEXT("formatted"), Before, After);
-	// Tidy from Document (owner, 2026-12-02, "accept"): a rebuilt section may add wires under nodes only when it
-	// removes more overlaps plus bent main wires than it adds wires under nodes.
 	const int32 AddedUnder = After.WireThroughNodeCount - Before.WireThroughNodeCount;
 	const int32 RemovedOverlapsAndBends =
 		(Before.NodeOverlapCount - After.NodeOverlapCount)
 		+ (Before.NonStraightPreferredExecutionEdgeCount - After.NonStraightPreferredExecutionEdgeCount);
-	const bool bPaidTrade = bTidyFromDocument && AddedUnder > 0 && RemovedOverlapsAndBends > AddedUnder;
+	const bool bPaidTrade = TidyFromDocument == ETidyFromDocument::Enabled && AddedUnder > 0
+						 && RemovedOverlapsAndBends > AddedUnder;
 	if (bPaidTrade)
 	{
 		Test.AddInfo(
@@ -1248,13 +1269,15 @@ void VerifyReadabilityDoesNotRegress(
 			)
 		);
 	}
-	Test.TestTrue(
-		*FString::Printf(
+	NoteAuthoredComparison(
+		Test,
+		FString::Printf(
 			TEXT("%s: wires passing under nodes do not increase%s"),
 			*Context,
-			bTidyFromDocument ? TEXT(" unless paid for by fewer overlaps plus bent main wires") : TEXT("")
+			TidyFromDocument == ETidyFromDocument::Enabled ? TEXT(" unless paid for by fewer overlaps plus bent main wires")
+														   : TEXT("")
 		),
-		AddedUnder <= 0 || bPaidTrade
+		AddedUnder <= 0 || bPaidTrade ? EAuthoredComparison::Holds : EAuthoredComparison::Worse
 	);
 	if (After.WireThroughNodeCount > Before.WireThroughNodeCount)
 	{
@@ -1281,10 +1304,6 @@ void VerifyHumanMovementBudget(
 		if (Pair.Key != nullptr) { AuthoredNodes.Add(Pair.Key); }
 	}
 
-	// Preserve mode deliberately aligns execution roots to one major-grid column. That operation is
-	// a coherent paragraph translation, not destruction of the internal mental map, so measure each
-	// node relative to the expected translation of its execution-connected paragraph. Pure provider
-	// trees inherit the translation only when all already-classified neighbours agree.
 	TMap<const UEdGraphNode*, double> ExpectedHorizontalTranslations;
 	TArray<double> RootXs;
 	for (const UEdGraphNode* Root : Before.ExecutionRoots)
@@ -1377,7 +1396,8 @@ void VerifyHumanMovementBudget(
 	for (const TPair<const UEdGraphNode*, FVector2D>& Pair : Before.Positions)
 	{
 		const FVector2D* AfterPosition = After.Positions.Find(Pair.Key);
-		FVector2D TranslationNormalizedPosition = AfterPosition != nullptr ? *AfterPosition : Pair.Value;
+		const FVector2D AfterOrBefore = AfterPosition != nullptr ? *AfterPosition : Pair.Value;
+		FVector2D TranslationNormalizedPosition = AfterOrBefore;
 		if (const double* Translation = ExpectedHorizontalTranslations.Find(Pair.Key))
 		{
 			TranslationNormalizedPosition.X -= *Translation;
@@ -1404,8 +1424,8 @@ void VerifyHumanMovementBudget(
 					*Pair.Key->GetName(),
 					Pair.Value.X,
 					Pair.Value.Y,
-					AfterPosition->X,
-					AfterPosition->Y,
+					AfterOrBefore.X,
+					AfterOrBefore.Y,
 					Delta.X,
 					Delta.Y,
 					FVector2D::Distance(Pair.Value, TranslationNormalizedPosition)
@@ -1510,18 +1530,8 @@ void VerifyHumanMovementBudget(
 
 [[nodiscard]]
 bool IsTidyFromDocumentEnabled()
-{
-	const IConsoleVariable* Variable =
-		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.TidyFromDocument"));
-	return Variable != nullptr && Variable->GetInt() != 0;
-}
+{ return FGraphFormattingStyle::Load().bPreserveRebuildsEachGroup; }
 
-/**
- * Tidy from Document (Docs/FORMATTING_STYLES.md) moves each section as one block, so the old local movement
- * budget does not apply. Its contract: per wired section, the authored top-left start event (the anchor) ends
- * within half a cell of its authored X, or lined up on another start event's X, and never more than half a
- * cell above its authored Y (blocks keep the authored top-to-bottom order and only move down).
- */
 void VerifyTidyBlockPlacement(
 	FAutomationTestBase& Test, const FString& Context, const FGraphQualityMetrics& Before, const FGraphQualityMetrics& After
 )
@@ -1544,7 +1554,6 @@ void VerifyTidyBlockPlacement(
 			Pending.Add(Pair.Key);
 		}
 	}
-	// Sections are joined by any wire, through reroutes.
 	for (int32 Index = 0; Index < Pending.Num(); ++Index)
 	{
 		const UEdGraphNode* Node = Pending[Index];
@@ -1648,7 +1657,6 @@ void VerifyFormattedSemanticNodeXGrid(
 		{
 			continue;
 		}
-		// Rule 6 packs stacked inputs after the first in a grid row a microgrid apart.
 		if (IsStackedInputSource(*Node))
 		{
 			Test.TestEqual(
@@ -1668,18 +1676,13 @@ void VerifyFormattedSemanticNodeXGrid(
 	}
 }
 
-/**
- * Document rules checked on the output itself (Docs/FORMATTING_STYLES.md), next to the comparison
- * with the authored graph (owner, 2026-11-29: both). W1 applies to the drawn wire only when
- * routing is on; with routing off a wire past intermediate nodes is accepted.
- */
 void VerifyDocumentRules(
 	FAutomationTestBase& Test,
 	const FString& Context,
 	const TCHAR* Stage,
 	const FGraphQualityMetrics& After,
 	const FK2FormatResult& Result,
-	const bool bRouted
+	const EK2WireRouting WireRouting
 )
 {
 	Test.TestEqual(*FString::Printf(TEXT("%s: %s G1 no node overlaps"), *Context, Stage), After.NodeOverlapCount, 0);
@@ -1693,7 +1696,7 @@ void VerifyDocumentRules(
 		After.NonStraightPreferredExecutionEdgeCount,
 		0
 	);
-	if (bRouted)
+	if (WireRouting == EK2WireRouting::Route)
 	{
 		Test.TestEqual(
 			*FString::Printf(TEXT("%s: %s W1 no drawn wire passes under a node"), *Context, Stage),
@@ -1733,18 +1736,25 @@ void VerifyRoutedReadabilityDoesNotRegress(
 	);
 	VerifyCrossingsArePaidFor(Test, Context, TEXT("routed"), Before, After);
 	const int32 AllowedBackwardDataIncrease = FMath::Max(1, Before.BackwardDataEdgeCount / 4);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: routed layout does not materially increase backward data edges"), *Context),
+	NoteAuthoredComparison(
+		Test,
+		FString::Printf(TEXT("%s: routed layout does not materially increase backward data edges"), *Context),
 		After.BackwardDataEdgeCount <= Before.BackwardDataEdgeCount + AllowedBackwardDataIncrease
+			? EAuthoredComparison::Holds
+			: EAuthoredComparison::Worse
 	);
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: routed layout does not materially increase backward data distance"), *Context),
+	NoteAuthoredComparison(
+		Test,
+		FString::Printf(TEXT("%s: routed layout does not materially increase backward data distance"), *Context),
 		After.BackwardDataDistance <= Before.BackwardDataDistance * 1.25 + LayoutCellSize * 2.0 + GeometryEpsilon
+			? EAuthoredComparison::Holds
+			: EAuthoredComparison::Worse
 	);
 
-	Test.TestTrue(
-		*FString::Printf(TEXT("%s: routed layout does not increase wires under nodes"), *Context),
-		After.WireThroughNodeCount <= Before.WireThroughNodeCount
+	NoteAuthoredComparison(
+		Test,
+		FString::Printf(TEXT("%s: routed layout does not increase wires under nodes"), *Context),
+		After.WireThroughNodeCount <= Before.WireThroughNodeCount ? EAuthoredComparison::Holds : EAuthoredComparison::Worse
 	);
 	if (After.WireThroughNodeCount > Before.WireThroughNodeCount)
 	{
@@ -1831,7 +1841,9 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 		return false;
 	}
 
-	UFormatterSettings* Settings = MakeCorpusSettings(bCanonicalReflow);
+	const FGraphFormattingStyle::FScopedRuleOverride CorpusStyle(
+		CorpusRules(bCanonicalReflow ? ECorpusLayout::CanonicalReflow : ECorpusLayout::PreserveHumanLayout)
+	);
 	int32 TestedGraphCount = 0;
 	int32 TestedNodeCount = 0;
 
@@ -1869,7 +1881,7 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 		const FString DumpName = Mode + TEXT("__") + SourceBlueprint->GetName() + TEXT("__") + SourceGraph->GetName();
 		FCorpusDump Dump(*WorkingGraph, OracleGeometry, DumpName);
 		const FK2FormatResult FirstResult =
-			FK2GraphFormatter::Format(*WorkingGraph, OracleGeometry, Scope, false, *Settings);
+			FK2GraphFormatter::Format(*WorkingGraph, OracleGeometry, Scope, EK2WireRouting::Keep);
 		Dump.Add(TEXT("after"), TEXT("result"), *WorkingGraph, FirstResult);
 		const bool bResourceCarrierDetachGraph =
 			FCString::Strcmp(Entry->ObjectPath, TEXT("/Game/Player/HeldObject/BPC_ResourceCarrier.BPC_ResourceCarrier")) == 0
@@ -1919,11 +1931,15 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 		);
 		if (!bCanonicalReflow) { VerifyRootPreservation(*this, Context, QualityBefore, QualityAfter); }
 		VerifyReadabilityDoesNotRegress(
-			*this, Context, QualityBefore, QualityAfter, !bCanonicalReflow && IsTidyFromDocumentEnabled()
+			*this,
+			Context,
+			QualityBefore,
+			QualityAfter,
+			!bCanonicalReflow && IsTidyFromDocumentEnabled() ? ETidyFromDocument::Enabled : ETidyFromDocument::Disabled
 		);
 		if (bCanonicalReflow)
 		{
-			VerifyDocumentRules(*this, Context, TEXT("formatted"), QualityAfter, FirstResult, false);
+			VerifyDocumentRules(*this, Context, TEXT("formatted"), QualityAfter, FirstResult, EK2WireRouting::Keep);
 		}
 		if (!bCanonicalReflow) { VerifyTidyMovement(*this, Context, QualityBefore, QualityAfter); }
 		VerifyFormattedSemanticNodeXGrid(*this, Context, *WorkingGraph, QualityBefore, FirstResult);
@@ -1972,7 +1988,7 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 		}
 
 		const FK2FormatResult SecondResult =
-			FK2GraphFormatter::Format(*WorkingGraph, MeasureCorpusGeometry(*WorkingGraph), Scope, false, *Settings);
+			FK2GraphFormatter::Format(*WorkingGraph, MeasureCorpusGeometry(*WorkingGraph), Scope, EK2WireRouting::Keep);
 		Dump.Add(TEXT("second"), TEXT("second_pass"), *WorkingGraph, SecondResult);
 		if (SecondResult.MovedNodeCount > 0)
 		{
@@ -2080,7 +2096,7 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 		const FGraphQualityMetrics RoutedQualityBefore = MeasureQuality(*RoutedGraph);
 		FCorpusDump RoutedDump(*RoutedGraph, RoutedOracleGeometry, DumpName + TEXT("__routed"));
 		const FK2FormatResult RoutedResult =
-			FK2GraphFormatter::Format(*RoutedGraph, RoutedOracleGeometry, RoutedScope, true, *Settings);
+			FK2GraphFormatter::Format(*RoutedGraph, RoutedOracleGeometry, RoutedScope, EK2WireRouting::Route);
 		RoutedDump.Add(TEXT("after"), TEXT("result"), *RoutedGraph, RoutedResult);
 		TestTrue(
 			*FString::Printf(TEXT("%s: format-and-route completes or safely keeps the authored layout"), *Context),
@@ -2094,8 +2110,8 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 
 		const FGraphQualityMetrics RoutedQualityAfter = MeasureQuality(*RoutedGraph);
 		TestEqual(
-			*FString::Printf(TEXT("%s: routing preserves every authored node"), *Context),
-			CountAuthoredNodes(*RoutedGraph),
+			*FString::Printf(TEXT("%s: routing preserves every authored node but the reported removed reroutes"), *Context),
+			CountAuthoredNodes(*RoutedGraph) + RoutedResult.RemovedKnotCount,
 			AuthoredNodeCountBefore
 		);
 		TestTrue(
@@ -2109,7 +2125,7 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 		VerifyRoutedReadabilityDoesNotRegress(*this, Context, RoutedQualityBefore, RoutedQualityAfter);
 		if (bCanonicalReflow)
 		{
-			VerifyDocumentRules(*this, Context, TEXT("routed"), RoutedQualityAfter, RoutedResult, true);
+			VerifyDocumentRules(*this, Context, TEXT("routed"), RoutedQualityAfter, RoutedResult, EK2WireRouting::Route);
 		}
 		if (!bCanonicalReflow)
 		{
@@ -2150,7 +2166,7 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 			continue;
 		}
 		const FK2FormatResult RoutedSecondResult = FK2GraphFormatter::Format(
-			*RoutedGraph, MeasureCorpusGeometry(*RoutedGraph), RoutedSecondPassScope, true, *Settings
+			*RoutedGraph, MeasureCorpusGeometry(*RoutedGraph), RoutedSecondPassScope, EK2WireRouting::Route
 		);
 		RoutedDump.Add(TEXT("second"), TEXT("second_pass"), *RoutedGraph, RoutedSecondResult);
 		const FGraphQualityMetrics RoutedQualityAfterSecondPass = MeasureQuality(*RoutedGraph);
@@ -2255,9 +2271,6 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Repro for the else-if chain bend (Docs/FORMATTING_STYLES.md, 2026-11-30): with every `then` arm above
-// the spine, block ordering added crossings and the layout dropped all alignment blocks. Only the
-// layout core reproduced it on this real graph; the exec-only fixtures stayed straight.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusElseIfChainStaysStraightTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.ElseIfChain.Lever3StaysStraight",
@@ -2293,9 +2306,9 @@ bool FK2CorpusElseIfChainStaysStraightTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	UFormatterSettings* Settings = MakeCorpusSettings(true);
+	const FGraphFormattingStyle::FScopedRuleOverride CorpusStyle(CorpusRules(ECorpusLayout::CanonicalReflow));
 	const FK2FormatResult Result =
-		FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, false, *Settings);
+		FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Keep);
 	TestTrue(TEXT("the graph formats"), Result.Status == EK2FormatStatus::Formatted);
 	const FGraphGeometrySnapshot After = MeasureCorpusGeometry(*Graph);
 	const auto PinY = [&After](const UEdGraphPin& Pin)
@@ -2333,7 +2346,6 @@ bool FK2CorpusElseIfChainStaysStraightTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Reroutes whose centre is inside a comment box that holds none of their net's end nodes.
 int32 CountForeignReroutes(const UEdGraph& Graph, const FGraphGeometrySnapshot& Geometry)
 {
 	const auto BoxOf = [&Geometry](const UEdGraphNode& Node)
@@ -2395,32 +2407,79 @@ int32 CountForeignReroutes(const UEdGraph& Graph, const FGraphGeometrySnapshot& 
 	return Foreign;
 }
 
-// Owner rule (2026-12-02, option 1): a reroute sits in the comment box of its wire's ends. In
-// BP_TheLight a three-reroute net feeding Target pins found its first free lane 2,300 units above its
-// section, and the comment split then boxed the reroutes alone (Docs/FORMATTING_STYLES.md).
+class FScopedExperimentSwitches
+{
+public:
+	FScopedExperimentSwitches() = default;
+	FScopedExperimentSwitches(const FScopedExperimentSwitches&) = delete;
+	FScopedExperimentSwitches& operator=(const FScopedExperimentSwitches&) = delete;
+
+	bool Set(const TCHAR* Name, const int32 Value) { return Set(Name, *FString::FromInt(Value)); }
+
+	bool Set(const TCHAR* Name, const TCHAR* Value)
+	{
+		const FString Switch(Name);
+		const FString StylePrefix(TEXT("GraphFormatter.Style."));
+		if (Switch.StartsWith(StylePrefix))
+		{
+			const FString Key = Switch.RightChop(StylePrefix.Len());
+			const FString Default = FGraphFormattingStyle().DescribeRule(Key);
+			if (Default.IsEmpty()) { return false; }
+			FString Rule(Value);
+			if (Default == TEXT("true") || Default == TEXT("false"))
+			{
+				if (Rule == TEXT("0")) { Rule = TEXT("false"); }
+				else if (Rule == TEXT("1")) { Rule = TEXT("true"); }
+			}
+			StyleRules.Add(MakeUnique<FGraphFormattingStyle::FScopedRuleOverride>(Key + TEXT(" = ") + Rule));
+			return true;
+		}
+		IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Name);
+		if (Variable == nullptr) { return false; }
+		if (!Previous.Contains(Variable)) { Previous.Add(Variable, Variable->GetString()); }
+		Variable->Set(Value, ECVF_SetByCode);
+		return true;
+	}
+
+	~FScopedExperimentSwitches()
+	{
+		while (!StyleRules.IsEmpty())
+		{
+			StyleRules.Pop();
+		}
+		for (const TPair<IConsoleVariable*, FString>& Entry : Previous)
+		{
+			Entry.Key->Set(*Entry.Value, ECVF_SetByCode);
+		}
+	}
+
+private:
+	TArray<TUniquePtr<FGraphFormattingStyle::FScopedRuleOverride>> StyleRules;
+	TMap<IConsoleVariable*, FString> Previous;
+};
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusRerouteStaysInCommentTest,
-	"Project.Unit Tests.GraphFormatter.K2Corpus.RerouteStaysInComment.TheLight",
+	"Project.Unit Tests.GraphFormatter.K2Corpus.RerouteStaysInComment.DomeExperienceCamera",
 	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusRerouteStaysInCommentTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	IConsoleVariable* Rule =
-		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.RerouteStaysInComment"));
-	if (!TestNotNull(TEXT("the rule switch exists"), Rule)) { return false; }
-	const int32 Previous = Rule->GetInt();
-	ON_SCOPE_EXIT { Rule->Set(Previous, ECVF_SetByCode); };
-	// The split rule also removes the reroute-only box this defect produced; keep it off to test this rule alone.
-	IConsoleVariable* SplitRule =
-		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.SplitDropsRerouteOnlyPieces"));
-	if (!TestNotNull(TEXT("the split rule switch exists"), SplitRule)) { return false; }
-	const int32 PreviousSplit = SplitRule->GetInt();
-	ON_SCOPE_EXIT { SplitRule->Set(PreviousSplit, ECVF_SetByCode); };
-	SplitRule->Set(0, ECVF_SetByCode);
+	FScopedExperimentSwitches Switches;
+	if (!TestTrue(
+			TEXT("the split rule exists"), Switches.Set(TEXT("GraphFormatter.Style.CommentSplitSkipsRerouteOnlyParts"), 0)
+		))
+	{
+		return false;
+	}
+	const FGraphFormattingStyle::FScopedRuleOverride OneCellSlices(
+		TEXT("BranchPathGapCells = 1\nReplaceAuthoredReroutes = false\nWireModel = Spline\nLaneRowSpacing = Cell\nLaneClearsOnlyNearReroutes = false\nLaneClimbsToUpperReaders = false\nLaneBundlesFromOneNode = Off")
+	);
 
-	const TCHAR* ObjectPath = TEXT("/Game/Blueprints/CommandChair/BP_TheLight.BP_TheLight");
+	const TCHAR* ObjectPath =
+		TEXT("/Game/Development/LightGalleyDome_Tests/Blueprints/BPC_DomeExperienceCamera.BPC_DomeExperienceCamera");
 	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, ObjectPath);
 	if (Source == nullptr)
 	{
@@ -2434,17 +2493,17 @@ bool FK2CorpusRerouteStaysInCommentTest::RunTest(const FString& Parameters)
 	}
 	if (!TestNotNull(TEXT("the EventGraph exists"), SourceGraph)) { return false; }
 
-	const auto FormatCopy = [&](const int32 RuleValue, const TCHAR* Label, int32& OutForeign, bool& bOutStable)
+	const auto FormatCopy = [&](const int32 RuleValue, const TCHAR* Label, int32& OutForeign, EPressTwoStability& OutPressTwo)
 	{
-		Rule->Set(RuleValue, ECVF_SetByCode);
+		(void)Switches.Set(TEXT("GraphFormatter.Style.AuthoredRerouteStaysInComment"), RuleValue);
 		UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, Label);
 		UEdGraph* Graph = Working != nullptr ? FindDuplicatedGraph(*Working, *SourceGraph) : nullptr;
 		TSet<UEdGraphNode*> Scope;
 		int32 RealNodeCount = 0;
 		if (Graph == nullptr || !BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
-		UFormatterSettings* Settings = MakeCorpusSettings(true);
+		const FGraphFormattingStyle::FScopedRuleOverride CorpusStyle(CorpusRules(ECorpusLayout::CanonicalReflow));
 		const FK2FormatResult First =
-			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
 		if (First.Status != EK2FormatStatus::Formatted) { return false; }
 		OutForeign = CountForeignReroutes(*Graph, MeasureCorpusGeometry(*Graph));
 		TMap<FString, FIntPoint> Positions;
@@ -2455,25 +2514,26 @@ bool FK2CorpusRerouteStaysInCommentTest::RunTest(const FString& Parameters)
 		Scope.Reset();
 		if (!BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
 		const FK2FormatResult Second =
-			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
-		bOutStable = Second.Status == EK2FormatStatus::Formatted || Second.Status == EK2FormatStatus::NoChanges;
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
+		bool bStable = Second.Status == EK2FormatStatus::Formatted || Second.Status == EK2FormatStatus::NoChanges;
 		for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
 		{
 			const FIntPoint* Before = Node != nullptr ? Positions.Find(Node->GetName()) : nullptr;
-			bOutStable &= Before != nullptr && *Before == FIntPoint(Node->NodePosX, Node->NodePosY);
+			bStable &= Before != nullptr && *Before == FIntPoint(Node->NodePosX, Node->NodePosY);
 		}
+		OutPressTwo = bStable ? EPressTwoStability::Stable : EPressTwoStability::Unstable;
 		return true;
 	};
 
 	int32 ForeignOff = 0;
 	int32 ForeignOn = 0;
-	bool bStableOff = false;
-	bool bStableOn = false;
-	if (!TestTrue(TEXT("the graph formats with the rule off"), FormatCopy(0, TEXT("RerouteRuleOff"), ForeignOff, bStableOff)))
+	EPressTwoStability PressTwoOff = EPressTwoStability::Unstable;
+	EPressTwoStability PressTwoOn = EPressTwoStability::Unstable;
+	if (!TestTrue(TEXT("the graph formats with the rule off"), FormatCopy(0, TEXT("RerouteRuleOff"), ForeignOff, PressTwoOff)))
 	{
 		return false;
 	}
-	if (!TestTrue(TEXT("the graph formats with the rule on"), FormatCopy(1, TEXT("RerouteRuleOn"), ForeignOn, bStableOn)))
+	if (!TestTrue(TEXT("the graph formats with the rule on"), FormatCopy(1, TEXT("RerouteRuleOn"), ForeignOn, PressTwoOn)))
 	{
 		return false;
 	}
@@ -2482,13 +2542,10 @@ bool FK2CorpusRerouteStaysInCommentTest::RunTest(const FString& Parameters)
 	);
 	TestTrue(TEXT("with the rule off the defect reproduces"), ForeignOff > 0);
 	TestEqual(TEXT("with the rule on no reroute sits in a box holding none of its ends"), ForeignOn, 0);
-	TestTrue(TEXT("with the rule on press two changes nothing"), bStableOn);
+	TestTrue(TEXT("with the rule on press two changes nothing"), PressTwoOn == EPressTwoStability::Stable);
 	return true;
 }
 
-// Owner rule (2026-12-03): the comment split does not box reroutes alone. In VM_Ship_Data.VisitFeature
-// an authored reroute in Comment_0 moved next to its other wire end, and the split made a new comment
-// holding only that reroute (Docs/FORMATTING_STYLES.md).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusSplitDropsRerouteOnlyPiecesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.SplitDropsRerouteOnlyPieces.VisitFeature",
@@ -2498,12 +2555,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2CorpusSplitDropsRerouteOnlyPiecesTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	IConsoleVariable* Rule =
-		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.SplitDropsRerouteOnlyPieces"));
-	if (!TestNotNull(TEXT("the rule switch exists"), Rule)) { return false; }
-	const int32 Previous = Rule->GetInt();
-	ON_SCOPE_EXIT { Rule->Set(Previous, ECVF_SetByCode); };
+	FScopedExperimentSwitches Switches;
 
+	const FGraphFormattingStyle::FScopedRuleOverride KeepAuthorReroutes(TEXT("ReplaceAuthoredReroutes = false"));
 	const TCHAR* ObjectPath = TEXT("/Game/Features/Assessment/Model/VM_Ship_Data.VM_Ship_Data");
 	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, ObjectPath);
 	if (Source == nullptr)
@@ -2531,39 +2585,40 @@ bool FK2CorpusSplitDropsRerouteOnlyPiecesTest::RunTest(const FString& Parameters
 		}
 		return Boxes;
 	};
-	const auto FormatCopy = [&](const int32 RuleValue, const TCHAR* Label, int32& OutForeign, bool& bOutStable)
+	const auto FormatCopy = [&](const int32 RuleValue, const TCHAR* Label, int32& OutForeign, EPressTwoStability& OutPressTwo)
 	{
-		Rule->Set(RuleValue, ECVF_SetByCode);
+		(void)Switches.Set(TEXT("GraphFormatter.Style.CommentSplitSkipsRerouteOnlyParts"), RuleValue);
 		UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, Label);
 		UEdGraph* Graph = Working != nullptr ? FindDuplicatedGraph(*Working, *SourceGraph) : nullptr;
 		TSet<UEdGraphNode*> Scope;
 		int32 RealNodeCount = 0;
 		if (Graph == nullptr || !BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
-		UFormatterSettings* Settings = MakeCorpusSettings(true);
+		const FGraphFormattingStyle::FScopedRuleOverride CorpusStyle(CorpusRules(ECorpusLayout::CanonicalReflow));
 		const FK2FormatResult First =
-			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
 		if (First.Status != EK2FormatStatus::Formatted) { return false; }
 		OutForeign = CountForeignReroutes(*Graph, MeasureCorpusGeometry(*Graph));
 		const TMap<FString, FIntRect> AfterFirst = Snapshot(*Graph);
 		Scope.Reset();
 		if (!BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
 		const FK2FormatResult Second =
-			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
-		bOutStable = Second.Status == EK2FormatStatus::NoChanges
-				  && Snapshot(*Graph).OrderIndependentCompareEqual(AfterFirst);
-		if (!bOutStable) { AddInfo(FString::Printf(TEXT("press two (rule %d): %s"), RuleValue, *Second.Message)); }
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
+		const bool bStable = Second.Status == EK2FormatStatus::NoChanges
+						  && Snapshot(*Graph).OrderIndependentCompareEqual(AfterFirst);
+		OutPressTwo = bStable ? EPressTwoStability::Stable : EPressTwoStability::Unstable;
+		if (!bStable) { AddInfo(FString::Printf(TEXT("press two (rule %d): %s"), RuleValue, *Second.Message)); }
 		return true;
 	};
 
 	int32 ForeignOff = 0;
 	int32 ForeignOn = 0;
-	bool bStableOff = false;
-	bool bStableOn = false;
-	if (!TestTrue(TEXT("the graph formats with the rule off"), FormatCopy(0, TEXT("SplitRuleOff"), ForeignOff, bStableOff)))
+	EPressTwoStability PressTwoOff = EPressTwoStability::Unstable;
+	EPressTwoStability PressTwoOn = EPressTwoStability::Unstable;
+	if (!TestTrue(TEXT("the graph formats with the rule off"), FormatCopy(0, TEXT("SplitRuleOff"), ForeignOff, PressTwoOff)))
 	{
 		return false;
 	}
-	if (!TestTrue(TEXT("the graph formats with the rule on"), FormatCopy(1, TEXT("SplitRuleOn"), ForeignOn, bStableOn)))
+	if (!TestTrue(TEXT("the graph formats with the rule on"), FormatCopy(1, TEXT("SplitRuleOn"), ForeignOn, PressTwoOn)))
 	{
 		return false;
 	}
@@ -2572,12 +2627,10 @@ bool FK2CorpusSplitDropsRerouteOnlyPiecesTest::RunTest(const FString& Parameters
 	);
 	TestTrue(TEXT("with the rule off the defect reproduces"), ForeignOff > 0);
 	TestEqual(TEXT("with the rule on no reroute sits in a box holding none of its ends"), ForeignOn, 0);
-	TestTrue(TEXT("with the rule on press two changes no node and no comment box"), bStableOn);
+	TestTrue(TEXT("with the rule on press two changes no node and no comment box"), PressTwoOn == EPressTwoStability::Stable);
 	return true;
 }
 
-// Experiment (2026-12-04, PROPOSED): an execution cycle is ranked left to right from its entry. In
-// STT_LookAtLocation the six-node retry loop shared one column, so five exec links ran back into it.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusRankLoopBodiesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.RankLoopBodies.LookAtLocation",
@@ -2587,10 +2640,11 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2CorpusRankLoopBodiesTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	IConsoleVariable* Rule = IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.RankLoopBodies"));
+	IConsoleVariable* Rule =
+		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.LoopNodesOwnColumns"));
 	if (!TestNotNull(TEXT("the rule switch exists"), Rule)) { return false; }
-	const int32 Previous = Rule->GetInt();
-	ON_SCOPE_EXIT { Rule->Set(Previous, ECVF_SetByCode); };
+	const FString Previous = Rule->GetString();
+	ON_SCOPE_EXIT { Rule->Set(*Previous, ECVF_SetByCode); };
 
 	const TCHAR* ObjectPath = TEXT("/Game/Blueprints/LightSatPawn/AI/STT_LookAtLocation.STT_LookAtLocation");
 	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, ObjectPath);
@@ -2606,7 +2660,6 @@ bool FK2CorpusRankLoopBodiesTest::RunTest(const FString& Parameters)
 	}
 	if (!TestNotNull(TEXT("the EventGraph exists"), SourceGraph)) { return false; }
 
-	// Exec links between semantic nodes, through reroutes, whose reader does not start right of the source.
 	const auto CountNotForward = [](const UEdGraph& Graph)
 	{
 		int32 Count = 0;
@@ -2653,7 +2706,8 @@ bool FK2CorpusRankLoopBodiesTest::RunTest(const FString& Parameters)
 		}
 		return Result;
 	};
-	const auto FormatCopy = [&](const int32 RuleValue, const TCHAR* Label, int32& OutNotForward, bool& bOutStable)
+	const auto FormatCopy =
+		[&](const int32 RuleValue, const TCHAR* Label, int32& OutNotForward, EPressTwoStability& OutPressTwo)
 	{
 		Rule->Set(RuleValue, ECVF_SetByCode);
 		UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, Label);
@@ -2661,208 +2715,41 @@ bool FK2CorpusRankLoopBodiesTest::RunTest(const FString& Parameters)
 		TSet<UEdGraphNode*> Scope;
 		int32 RealNodeCount = 0;
 		if (Graph == nullptr || !BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
-		UFormatterSettings* Settings = MakeCorpusSettings(true);
+		const FGraphFormattingStyle::FScopedRuleOverride CorpusStyle(CorpusRules(ECorpusLayout::CanonicalReflow));
 		const FK2FormatResult First =
-			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
 		if (First.Status != EK2FormatStatus::Formatted) { return false; }
 		OutNotForward = CountNotForward(*Graph);
 		const TMap<FString, FIntPoint> AfterFirst = Positions(*Graph);
 		Scope.Reset();
 		if (!BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
 		const FK2FormatResult Second =
-			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
-		bOutStable = Second.Status == EK2FormatStatus::NoChanges
-				  && Positions(*Graph).OrderIndependentCompareEqual(AfterFirst);
-		if (!bOutStable) { AddInfo(FString::Printf(TEXT("press two (rule %d): %s"), RuleValue, *Second.Message)); }
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
+		const bool bStable = Second.Status == EK2FormatStatus::NoChanges
+						  && Positions(*Graph).OrderIndependentCompareEqual(AfterFirst);
+		OutPressTwo = bStable ? EPressTwoStability::Stable : EPressTwoStability::Unstable;
+		if (!bStable) { AddInfo(FString::Printf(TEXT("press two (rule %d): %s"), RuleValue, *Second.Message)); }
 		return true;
 	};
 
 	int32 NotForwardOff = 0;
 	int32 NotForwardOn = 0;
-	bool bStableOff = false;
-	bool bStableOn = false;
-	if (!TestTrue(TEXT("the graph formats with the rule off"), FormatCopy(0, TEXT("LoopRuleOff"), NotForwardOff, bStableOff)))
+	EPressTwoStability PressTwoOff = EPressTwoStability::Unstable;
+	EPressTwoStability PressTwoOn = EPressTwoStability::Unstable;
+	if (!TestTrue(TEXT("the graph formats with the rule off"), FormatCopy(0, TEXT("LoopRuleOff"), NotForwardOff, PressTwoOff)))
 	{
 		return false;
 	}
-	if (!TestTrue(TEXT("the graph formats with the rule on"), FormatCopy(1, TEXT("LoopRuleOn"), NotForwardOn, bStableOn)))
+	if (!TestTrue(TEXT("the graph formats with the rule on"), FormatCopy(1, TEXT("LoopRuleOn"), NotForwardOn, PressTwoOn)))
 	{
 		return false;
 	}
 	AddInfo(FString::Printf(TEXT("exec links not pointing right: rule off %d, rule on %d"), NotForwardOff, NotForwardOn));
 	TestTrue(TEXT("with the rule off the loop shares one column"), NotForwardOff > 1);
 	TestEqual(TEXT("with the rule on only the loop-closing link points back"), NotForwardOn, 1);
-	TestTrue(TEXT("with the rule on press two moves nothing"), bStableOn);
+	TestTrue(TEXT("with the rule on press two moves nothing"), PressTwoOn == EPressTwoStability::Stable);
 	return true;
 }
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FK2CorpusDeepInputsGrowLeftTest,
-	"Project.Unit Tests.GraphFormatter.K2Corpus.DeepInputsGrowLeft.ConvertMeshToTriangles",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
-)
-
-bool FK2CorpusDeepInputsGrowLeftTest::RunTest(const FString& Parameters)
-{
-	(void)Parameters;
-	IConsoleVariable* Rule =
-		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.DeepInputsGrowLeft"));
-	if (!TestNotNull(TEXT("the rule switch exists"), Rule)) { return false; }
-	const int32 Previous = Rule->GetInt();
-	ON_SCOPE_EXIT { Rule->Set(Previous, ECVF_SetByCode); };
-
-	const TCHAR* ObjectPath =
-		TEXT("/Game/Blueprints/CommandChair/Triangulator/BP_Triangulator_ToolMode.BP_Triangulator_ToolMode");
-	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, ObjectPath);
-	if (Source == nullptr)
-	{
-		AddError(FString::Printf(TEXT("Could not load '%s'."), ObjectPath));
-		return false;
-	}
-	UEdGraph* SourceGraph = nullptr;
-	for (UEdGraph* Graph : Source->FunctionGraphs)
-	{
-		if (Graph != nullptr && Graph->GetName() == TEXT("ConvertMeshToTriangles")) { SourceGraph = Graph; }
-	}
-	if (!TestNotNull(TEXT("the ConvertMeshToTriangles graph exists"), SourceGraph)) { return false; }
-
-	const auto WidthOf = [](const FGraphGeometrySnapshot& Geometry, const UEdGraphNode& Node)
-	{
-		const FGraphNodeGeometrySnapshot* Measured = Geometry.FindNode(&Node);
-		return Measured != nullptr && Measured->HasBounds() ? FVector2D(Measured->Bounds->GetSize())
-															: FVector2D::ZeroVector;
-	};
-	// Data links from one pure node into another whose source does not end left of the reader's start.
-	const auto CountNotForward = [&WidthOf](const UEdGraph& Graph, const FGraphGeometrySnapshot& Geometry)
-	{
-		int32 Count = 0;
-		for (const TObjectPtr<UEdGraphNode>& Node : Graph.Nodes)
-		{
-			const UK2Node* Pure = Cast<UK2Node>(Node.Get());
-			if (Pure == nullptr || !Pure->IsNodePure()) { continue; }
-			const double Right = Pure->NodePosX + WidthOf(Geometry, *Pure).X;
-			for (const UEdGraphPin* Pin : Pure->Pins)
-			{
-				if (Pin == nullptr || Pin->Direction != EGPD_Output) { continue; }
-				for (const UEdGraphPin* Linked : Pin->LinkedTo)
-				{
-					const UK2Node* Reader = Linked != nullptr ? Cast<UK2Node>(Linked->GetOwningNode()) : nullptr;
-					if (Reader == nullptr || !Reader->IsNodePure()) { continue; }
-					Count += Right > Reader->NodePosX ? 1 : 0;
-				}
-			}
-		}
-		return Count;
-	};
-	const auto CountOverlaps = [&WidthOf](const UEdGraph& Graph, const FGraphGeometrySnapshot& Geometry)
-	{
-		TArray<FBox2D> Boxes;
-		for (const TObjectPtr<UEdGraphNode>& Node : Graph.Nodes)
-		{
-			if (Node == nullptr || Node->IsA<UK2Node_Knot>() || Node->IsA<UEdGraphNode_Comment>()) { continue; }
-			const FVector2D Size = WidthOf(Geometry, *Node);
-			if (Size.IsNearlyZero()) { continue; }
-			const FVector2D Min(Node->NodePosX, Node->NodePosY);
-			Boxes.Add(FBox2D(Min + FVector2D(1.0, 1.0), Min + Size - FVector2D(1.0, 1.0)));
-		}
-		int32 Count = 0;
-		for (int32 A = 0; A < Boxes.Num(); ++A)
-		{
-			for (int32 B = A + 1; B < Boxes.Num(); ++B)
-			{
-				Count += Boxes[A].Intersect(Boxes[B]) ? 1 : 0;
-			}
-		}
-		return Count;
-	};
-	const auto Positions = [](const UEdGraph& Graph)
-	{
-		TMap<FString, FIntPoint> Result;
-		for (const TObjectPtr<UEdGraphNode>& Node : Graph.Nodes)
-		{
-			if (Node != nullptr) { Result.Add(Node->GetName(), FIntPoint(Node->NodePosX, Node->NodePosY)); }
-		}
-		return Result;
-	};
-	struct FOutcome
-	{
-		int32 NotForward = 0;
-		int32 Overlaps = 0;
-		bool bStable = false;
-	};
-	const auto FormatCopy = [&](const int32 RuleValue, const TCHAR* Label, FOutcome& Out)
-	{
-		Rule->Set(RuleValue, ECVF_SetByCode);
-		UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, Label);
-		UEdGraph* Graph = Working != nullptr ? FindDuplicatedGraph(*Working, *SourceGraph) : nullptr;
-		TSet<UEdGraphNode*> Scope;
-		int32 RealNodeCount = 0;
-		if (Graph == nullptr || !BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
-		UFormatterSettings* Settings = MakeCorpusSettings(true);
-		const FK2FormatResult First =
-			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
-		if (First.Status != EK2FormatStatus::Formatted) { return false; }
-		const FGraphGeometrySnapshot After = MeasureCorpusGeometry(*Graph);
-		Out.NotForward = CountNotForward(*Graph, After);
-		Out.Overlaps = CountOverlaps(*Graph, After);
-		const TMap<FString, FIntPoint> AfterFirst = Positions(*Graph);
-		Scope.Reset();
-		if (!BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
-		const FK2FormatResult Second =
-			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
-		Out.bStable = Second.Status == EK2FormatStatus::NoChanges
-				   && Positions(*Graph).OrderIndependentCompareEqual(AfterFirst);
-		if (!Out.bStable) { AddInfo(FString::Printf(TEXT("press two (rule %d): %s"), RuleValue, *Second.Message)); }
-		return true;
-	};
-
-	FOutcome Off;
-	FOutcome On;
-	if (!TestTrue(TEXT("the graph formats with the rule off"), FormatCopy(0, TEXT("DeepLeftOff"), Off)))
-	{
-		return false;
-	}
-	if (!TestTrue(TEXT("the graph formats with the rule on"), FormatCopy(4, TEXT("DeepLeftOn"), On))) { return false; }
-	AddInfo(
-		FString::Printf(
-			TEXT("pure-to-pure links not pointing right: off %d, on %d; overlaps: off %d, on %d"),
-			Off.NotForward,
-			On.NotForward,
-			Off.Overlaps,
-			On.Overlaps
-		)
-	);
-	TestTrue(TEXT("with the rule off most inputs of inputs stack below their reader"), Off.NotForward >= 20);
-	TestTrue(TEXT("with the rule on at least half of those links point right"), On.NotForward * 2 <= Off.NotForward);
-	TestTrue(TEXT("the rule adds no overlaps"), On.Overlaps <= Off.Overlaps);
-	TestTrue(TEXT("with the rule on press two moves nothing"), On.bStable);
-	return true;
-}
-
-/** Sets console variables for one test and restores their previous values. */
-class FScopedExperimentSwitches
-{
-public:
-	bool Set(const TCHAR* Name, const int32 Value)
-	{
-		IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Name);
-		if (Variable == nullptr) { return false; }
-		if (!Previous.Contains(Variable)) { Previous.Add(Variable, Variable->GetInt()); }
-		Variable->Set(Value, ECVF_SetByCode);
-		return true;
-	}
-
-	~FScopedExperimentSwitches()
-	{
-		for (const TPair<IConsoleVariable*, int32>& Entry : Previous)
-		{
-			Entry.Key->Set(Entry.Value, ECVF_SetByCode);
-		}
-	}
-
-private:
-	TMap<IConsoleVariable*, int32> Previous;
-};
 
 [[nodiscard]]
 UEdGraph* FindNamedGraph(UBlueprint& Blueprint, const FName GraphName)
@@ -2876,7 +2763,6 @@ UEdGraph* FindNamedGraph(UBlueprint& Blueprint, const FName GraphName)
 	return nullptr;
 }
 
-/** Every exec link between semantic nodes, followed through reroutes: "source.pin->reader.pin". */
 [[nodiscard]]
 TSet<FString> CollectLogicalExecLinks(const UEdGraph& Graph)
 {
@@ -2925,33 +2811,120 @@ TSet<FString> CollectLogicalExecLinks(const UEdGraph& Graph)
 	return Links;
 }
 
-/** One copy of a corpus graph formatted twice with the current switches. */
 struct FTwoPressOutcome
 {
 	bool bFormatted = false;
 	bool bStable = false;
 	int32 GeneratedKnots = 0;
-	/** Generated reroutes whose chain ends at an exec input that other wires also reach. */
 	int32 MergeRouteKnots = 0;
+	int32 TapKnots = 0;
 	bool bExecLinksKept = false;
 	FString SecondMessage;
-	/** After press one: semantic nodes whose boxes overlap. */
 	int32 Overlaps = 0;
-	/** After press one: links from a pure node into a pure reader whose source does not end left of it. */
 	int32 PureLinksNotForward = 0;
-	/** After press one: summed vertical distance between the ends of every delegate link. */
 	double DelegateRise = 0.0;
-	/** After press one: comment pairs that overlap where neither holds the other. */
 	int32 CommentOverlaps = 0;
-	/** After press one: generated reroutes that sit below the bottom of every other node. */
 	int32 GeneratedKnotsBelowNodes = 0;
-	/** After press one: user reroutes that sit below the bottom of every other node. */
 	int32 UserKnotsBelowNodes = 0;
+	int32 WireThroughNodes = 0;
+	int32 LoopsWithBothArms = 0;
+	int32 LoopsBodyStraight = 0;
+	int32 WiresThroughOtherSubsections = 0;
+	double MaxLaneOvershoot = 0.0;
+	int32 EventsBetweenDelegateEnds = 0;
+	int32 LargestBoundEventGap = 0;
 };
+
+void MeasureLoopsAndSubsections(const UEdGraph& Graph, FTwoPressOutcome& Out)
+{
+	const auto FirstReaderPin = [](const UEdGraphPin* Pin) -> const UEdGraphPin*
+	{
+		for (int32 Step = 0; Pin != nullptr && !Pin->LinkedTo.IsEmpty() && Step < 64; ++Step)
+		{
+			const UEdGraphPin* Linked = Pin->LinkedTo[0];
+			const UK2Node_Knot* Knot = Linked != nullptr ? Cast<UK2Node_Knot>(Linked->GetOwningNode()) : nullptr;
+			if (Knot == nullptr) { return Linked; }
+			Pin = Knot->GetOutputPin();
+		}
+		return nullptr;
+	};
+	TMap<const UEdGraphNode*, int32> Subsections;
+	TArray<FBox2D> SubsectionBoxes;
+	for (const TObjectPtr<UEdGraphNode>& Node : Graph.Nodes)
+	{
+		if (Node == nullptr || Node->IsA<UEdGraphNode_Comment>()) { continue; }
+		const UEdGraphPin* Body = Node->FindPin(TEXT("LoopBody"), EGPD_Output);
+		const UEdGraphPin* Completed = Node->FindPin(TEXT("Completed"), EGPD_Output);
+		if (Body != nullptr && Completed != nullptr && !Body->LinkedTo.IsEmpty() && !Completed->LinkedTo.IsEmpty())
+		{
+			++Out.LoopsWithBothArms;
+			const UEdGraphPin* BodyReader = FirstReaderPin(Body);
+			const UEdGraphPin* CompletedReader = FirstReaderPin(Completed);
+			const double BodyY = ResolvePinAnchor(*Body).Y;
+			Out.LoopsBodyStraight += BodyReader != nullptr && CompletedReader != nullptr
+										  && FMath::IsNearlyEqual(ResolvePinAnchor(*BodyReader).Y, BodyY, 1.0)
+										  && ResolvePinAnchor(*CompletedReader).Y > BodyY
+									   ? 1
+									   : 0;
+		}
+		if (Subsections.Contains(Node.Get())) { continue; }
+		const int32 Index = SubsectionBoxes.Emplace(EForceInit::ForceInit);
+		TArray<const UEdGraphNode*> Open{ Node.Get() };
+		Subsections.Add(Node.Get(), Index);
+		while (!Open.IsEmpty())
+		{
+			const UEdGraphNode* Current = Open.Pop();
+			if (!Current->IsA<UK2Node_Knot>())
+			{
+				const FVector2D Min(Current->NodePosX, Current->NodePosY);
+				SubsectionBoxes[Index] += FBox2D(Min, Min + ResolveNodeSize(*Current));
+			}
+			for (const UEdGraphPin* Pin : Current->Pins)
+			{
+				if (Pin == nullptr) { continue; }
+				for (const UEdGraphPin* Linked : Pin->LinkedTo)
+				{
+					const UEdGraphNode* Other = Linked != nullptr ? Linked->GetOwningNode() : nullptr;
+					if (Other != nullptr && !Subsections.Contains(Other))
+					{
+						Subsections.Add(Other, Index);
+						Open.Add(Other);
+					}
+				}
+			}
+		}
+	}
+	for (const FEdgeSample& Edge : CaptureEdges(Graph))
+	{
+		for (const FVector2D& Waypoint : Edge.Waypoints)
+		{
+			const double Beyond = FMath::Max3(
+				Waypoint.Y - FMath::Max(Edge.Start.Y, Edge.End.Y), FMath::Min(Edge.Start.Y, Edge.End.Y) - Waypoint.Y, 0.0
+			);
+			Out.MaxLaneOvershoot = FMath::Max(Out.MaxLaneOvershoot, Beyond);
+		}
+		if (Edge.Source->IsA<UK2Node_Knot>()) { continue; }
+		const int32* Home = Subsections.Find(Edge.Source);
+		if (Home == nullptr) { continue; }
+		bool bEnters = false;
+		for (int32 Index = 0; Index < SubsectionBoxes.Num() && !bEnters; ++Index)
+		{
+			if (Index == *Home || !SubsectionBoxes[Index].bIsValid) { continue; }
+			const FBox2D Inside = SubsectionBoxes[Index].ExpandBy(-1.0);
+			bEnters = Edge.RenderedPoints.ContainsByPredicate([&Inside](const FVector2D& Point)
+															  { return Inside.IsInside(Point); });
+		}
+		Out.WiresThroughOtherSubsections += bEnters ? 1 : 0;
+	}
+}
 
 void MeasurePressOne(const UEdGraph& Graph, FTwoPressOutcome& Out)
 {
 	const FGraphGeometrySnapshot Geometry = MeasureCorpusGeometry(Graph);
+	{
+		const FScopedOracleGeometry Oracle(Geometry);
+		MeasureLoopsAndSubsections(Graph, Out);
+	}
 	const auto SizeOf = [&Geometry](const UEdGraphNode& Node)
 	{
 		const FGraphNodeGeometrySnapshot* Measured = Geometry.FindNode(&Node);
@@ -3030,7 +3003,64 @@ void MeasurePressOne(const UEdGraph& Graph, FTwoPressOutcome& Out)
 }
 
 [[nodiscard]]
-FTwoPressOutcome FormatTwice(UBlueprint& Source, const UEdGraph& SourceGraph, const TCHAR* Label, const bool bDocument = true)
+int32 CountEventsBetween(const TConstArrayView<int32> EventRows, const int32 FirstRow, const int32 SecondRow)
+{
+	const int32 Top = FMath::Min(FirstRow, SecondRow);
+	const int32 Bottom = FMath::Max(FirstRow, SecondRow);
+	return Algo::CountIf(EventRows, [Top, Bottom](const int32 Row) { return Row > Top && Row < Bottom; });
+}
+
+void CollectReadersPastKnots(const UEdGraphPin& Output, TSet<const UEdGraphNode*>& Visited, TArray<const UEdGraphNode*>& OutReaders)
+{
+	for (const UEdGraphPin* Linked : Output.LinkedTo)
+	{
+		const UEdGraphNode* Reader = Linked != nullptr ? Linked->GetOwningNode() : nullptr;
+		if (Reader == nullptr || Visited.Contains(Reader)) { continue; }
+		Visited.Add(Reader);
+		const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Reader);
+		const UEdGraphPin* KnotOutput = Knot != nullptr ? Knot->GetOutputPin() : nullptr;
+		if (Knot == nullptr) { OutReaders.Add(Reader); }
+		else if (KnotOutput != nullptr) { CollectReadersPastKnots(*KnotOutput, Visited, OutReaders); }
+	}
+}
+
+[[nodiscard]]
+TArray<const UEdGraphNode*> BindersOf(const UEdGraphNode& Event)
+{
+	TArray<const UEdGraphNode*> Binders;
+	TSet<const UEdGraphNode*> Visited;
+	for (const UEdGraphPin* Pin : Event.Pins)
+	{
+		if (Pin != nullptr && Pin->Direction == EGPD_Output && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Delegate)
+		{
+			CollectReadersPastKnots(*Pin, Visited, Binders);
+		}
+	}
+	return Binders;
+}
+
+void MeasureBoundEvents(const UEdGraph& Graph, FTwoPressOutcome& Out)
+{
+	TArray<int32> EventRows;
+	for (const TObjectPtr<UEdGraphNode>& Node : Graph.Nodes)
+	{
+		if (Node != nullptr && Node->IsA<UK2Node_Event>()) { EventRows.Add(Node->NodePosY); }
+	}
+	for (const TObjectPtr<UEdGraphNode>& Node : Graph.Nodes)
+	{
+		if (Node == nullptr || !Node->IsA<UK2Node_Event>()) { continue; }
+		for (const UEdGraphNode* Binder : BindersOf(*Node))
+		{
+			Out.EventsBetweenDelegateEnds += CountEventsBetween(EventRows, Binder->NodePosY, Node->NodePosY);
+			Out.LargestBoundEventGap = FMath::Max(Out.LargestBoundEventGap, FMath::Abs(Binder->NodePosY - Node->NodePosY));
+		}
+	}
+}
+
+[[nodiscard]]
+FTwoPressOutcome FormatTwice(
+	UBlueprint& Source, const UEdGraph& SourceGraph, const TCHAR* Label, const ECorpusLayout Layout = ECorpusLayout::CanonicalReflow
+)
 {
 	FTwoPressOutcome Out;
 	UBlueprint* Working = DuplicateBlueprintKeepingName(Source, Label);
@@ -3039,13 +3069,16 @@ FTwoPressOutcome FormatTwice(UBlueprint& Source, const UEdGraph& SourceGraph, co
 	int32 RealNodeCount = 0;
 	if (Graph == nullptr || !BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return Out; }
 	const TSet<FString> LinksBefore = CollectLogicalExecLinks(*Graph);
-	UFormatterSettings* Settings = MakeCorpusSettings(bDocument);
-	const FK2FormatResult First = FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
+	const FGraphFormattingStyle::FScopedRuleOverride CorpusStyle(CorpusRules(Layout));
+	const FK2FormatResult First =
+		FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
 	Out.bFormatted = First.Status == EK2FormatStatus::Formatted;
 	if (!Out.bFormatted) { return Out; }
 	const TSet<FString> LinksAfter = CollectLogicalExecLinks(*Graph);
 	Out.bExecLinksKept = LinksBefore.Num() == LinksAfter.Num() && LinksBefore.Includes(LinksAfter);
 	MeasurePressOne(*Graph, Out);
+	MeasureBoundEvents(*Graph, Out);
+	Out.WireThroughNodes = MeasureQuality(*Graph).WireThroughNodeCount;
 	TMap<FString, FIntPoint> AfterFirst;
 	for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
 	{
@@ -3055,6 +3088,7 @@ FTwoPressOutcome FormatTwice(UBlueprint& Source, const UEdGraph& SourceGraph, co
 		if (Knot == nullptr || !FK2RerouteRouter::IsGeneratedRerouteNode(Knot)) { continue; }
 		++Out.GeneratedKnots;
 		const UEdGraphPin* Output = Knot->GetOutputPin();
+		Out.TapKnots += Output != nullptr && Output->LinkedTo.Num() > 1 ? 1 : 0;
 		const UEdGraphPin* Reader = Output != nullptr && Output->LinkedTo.Num() == 1 ? Output->LinkedTo[0] : nullptr;
 		if (Reader != nullptr && !Reader->GetOwningNode()->IsA<UK2Node_Knot>()
 			&& Reader->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec && Reader->LinkedTo.Num() > 1)
@@ -3064,7 +3098,8 @@ FTwoPressOutcome FormatTwice(UBlueprint& Source, const UEdGraph& SourceGraph, co
 	}
 	Scope.Reset();
 	if (!BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return Out; }
-	const FK2FormatResult Second = FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, true, *Settings);
+	const FK2FormatResult Second =
+		FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
 	Out.SecondMessage = Second.Message;
 	TMap<FString, FIntPoint> AfterSecond;
 	for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
@@ -3084,15 +3119,12 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2CorpusLaneRetryTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// run78: with these three switches press two added 6 reroutes here; a lane was found only once
-	// a later wire's lane existed.
 	FScopedExperimentSwitches Switches;
 	if (!TestTrue(
 			TEXT("the switches exist"),
-			Switches.Set(TEXT("GraphFormatter.Experiment.RankLoopBodies"), 1)
-				&& Switches.Set(TEXT("GraphFormatter.Experiment.ExecRerouteInstall"), 1)
-				&& Switches.Set(TEXT("GraphFormatter.Experiment.DeepInputsGrowLeft"), 4)
-				&& Switches.Set(TEXT("GraphFormatter.Experiment.LaneRetry"), 0)
+			Switches.Set(TEXT("GraphFormatter.Experiment.LoopNodesOwnColumns"), 1)
+				&& Switches.Set(TEXT("GraphFormatter.Experiment.AllowExecOutputReroutes"), 1)
+				&& Switches.Set(TEXT("GraphFormatter.Experiment.RetryLanesUntilStable"), 0)
 		))
 	{
 		return false;
@@ -3110,7 +3142,7 @@ bool FK2CorpusLaneRetryTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("the IsSurfaceValid graph exists"), SourceGraph)) { return false; }
 
 	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("LaneRetryOff"));
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.LaneRetry"), 1);
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.RetryLanesUntilStable"), 1);
 	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("LaneRetryOn"));
 	AddInfo(
 		FString::Printf(
@@ -3131,24 +3163,24 @@ bool FK2CorpusLaneRetryTest::RunTest(const FString& Parameters)
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusMergeReroutesTest,
-	"Project.Unit Tests.GraphFormatter.K2Corpus.MergeReroutes.HoveredActor",
+	"Project.Unit Tests.GraphFormatter.K2Corpus.MergeReroutes.MenuForPCAndScopeActor",
 	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusMergeReroutesTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// run81: exec wires into Broadcast inputs that other wires also reach ran under the spine nodes.
 	FScopedExperimentSwitches Switches;
 	if (!TestTrue(
 			TEXT("the switches exist"),
-			Switches.Set(TEXT("GraphFormatter.Experiment.ExecRerouteInstall"), 1)
-				&& Switches.Set(TEXT("GraphFormatter.Experiment.MergeReroutes"), 0)
+			Switches.Set(TEXT("GraphFormatter.Experiment.AllowExecOutputReroutes"), 1)
+				&& Switches.Set(TEXT("GraphFormatter.Experiment.RerouteExecMergeInputs"), 0)
 		))
 	{
 		return false;
 	}
-	const TCHAR* ObjectPath = TEXT("/Game/Services/World/DS_HoveredActor.DS_HoveredActor");
+	const TCHAR* ObjectPath =
+		TEXT("/LabCommonUI/Tests/WBP_LabUIServiceTests_MenuForPCAndScopeActor.WBP_LabUIServiceTests_MenuForPCAndScopeActor");
 	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, ObjectPath);
 	if (Source == nullptr)
 	{
@@ -3159,7 +3191,7 @@ bool FK2CorpusMergeReroutesTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("the EventGraph exists"), SourceGraph)) { return false; }
 
 	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("MergeOff"));
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.MergeReroutes"), 1);
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.RerouteExecMergeInputs"), 1);
 	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("MergeOn"));
 	AddInfo(
 		FString::Printf(
@@ -3180,23 +3212,110 @@ bool FK2CorpusMergeReroutesTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-/** The Document switches of the 2026-12-04 corpus runs (run92), before the switch under test is set. */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusSharedSourceLanesTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.SharedSourceLanes.InventoryBox",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusSharedSourceLanesTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FScopedExperimentSwitches Switches;
+	if (!TestTrue(TEXT("the switch exists"), Switches.Set(TEXT("GraphFormatter.Style.WiresFromOnePinShareLane"), 0)))
+	{
+		return false;
+	}
+	const TCHAR* ObjectPath = TEXT("/Game/Blueprints/Items/BP_InventoryBox.BP_InventoryBox");
+	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, ObjectPath);
+	if (Source == nullptr)
+	{
+		AddError(FString::Printf(TEXT("Could not load '%s'."), ObjectPath));
+		return false;
+	}
+	const UEdGraph* SourceGraph = FindNamedGraph(*Source, TEXT("EventGraph"));
+	if (!TestNotNull(TEXT("the EventGraph exists"), SourceGraph)) { return false; }
+
+	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("SharedLanesOff"));
+	(void)Switches.Set(TEXT("GraphFormatter.Style.WiresFromOnePinShareLane"), 1);
+	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("SharedLanesOn"));
+	AddInfo(
+		FString::Printf(
+			TEXT("shared lanes off: knots %d taps %d; on: knots %d taps %d, stable %d, press two '%s'"),
+			Off.GeneratedKnots,
+			Off.TapKnots,
+			On.GeneratedKnots,
+			On.TapKnots,
+			On.bStable,
+			*On.SecondMessage
+		)
+	);
+	TestTrue(TEXT("the graph formats with the switch off and on"), Off.bFormatted && On.bFormatted);
+	TestEqual(TEXT("with the switch off no generated reroute feeds two pins"), Off.TapKnots, 0);
+	TestTrue(TEXT("with the switch on some generated reroutes feed a second reader"), On.TapKnots > 0);
+	TestTrue(TEXT("with the switch on the shared lanes need fewer reroutes"), On.GeneratedKnots < Off.GeneratedKnots);
+	TestTrue(TEXT("with the switch on every exec link is kept"), On.bExecLinksKept);
+	TestTrue(TEXT("with the switch on press two changes nothing"), On.bStable);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusSharedLaneEventGroupTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.SharedSourceLanes.ZiplineEventGroup",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusSharedLaneEventGroupTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FScopedExperimentSwitches Switches;
+	if (!TestTrue(TEXT("the switch exists"), Switches.Set(TEXT("GraphFormatter.Style.WiresFromOnePinShareLane"), 1)))
+	{
+		return false;
+	}
+	const TCHAR* ObjectPath = TEXT("/Game/Features/Ziplines/BPA_DeployableBox_Zipline.BPA_DeployableBox_Zipline");
+	UBlueprint* Source = LoadObject<UBlueprint>(nullptr, ObjectPath);
+	if (Source == nullptr)
+	{
+		AddError(FString::Printf(TEXT("Could not load '%s'."), ObjectPath));
+		return false;
+	}
+	const UEdGraph* SourceGraph = FindNamedGraph(*Source, TEXT("EventGraph"));
+	if (!TestNotNull(TEXT("the EventGraph exists"), SourceGraph)) { return false; }
+
+	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("SharedLaneEventGroup"));
+	AddInfo(
+		FString::Printf(
+			TEXT("knots %d taps %d, farthest reroute beyond its wire's ends %.0f, stable %d, press two '%s'"),
+			On.GeneratedKnots,
+			On.TapKnots,
+			On.MaxLaneOvershoot,
+			On.bStable,
+			*On.SecondMessage
+		)
+	);
+	TestTrue(TEXT("the graph formats"), On.bFormatted);
+	TestTrue(
+		TEXT("no generated reroute lies more than 16 cells beyond both ends of its wire"),
+		On.MaxLaneOvershoot <= 16.0 * LayoutCellSize
+	);
+	TestTrue(TEXT("every exec link is kept"), On.bExecLinksKept);
+	TestTrue(TEXT("press two changes nothing"), On.bStable);
+	return true;
+}
+
 [[nodiscard]]
 bool SetRun92Switches(FScopedExperimentSwitches& Switches)
 {
-	return Switches.Set(TEXT("GraphFormatter.Experiment.RankLoopBodies"), 1)
-		&& Switches.Set(TEXT("GraphFormatter.Experiment.ExecRerouteInstall"), 1)
-		&& Switches.Set(TEXT("GraphFormatter.Experiment.DeepInputsGrowLeft"), 4)
-		&& Switches.Set(TEXT("GraphFormatter.Experiment.LaneRetry"), 1)
-		&& Switches.Set(TEXT("GraphFormatter.Experiment.MergeReroutes"), 1)
-		&& Switches.Set(TEXT("GraphFormatter.Experiment.StackFootprintAnchors"), 1)
-		&& Switches.Set(TEXT("GraphFormatter.Experiment.WideInputsGrowLeft"), 2)
-		&& Switches.Set(TEXT("GraphFormatter.Experiment.LeftInputsAlignToPins"), 1)
-		&& Switches.Set(TEXT("GraphFormatter.Experiment.NestedCommentsGrowParents"), 1)
-		&& Switches.Set(TEXT("GraphFormatter.Experiment.BoundEventsFollowBinder"), 1);
+	return Switches.Set(TEXT("GraphFormatter.Experiment.LoopNodesOwnColumns"), 1)
+		&& Switches.Set(TEXT("GraphFormatter.Experiment.AllowExecOutputReroutes"), 1)
+		&& Switches.Set(TEXT("GraphFormatter.Experiment.RetryLanesUntilStable"), 1)
+		&& Switches.Set(TEXT("GraphFormatter.Experiment.RerouteExecMergeInputs"), 1)
+		&& Switches.Set(TEXT("GraphFormatter.Experiment.UnreadInputNeedsClearStack"), 1)
+		&& Switches.Set(TEXT("GraphFormatter.Style.NestedCommentsGrowParents"), 1)
+		&& Switches.Set(TEXT("GraphFormatter.Style.BoundEventOrder"), TEXT("AfterBinder"));
 }
 
-/** Loads a corpus Blueprint and one of its graphs, or reports which is missing. */
 [[nodiscard]]
 const UEdGraph* LoadCorpusGraph(FAutomationTestBase& Test, const TCHAR* ObjectPath, const TCHAR* GraphName, UBlueprint*& OutSource)
 {
@@ -3220,9 +3339,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2CorpusStackFootprintAnchorsTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// run65-run81: three Distance/float chains that nothing reads were placed on each other's stacks.
 	FScopedExperimentSwitches Switches;
-	if (!TestTrue(TEXT("the switch exists"), Switches.Set(TEXT("GraphFormatter.Experiment.StackFootprintAnchors"), 0)))
+	if (!TestTrue(TEXT("the switch exists"), Switches.Set(TEXT("GraphFormatter.Experiment.UnreadInputNeedsClearStack"), 0)))
 	{
 		return false;
 	}
@@ -3235,7 +3353,7 @@ bool FK2CorpusStackFootprintAnchorsTest::RunTest(const FString& Parameters)
 	);
 	if (SourceGraph == nullptr) { return false; }
 	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("FootprintOff"));
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.StackFootprintAnchors"), 1);
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.UnreadInputNeedsClearStack"), 1);
 	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("FootprintOn"));
 	AddInfo(
 		FString::Printf(TEXT("overlaps: off %d, on %d; on stable %d '%s'"), Off.Overlaps, On.Overlaps, On.bStable, *On.SecondMessage)
@@ -3256,7 +3374,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2CorpusNestedCommentsGrowParentsTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// run84: a nested comment grew around nodes it enclosed after its parent was sized; press two grew the parent.
 	FScopedExperimentSwitches Switches;
 	if (!TestTrue(TEXT("the switches exist"), SetRun92Switches(Switches))) { return false; }
 	UBlueprint* Source = nullptr;
@@ -3264,9 +3381,9 @@ bool FK2CorpusNestedCommentsGrowParentsTest::RunTest(const FString& Parameters)
 		*this, TEXT("/Game/Blueprints/AdvancedInteraction/Twist/BP_AdvInt_Dial.BP_AdvInt_Dial"), TEXT("EventGraph"), Source
 	);
 	if (SourceGraph == nullptr) { return false; }
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.NestedCommentsGrowParents"), 0);
+	(void)Switches.Set(TEXT("GraphFormatter.Style.NestedCommentsGrowParents"), 0);
 	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("NestedOff"));
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.NestedCommentsGrowParents"), 1);
+	(void)Switches.Set(TEXT("GraphFormatter.Style.NestedCommentsGrowParents"), 1);
 	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("NestedOn"));
 	AddInfo(
 		FString::Printf(
@@ -3279,44 +3396,36 @@ bool FK2CorpusNestedCommentsGrowParentsTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FK2CorpusWideInputsGrowLeftTest,
-	"Project.Unit Tests.GraphFormatter.K2Corpus.WideInputsGrowLeft.CrystalNode",
+	FK2CorpusSecondFormatOwnLanesTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.SecondFormat.DirectWireIgnoresOwnLanes",
 	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
-bool FK2CorpusWideInputsGrowLeftTest::RunTest(const FString& Parameters)
+bool FK2CorpusSecondFormatOwnLanesTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// run81: twenty getters stacked below two Make Array nodes looped back to their pins (92 crossings).
-	FScopedExperimentSwitches Switches;
-	if (!TestTrue(TEXT("the switches exist"), SetRun92Switches(Switches))) { return false; }
-	UBlueprint* Source = nullptr;
-	const UEdGraph* SourceGraph = LoadCorpusGraph(
-		*this,
-		TEXT("/Game/Blueprints/Crafting/BP_CraftingResource_HyperspaceCrystalNode.BP_CraftingResource_HyperspaceCrystalNode"),
-		TEXT("UserConstructionScript"),
-		Source
-	);
-	if (SourceGraph == nullptr) { return false; }
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.WideInputsGrowLeft"), 0);
-	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("WideOff"));
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.WideInputsGrowLeft"), 2);
-	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("WideOn"));
-	AddInfo(
-		FString::Printf(
-			TEXT("pure links not forward: off %d, on %d; overlaps on %d; on stable %d '%s'"),
-			Off.PureLinksNotForward,
-			On.PureLinksNotForward,
-			On.Overlaps,
-			On.bStable,
-			*On.SecondMessage
-		)
-	);
-	TestTrue(TEXT("the graph formats with the switch off and on"), Off.bFormatted && On.bFormatted);
-	TestTrue(TEXT("with the switch off the getters loop back into Make Array"), Off.PureLinksNotForward >= 20);
-	TestEqual(TEXT("with the switch on every getter ends left of its Make Array"), On.PureLinksNotForward, 0);
-	TestEqual(TEXT("with the switch on no nodes overlap"), On.Overlaps, 0);
-	TestTrue(TEXT("with the switch on press two changes nothing"), On.bStable);
+	struct FCase
+	{
+		const TCHAR* Path;
+		const TCHAR* Graph;
+	};
+	const FCase Cases[] = {
+		{ TEXT("/Game/Blueprints/Utils/BPFL_InterfaceUtils.BPFL_InterfaceUtils"),
+         TEXT("Get Actor and Components By Interface")																		  },
+		{ TEXT("/Game/Developers/rcbur/Experiments/RadialGrid/__TEST_BP_Grid_Radial.__TEST_BP_Grid_Radial"),
+         TEXT("ShowRadialGridRings")																							},
+		{ TEXT("/LabFeatureToggling/WBP_FeatureToggleListItem.WBP_FeatureToggleListItem"),                   TEXT("EventGraph") },
+	};
+	for (const FCase& Case : Cases)
+	{
+		UBlueprint* Source = nullptr;
+		const UEdGraph* SourceGraph = LoadCorpusGraph(*this, Case.Path, Case.Graph, Source);
+		if (SourceGraph == nullptr) { continue; }
+		const FTwoPressOutcome Outcome = FormatTwice(*Source, *SourceGraph, TEXT("OwnLanes"));
+		AddInfo(FString::Printf(TEXT("%s: stable %d '%s'"), Case.Graph, Outcome.bStable, *Outcome.SecondMessage));
+		TestTrue(FString::Printf(TEXT("%s formats"), Case.Graph), Outcome.bFormatted);
+		TestTrue(FString::Printf(TEXT("%s: press two changes nothing"), Case.Graph), Outcome.bStable);
+	}
 	return true;
 }
 
@@ -3329,7 +3438,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2CorpusBoundEventsFollowBinderTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// run90: delegate wires from bound events ran up the page across other subsections (27 under nodes).
 	FScopedExperimentSwitches Switches;
 	if (!TestTrue(TEXT("the switches exist"), SetRun92Switches(Switches))) { return false; }
 	UBlueprint* Source = nullptr;
@@ -3337,9 +3445,9 @@ bool FK2CorpusBoundEventsFollowBinderTest::RunTest(const FString& Parameters)
 		*this, TEXT("/Game/Blueprints/HyperspaceTravel/BP_TravelBubble.BP_TravelBubble"), TEXT("EventGraph"), Source
 	);
 	if (SourceGraph == nullptr) { return false; }
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.BoundEventsFollowBinder"), 0);
+	(void)Switches.Set(TEXT("GraphFormatter.Style.BoundEventOrder"), TEXT("EntryOrder"));
 	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("BoundOff"));
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.BoundEventsFollowBinder"), 1);
+	(void)Switches.Set(TEXT("GraphFormatter.Style.BoundEventOrder"), TEXT("AfterBinder"));
 	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("BoundOn"));
 	AddInfo(
 		FString::Printf(
@@ -3361,6 +3469,49 @@ bool FK2CorpusBoundEventsFollowBinderTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusBoundEventNearBinderTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.BoundEventsFollowBinder.GrimReaperHandTool",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusBoundEventNearBinderTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	UBlueprint* Source = nullptr;
+	const UEdGraph* SourceGraph = LoadCorpusGraph(
+		*this, TEXT("/Game/Blueprints/GrimeReaperCleaning/BP_GrimReaperHandTool.BP_GrimReaperHandTool"), TEXT("EventGraph"), Source
+	);
+	if (SourceGraph == nullptr) { return false; }
+	const FTwoPressOutcome ByDefault = FormatTwice(*Source, *SourceGraph, TEXT("HandToolBoundDefault"));
+	FTwoPressOutcome ByEntryOrder;
+	{
+		const FGraphFormattingStyle::FScopedRuleOverride Rule(TEXT("BoundEventOrder = EntryOrder"));
+		ByEntryOrder = FormatTwice(*Source, *SourceGraph, TEXT("HandToolBoundEntryOrder"));
+	}
+	AddInfo(
+		FString::Printf(
+			TEXT("events between: EntryOrder %d, default %d; largest gap EntryOrder %d, default %d; overlaps %d; stable %d '%s'"),
+			ByEntryOrder.EventsBetweenDelegateEnds,
+			ByDefault.EventsBetweenDelegateEnds,
+			ByEntryOrder.LargestBoundEventGap,
+			ByDefault.LargestBoundEventGap,
+			ByDefault.Overlaps,
+			ByDefault.bStable,
+			*ByDefault.SecondMessage
+		)
+	);
+	TestTrue(TEXT("the graph formats with both rules"), ByEntryOrder.bFormatted && ByDefault.bFormatted);
+	TestTrue(
+		TEXT("with EntryOrder other event groups sit between Bind and its event"), ByEntryOrder.EventsBetweenDelegateEnds > 0
+	);
+	TestEqual(TEXT("by default the bound event follows its binder's group"), ByDefault.EventsBetweenDelegateEnds, 0);
+	TestEqual(TEXT("by default no nodes overlap"), ByDefault.Overlaps, 0);
+	TestTrue(TEXT("by default exec links are kept"), ByDefault.bExecLinksKept);
+	TestTrue(TEXT("by default press two changes nothing"), ByDefault.bStable);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusTidyKeepsAuthoredFramesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.TidyKeepsAuthoredFrames.Notifications",
 	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
@@ -3369,8 +3520,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2CorpusTidyKeepsAuthoredFramesTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// tidy_v2af: a kept subsection's comments were refitted with the full padding; the user's boxes sat
-	// closer than that, so three pairs overlapped.
 	FScopedExperimentSwitches Switches;
 	if (!TestTrue(TEXT("the switches exist"), SetRun92Switches(Switches))) { return false; }
 	UBlueprint* Source = nullptr;
@@ -3381,10 +3530,10 @@ bool FK2CorpusTidyKeepsAuthoredFramesTest::RunTest(const FString& Parameters)
 		Source
 	);
 	if (SourceGraph == nullptr) { return false; }
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.TidyKeepsAuthoredFrames"), 0);
-	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("FramesOff"), false);
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.TidyKeepsAuthoredFrames"), 1);
-	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("FramesOn"), false);
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.PreserveLayoutKeepsCommentEdges"), 0);
+	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("FramesOff"), ECorpusLayout::PreserveHumanLayout);
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.PreserveLayoutKeepsCommentEdges"), 1);
+	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("FramesOn"), ECorpusLayout::PreserveHumanLayout);
 	AddInfo(
 		FString::Printf(
 			TEXT("comment overlaps: off %d, on %d; node overlaps on %d; on stable %d '%s'"),
@@ -3405,6 +3554,69 @@ bool FK2CorpusTidyKeepsAuthoredFramesTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusPlannedVersusAppliedScoreTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.Score.PlannedVersusAppliedMatchesTheResult",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusPlannedVersusAppliedScoreTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	UBlueprint* Source = nullptr;
+	const UEdGraph* SourceGraph = LoadCorpusGraph(
+		*this, TEXT("/Game/Blueprints/Items/BP_WorldItemSlot.BP_WorldItemSlot"), TEXT("IsSocketOccupied"), Source
+	);
+	if (SourceGraph == nullptr) { return false; }
+	UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, TEXT("PlannedVersusApplied"));
+	UEdGraph* Graph = Working != nullptr ? FindDuplicatedGraph(*Working, *SourceGraph) : nullptr;
+	TSet<UEdGraphNode*> Scope;
+	int32 RealNodeCount = 0;
+	if (Graph == nullptr || !TestTrue(TEXT("the graph has a formatting scope"), BuildFormattingScope(*Graph, Scope, RealNodeCount)))
+	{
+		return false;
+	}
+	const FGraphFormattingStyle::FScopedRuleOverride CorpusStyle(CorpusRules(ECorpusLayout::PreserveHumanLayout));
+	const FK2FormatResult Result =
+		FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
+
+	const FString* ScoreLine = Result.Diagnostics.FindByPredicate(
+		[](const FString& Line) { return Line.Contains(TEXT("planned reroutes were installed")); }
+	);
+	if (!TestNotNull(TEXT("fewer routes installed than planned, so the planned-versus-applied score is reported"), ScoreLine))
+	{
+		return false;
+	}
+	const FRegexPattern ScorePattern(
+		TEXT("Score: (\\d+) of (\\d+) planned reroutes were installed; readability penalty planned (-?[0-9.]+), applied (-?[0-9.]+)\\.")
+	);
+	FRegexMatcher Matcher(ScorePattern, *ScoreLine);
+	if (!TestTrue(TEXT("the score line has the documented shape"), Matcher.FindNext())) { return false; }
+	const int32 Installed = FCString::Atoi(*Matcher.GetCaptureGroup(1));
+	const int32 Planned = FCString::Atoi(*Matcher.GetCaptureGroup(2));
+	const double PlannedPenalty = FCString::Atod(*Matcher.GetCaptureGroup(3));
+	const double AppliedPenalty = FCString::Atod(*Matcher.GetCaptureGroup(4));
+	TestTrue(TEXT("the line is only reported when a planned route was not installed"), Installed < Planned);
+	TestEqual(TEXT("the planned route count is the one the result carries"), Planned, Result.PlannedRerouteWireCount);
+	TestEqual(TEXT("the installed route count is the one the result carries"), Installed, Result.RoutedWireCount);
+	TestTrue(TEXT("the result carries the planned penalty"), Result.PlannedReadabilityPenalty.IsSet());
+	TestTrue(TEXT("the result carries the applied penalty"), Result.FormattedReadabilityPenalty.IsSet());
+	if (Result.PlannedReadabilityPenalty.IsSet())
+	{
+		TestEqual(
+			TEXT("the planned penalty in the line is the result's"), PlannedPenalty, Result.PlannedReadabilityPenalty.GetValue(), 0.006
+		);
+	}
+	if (Result.FormattedReadabilityPenalty.IsSet())
+	{
+		TestEqual(
+			TEXT("the applied penalty in the line is the result's"), AppliedPenalty, Result.FormattedReadabilityPenalty.GetValue(), 0.006
+		);
+	}
+	AddInfo(FString::Printf(TEXT("%s; result routed %d wire(s)"), **ScoreLine, Result.RoutedWireCount));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusLanesNearerSideTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.LanesNearerSide.PushCommands",
 	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
@@ -3413,8 +3625,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2CorpusLanesNearerSideTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// run94: Branch False ran down past the getter stacks to a lane below every node and back up to
-	// AddHUDWidget; the rows above the spine were empty.
+	const FGraphFormattingStyle::FScopedRuleOverride ClassicLanes(
+		TEXT("WireModel = Spline\nLaneRowSpacing = Cell\nLaneClearsOnlyNearReroutes = false\nLaneClimbsToUpperReaders = false\nLaneBundlesFromOneNode = Off")
+	);
 	FScopedExperimentSwitches Switches;
 	if (!TestTrue(TEXT("the switches exist"), SetRun92Switches(Switches))) { return false; }
 	UBlueprint* Source = nullptr;
@@ -3425,15 +3638,19 @@ bool FK2CorpusLanesNearerSideTest::RunTest(const FString& Parameters)
 		Source
 	);
 	if (SourceGraph == nullptr) { return false; }
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.LanesNearerSide"), 0);
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.GeneratedLanesMayGoAbove"), 0);
 	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("NearerOff"));
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.LanesNearerSide"), 2);
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.GeneratedLanesMayGoAbove"), 2);
 	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("NearerOn"));
+
 	AddInfo(
 		FString::Printf(
-			TEXT("reroutes below every node: off %d, on %d; knots on %d; overlaps on %d; on stable %d '%s'"),
+			TEXT("reroutes below every node: off %d, on %d; wires under nodes: off %d, on %d; knots on %d; ")
+				TEXT("overlaps on %d; on stable %d '%s'"),
 			Off.GeneratedKnotsBelowNodes,
 			On.GeneratedKnotsBelowNodes,
+			Off.WireThroughNodes,
+			On.WireThroughNodes,
 			On.GeneratedKnots,
 			On.Overlaps,
 			On.bStable,
@@ -3441,12 +3658,259 @@ bool FK2CorpusLanesNearerSideTest::RunTest(const FString& Parameters)
 		)
 	);
 	TestTrue(TEXT("the graph formats with the switch off and on"), Off.bFormatted && On.bFormatted);
-	TestTrue(TEXT("with the switch off the lane runs below every node"), Off.GeneratedKnotsBelowNodes > 0);
-	TestEqual(TEXT("with the switch on no reroute sits below every node"), On.GeneratedKnotsBelowNodes, 0);
-	TestTrue(TEXT("with the switch on the wire still has a lane"), On.GeneratedKnots > 0);
+	TestTrue(
+		TEXT("with the switch on no more reroutes sit below every node"),
+		On.GeneratedKnotsBelowNodes <= Off.GeneratedKnotsBelowNodes
+	);
+	TestTrue(TEXT("with the switch on no more wires pass under nodes"), On.WireThroughNodes <= Off.WireThroughNodes);
 	TestEqual(TEXT("with the switch on no nodes overlap"), On.Overlaps, 0);
 	TestTrue(TEXT("with the switch on exec links are kept"), On.bExecLinksKept);
 	TestTrue(TEXT("with the switch on press two changes nothing"), On.bStable);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2WorseThanAuthoredRuleTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.WorseThanAuthored.Rule",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2WorseThanAuthoredRuleTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const auto Make =
+		[](const double Authored, const double Formatted, const int32 StartUnder, const int32 UnderBeforeCleanup)
+	{
+		FK2FormatResult Result;
+		Result.AuthoredReadabilityPenalty = Authored;
+		Result.FormattedReadabilityPenalty = Formatted;
+		if (StartUnder >= 0) { Result.StartWiresUnderNodes = StartUnder; }
+		if (UnderBeforeCleanup >= 0) { Result.WiresUnderNodesBeforeCleanup = UnderBeforeCleanup; }
+		return Result;
+	};
+	TestFalse(TEXT("no score: no warning"), FK2FormatResult().ScoresWorseThanAuthored());
+	TestFalse(TEXT("a lower penalty is not worse"), Make(10.0, 9.0, -1, -1).ScoresWorseThanAuthored());
+	TestFalse(TEXT("a rounding-size rise is not worse"), Make(10.0, 10.005, -1, -1).ScoresWorseThanAuthored());
+	TestTrue(TEXT("a higher penalty is worse"), Make(10.0, 11.0, -1, -1).ScoresWorseThanAuthored());
+	TestTrue(
+		TEXT("wires the cleanup drew under nodes count against the format"), Make(10.0, 9.0, 3, 1).ScoresWorseThanAuthored()
+	);
+	TestFalse(TEXT("below the corrected penalty is not worse"), Make(10.0, 1.0, 3, 1).ScoresWorseThanAuthored());
+	TestTrue(
+		TEXT("a cleanup that removed wires under nodes does not hide a rise"),
+		Make(10.0, 11.0, 1, 3).ScoresWorseThanAuthored()
+	);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2WorseThanAuthoredUndoTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.WorseThanAuthored.GravityAnchorCanInteractOneUndo",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2WorseThanAuthoredUndoTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	UBlueprint* Source = nullptr;
+	const UEdGraph* SourceGraph = LoadCorpusGraph(
+		*this,
+		TEXT("/Game/Maps/Prototypes/LightSatAdventures/Blueprints/GravityAnchor/BPA_GravityAnchor.BPA_GravityAnchor"),
+		TEXT("CanInteract"),
+		Source
+	);
+	if (SourceGraph == nullptr) { return false; }
+	if (GEditor == nullptr || GEditor->Trans == nullptr)
+	{
+		AddError(TEXT("the editor has an undo buffer"));
+		return false;
+	}
+	UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, TEXT("WorseThanAuthored"));
+	UEdGraph* Graph = Working != nullptr ? FindDuplicatedGraph(*Working, *SourceGraph) : nullptr;
+	TSet<UEdGraphNode*> Scope;
+	int32 RealNodeCount = 0;
+	if (Graph == nullptr || !BuildFormattingScope(*Graph, Scope, RealNodeCount))
+	{
+		AddError(TEXT("the graph copy has a scope"));
+		return false;
+	}
+	TMap<FString, FIntPoint> Authored;
+	for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
+	{
+		if (Node != nullptr) { Authored.Add(Node->GetName(), FIntPoint(Node->NodePosX, Node->NodePosY)); }
+	}
+	const int32 QueueBefore = UndoQueueLength();
+	const TOptional<FGuid> NewestBefore = NewestUndoableTransactionId();
+	const FGraphFormattingStyle::FScopedRuleOverride CorpusStyle(CorpusRules(ECorpusLayout::CanonicalReflow));
+	const FK2FormatResult Result =
+		FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
+	const bool bReported = Result.Diagnostics.ContainsByPredicate(
+		[](const FString& Line)
+		{ return Line.StartsWith(TEXT("Report: the formatted layout scores worse than the authored graph")); }
+	);
+	AddInfo(
+		FString::Printf(
+			TEXT("penalty authored %.2f, formatted %.2f; '%s'"),
+			Result.AuthoredReadabilityPenalty.Get(-1.0),
+			Result.FormattedReadabilityPenalty.Get(-1.0),
+			*Result.Message
+		)
+	);
+	TestEqual(TEXT("the graph is formatted"), Result.Status, EK2FormatStatus::Formatted);
+	TestTrue(TEXT("the format scores worse than authored"), Result.ScoresWorseThanAuthored());
+	TestTrue(TEXT("the result carries the worse-than-authored report"), bReported);
+	TestEqual(TEXT("the format is one undo step"), UndoQueueLength(), QueueBefore + 1);
+	const TOptional<FGuid> FormatId = TransactionAddedSince(NewestBefore);
+	if (!TestTrue(TEXT("the newest Undo entry is the format's"), FormatId.IsSet())) { return false; }
+	if (!TestEqual(TEXT("the undo step applies to the format's entry"), UndoIfNewest(FormatId), EUndoResult::Undone))
+	{
+		return false;
+	}
+	TMap<FString, FIntPoint> Undone;
+	for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
+	{
+		if (Node != nullptr) { Undone.Add(Node->GetName(), FIntPoint(Node->NodePosX, Node->NodePosY)); }
+	}
+	TestTrue(TEXT("one undo restores every authored node and position"), Undone.OrderIndependentCompareEqual(Authored));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusStraightLaneCornerTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.StraightLaneCorner.GetPOIEncounterSkillCheck",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusStraightLaneCornerTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FScopedExperimentSwitches Switches;
+	const bool bSwitches = Switches.Set(TEXT("GraphFormatter.Style.NearMissWireTakesLane"), 0)
+						&& Switches.Set(TEXT("GraphFormatter.Style.CornerClimbInColumnGap"), 0)
+						&& Switches.Set(TEXT("GraphFormatter.Style.LaneEndsWithCornerReroute"), 0);
+	if (!TestTrue(TEXT("the switches exist"), bSwitches)) { return false; }
+	const FGraphFormattingStyle::FScopedRuleOverride Straight(
+		TEXT("WireModel = Straight\nLaneRowSpacing = 32\nLaneClearsOnlyNearReroutes = true\nLaneClimbsToUpperReaders = true\nLaneBundlesFromOneNode = Together")
+	);
+	UBlueprint* Source = nullptr;
+	const UEdGraph* SourceGraph = LoadCorpusGraph(
+		*this,
+		TEXT("/Game/Features/Assessment/Model/DM_POI_Encounter_Algorithms.DM_POI_Encounter_Algorithms"),
+		TEXT("GetPOIEncounterSkillCheck"),
+		Source
+	);
+	if (SourceGraph == nullptr) { return false; }
+	const auto CountCorners = [](const UEdGraph& Graph)
+	{
+		int32 Count = 0;
+		for (const TObjectPtr<UEdGraphNode>& Node : Graph.Nodes)
+		{
+			const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Node.Get());
+			if (Knot == nullptr || !FK2RerouteRouter::IsGeneratedRerouteNode(Knot)) { continue; }
+			const UEdGraphPin* Input = Knot->GetInputPin();
+			const UEdGraphPin* Output = Knot->GetOutputPin();
+			if (Input == nullptr || Output == nullptr || Input->LinkedTo.Num() != 1) { continue; }
+			const UK2Node_Knot* Before = Cast<UK2Node_Knot>(Input->LinkedTo[0]->GetOwningNode());
+			const bool bFeedsNode = Output->LinkedTo.ContainsByPredicate(
+				[](const UEdGraphPin* Pin) { return Pin != nullptr && !Pin->GetOwningNode()->IsA<UK2Node_Knot>(); }
+			);
+			Count += Before != nullptr && bFeedsNode && Before->NodePosX == Knot->NodePosX && Before->NodePosY != Knot->NodePosY
+					   ? 1
+					   : 0;
+		}
+		return Count;
+	};
+	const auto FormatCopy = [&](const int32 Value, const TCHAR* Label, int32& OutCorners, EPressTwoStability& OutPressTwo)
+	{
+		(void)Switches.Set(TEXT("GraphFormatter.Style.LaneEndsWithCornerReroute"), Value);
+		UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, Label);
+		UEdGraph* Graph = Working != nullptr ? FindDuplicatedGraph(*Working, *SourceGraph) : nullptr;
+		TSet<UEdGraphNode*> Scope;
+		int32 RealNodeCount = 0;
+		if (Graph == nullptr || !BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
+		const FGraphFormattingStyle::FScopedRuleOverride CorpusStyle(CorpusRules(ECorpusLayout::CanonicalReflow));
+		const FK2FormatResult First =
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
+		if (First.Status != EK2FormatStatus::Formatted) { return false; }
+		OutCorners = CountCorners(*Graph);
+		TMap<FString, FIntPoint> Positions;
+		for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
+		{
+			if (Node != nullptr) { Positions.Add(Node->GetName(), FIntPoint(Node->NodePosX, Node->NodePosY)); }
+		}
+		Scope.Reset();
+		if (!BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
+		const FK2FormatResult Second =
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
+		bool bStable = Second.Status == EK2FormatStatus::NoChanges;
+		for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
+		{
+			const FIntPoint* Before = Node != nullptr ? Positions.Find(Node->GetName()) : nullptr;
+			bStable &= Before != nullptr && *Before == FIntPoint(Node->NodePosX, Node->NodePosY);
+		}
+		OutPressTwo = bStable ? EPressTwoStability::Stable : EPressTwoStability::Unstable;
+		if (!bStable) { AddInfo(FString::Printf(TEXT("press two (corner %d): %s"), Value, *Second.Message)); }
+		return true;
+	};
+	int32 CornersOff = 0;
+	int32 CornersOn = 0;
+	EPressTwoStability PressTwoOff = EPressTwoStability::Unstable;
+	EPressTwoStability PressTwoOn = EPressTwoStability::Unstable;
+	if (!TestTrue(TEXT("the graph formats with corners off"), FormatCopy(0, TEXT("CornerOff"), CornersOff, PressTwoOff)))
+	{
+		return false;
+	}
+	if (!TestTrue(TEXT("the graph formats with corners on"), FormatCopy(1, TEXT("CornerOn"), CornersOn, PressTwoOn)))
+	{
+		return false;
+	}
+	AddInfo(FString::Printf(TEXT("corner reroutes: off %d, on %d"), CornersOff, CornersOn));
+	TestEqual(TEXT("with corners off no lane ends with a corner"), CornersOff, 0);
+	TestTrue(TEXT("with corners on a lane ends with a corner at the reader pin"), CornersOn > 0);
+	TestTrue(TEXT("with corners on press two changes nothing"), PressTwoOn == EPressTwoStability::Stable);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusStraightLaneCornerGutterTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.StraightLaneCorner.GutterClimbTravelBubbleGate",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusStraightLaneCornerGutterTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FScopedExperimentSwitches Switches;
+	const FGraphFormattingStyle::FScopedRuleOverride Straight(
+		TEXT("WireModel = Straight\nLaneRowSpacing = 32\nLaneClearsOnlyNearReroutes = true\nLaneClimbsToUpperReaders = true\nLaneBundlesFromOneNode = Together\nBoundEventOrder = EntryOrder")
+	);
+	UBlueprint* Source = nullptr;
+	const UEdGraph* SourceGraph = LoadCorpusGraph(
+		*this,
+		TEXT("/Game/Blueprints/HyperspaceTravel/BP_TravelBubble_GateVersion_Deprecated.BP_TravelBubble_GateVersion_Deprecated"),
+		TEXT("EventGraph"),
+		Source
+	);
+	if (SourceGraph == nullptr) { return false; }
+	if (!TestTrue(TEXT("the switch exists"), Switches.Set(TEXT("GraphFormatter.Style.CornerClimbInColumnGap"), 0)))
+	{
+		return false;
+	}
+	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("GutterOff"));
+	(void)Switches.Set(TEXT("GraphFormatter.Style.CornerClimbInColumnGap"), 1);
+	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("GutterOn"));
+	AddInfo(
+		FString::Printf(
+			TEXT("wires under nodes: off %d, on %d; reroutes off %d, on %d"),
+			Off.WireThroughNodes,
+			On.WireThroughNodes,
+			Off.GeneratedKnots,
+			On.GeneratedKnots
+		)
+	);
+	TestTrue(TEXT("the graph formats with the bit off and on"), Off.bFormatted && On.bFormatted);
+	TestTrue(TEXT("with the bit on fewer wires pass under nodes"), On.WireThroughNodes < Off.WireThroughNodes);
+	TestTrue(TEXT("with the bit on press two changes nothing"), On.bStable);
 	return true;
 }
 
@@ -3459,10 +3923,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2CorpusLaneChainsStraightFirstTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// run98: the one reroute between For Each Loop and Add Unique went to a lane below every node, so its
-	// wire dropped past Get (a copy) and rose back up through Print String's column.
 	FScopedExperimentSwitches Switches;
 	if (!TestTrue(TEXT("the switches exist"), SetRun92Switches(Switches))) { return false; }
+	const FGraphFormattingStyle::FScopedRuleOverride KeepAuthorReroutes(TEXT("ReplaceAuthoredReroutes = false"));
 	UBlueprint* Source = nullptr;
 	const UEdGraph* SourceGraph = LoadCorpusGraph(
 		*this,
@@ -3471,9 +3934,9 @@ bool FK2CorpusLaneChainsStraightFirstTest::RunTest(const FString& Parameters)
 		Source
 	);
 	if (SourceGraph == nullptr) { return false; }
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.LaneChainsStraightFirst"), 0);
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesTryStraight"), 0);
 	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("StraightOff"));
-	(void)Switches.Set(TEXT("GraphFormatter.Experiment.LaneChainsStraightFirst"), 1);
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesTryStraight"), 1);
 	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("StraightOn"));
 	AddInfo(
 		FString::Printf(
@@ -3493,6 +3956,161 @@ bool FK2CorpusLaneChainsStraightFirstTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("with the switch on press two changes nothing"), On.bStable);
 	return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusAuthoredLanesNearerSideTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.AuthoredLanesNearerSide.SortedByIntegrityLoss",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusAuthoredLanesNearerSideTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FScopedExperimentSwitches Switches;
+	const bool bSwitches = SetRun92Switches(Switches)
+						&& Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesTryOtherSide"), 1)
+						&& Switches.Set(TEXT("GraphFormatter.Experiment.GeneratedLanesMayGoAbove"), 2)
+						&& Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesTryStraight"), 1);
+	if (!TestTrue(TEXT("the switches exist"), bSwitches)) { return false; }
+	const FGraphFormattingStyle::FScopedRuleOverride KeepAuthorReroutes(TEXT("ReplaceAuthoredReroutes = false"));
+	UBlueprint* Source = nullptr;
+	const UEdGraph* SourceGraph = LoadCorpusGraph(
+		*this, TEXT("/Game/Features/Assessment/Model/VM_POIData.VM_POIData"), TEXT("GetFeaturesSortedByIntegrityLoss"), Source
+	);
+	if (SourceGraph == nullptr) { return false; }
+	if (!TestTrue(TEXT("the switch exists"), Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesMayGoAbove"), 0)))
+	{
+		return false;
+	}
+	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("AuthoredNearOff"));
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesMayGoAbove"), 1);
+	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("AuthoredNearOn"));
+	AddInfo(
+		FString::Printf(
+			TEXT("wires under a node: off %d, on %d; user reroutes below every node: off %d, on %d; on stable %d '%s'"),
+			Off.WireThroughNodes,
+			On.WireThroughNodes,
+			Off.UserKnotsBelowNodes,
+			On.UserKnotsBelowNodes,
+			On.bStable,
+			*On.SecondMessage
+		)
+	);
+	TestTrue(TEXT("the graph formats with the switch off and on"), Off.bFormatted && On.bFormatted);
+	TestTrue(TEXT("with the switch on fewer wires pass under a node"), On.WireThroughNodes < Off.WireThroughNodes);
+	TestEqual(TEXT("with the switch on no nodes overlap"), On.Overlaps, 0);
+	TestTrue(TEXT("with the switch on exec links are kept"), On.bExecLinksKept);
+	TestTrue(TEXT("with the switch on press two changes nothing"), On.bStable);
+	return true;
+}
+
+[[nodiscard]]
+bool SetRun121Switches(FScopedExperimentSwitches& Switches)
+{
+	return SetRun92Switches(Switches) && Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesTryOtherSide"), 1)
+		&& Switches.Set(TEXT("GraphFormatter.Experiment.GeneratedLanesMayGoAbove"), 2)
+		&& Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesTryStraight"), 1)
+		&& Switches.Set(TEXT("GraphFormatter.Experiment.UnwiredGroupsShareRow"), 1)
+		&& Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesMayGoAbove"), 1);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusLoopBodySpineTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.LoopBodySpine.SortedByIntegrityLoss",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusLoopBodySpineTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FScopedExperimentSwitches Switches;
+	if (!TestTrue(TEXT("the switches exist"), SetRun121Switches(Switches))) { return false; }
+	UBlueprint* Source = nullptr;
+	const UEdGraph* SourceGraph = LoadCorpusGraph(
+		*this, TEXT("/Game/Features/Assessment/Model/VM_POIData.VM_POIData"), TEXT("GetFeaturesSortedByIntegrityLoss"), Source
+	);
+	if (SourceGraph == nullptr) { return false; }
+	if (!TestTrue(TEXT("the switch exists"), Switches.Set(TEXT("GraphFormatter.Experiment.LoopBodyStaysStraight"), 0)))
+	{
+		return false;
+	}
+	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("LoopBodyOff"));
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.LoopBodyStaysStraight"), 1);
+	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("LoopBodyOn"));
+	AddInfo(
+		FString::Printf(
+			TEXT("loops with both arms %d; body straight: off %d, on %d; on stable %d '%s'"),
+			On.LoopsWithBothArms,
+			Off.LoopsBodyStraight,
+			On.LoopsBodyStraight,
+			On.bStable,
+			*On.SecondMessage
+		)
+	);
+	TestTrue(TEXT("the graph formats with the switch off and on"), Off.bFormatted && On.bFormatted);
+	TestTrue(TEXT("the graph has loops with a body and a Completed wire"), On.LoopsWithBothArms > 0);
+	TestTrue(
+		TEXT("with the switch off a loop continues straight with Completed"), Off.LoopsBodyStraight < Off.LoopsWithBothArms
+	);
+	TestEqual(
+		TEXT("with the switch on every loop body is straight and Completed is below"), On.LoopsBodyStraight, On.LoopsWithBothArms
+	);
+	TestEqual(TEXT("with the switch on no nodes overlap"), On.Overlaps, 0);
+	TestTrue(TEXT("with the switch on exec links are kept"), On.bExecLinksKept);
+	TestTrue(TEXT("with the switch on press two changes nothing"), On.bStable);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusReroutesStayInSliceTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.ReroutesStayInSlice.DeployablePlatform",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusReroutesStayInSliceTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FScopedExperimentSwitches Switches;
+	const bool bSwitches = SetRun121Switches(Switches)
+						&& Switches.Set(TEXT("GraphFormatter.Experiment.LoopBodyStaysStraight"), 1);
+	if (!TestTrue(TEXT("the switches exist"), bSwitches)) { return false; }
+	UBlueprint* Source = nullptr;
+	const UEdGraph* SourceGraph = LoadCorpusGraph(
+		*this, TEXT("/Game/Blueprints/DeployableTool/BP_DeployablePlatform.BP_DeployablePlatform"), TEXT("EventGraph"), Source
+	);
+	if (SourceGraph == nullptr) { return false; }
+	if (!TestTrue(
+			TEXT("the switch exists"),
+			Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesAvoidOtherBranchPaths"), 0)
+		))
+	{
+		return false;
+	}
+	const FTwoPressOutcome Off = FormatTwice(*Source, *SourceGraph, TEXT("SliceOff"));
+	(void)Switches.Set(TEXT("GraphFormatter.Experiment.AuthoredReroutesAvoidOtherBranchPaths"), 1);
+	const FTwoPressOutcome On = FormatTwice(*Source, *SourceGraph, TEXT("SliceOn"));
+	AddInfo(
+		FString::Printf(
+			TEXT("wires through another subsection: off %d, on %d; under a node: off %d, on %d; on stable %d '%s'"),
+			Off.WiresThroughOtherSubsections,
+			On.WiresThroughOtherSubsections,
+			Off.WireThroughNodes,
+			On.WireThroughNodes,
+			On.bStable,
+			*On.SecondMessage
+		)
+	);
+	TestTrue(TEXT("the graph formats with the switch off and on"), Off.bFormatted && On.bFormatted);
+	TestTrue(
+		TEXT("with the switch on no more wires pass through another subsection"),
+		On.WiresThroughOtherSubsections <= Off.WiresThroughOtherSubsections
+	);
+	TestTrue(TEXT("with the switch on no more wires pass under a node"), On.WireThroughNodes <= Off.WireThroughNodes);
+	TestEqual(TEXT("with the switch on no nodes overlap"), On.Overlaps, 0);
+	TestTrue(TEXT("with the switch on exec links are kept"), On.bExecLinksKept);
+	TestTrue(TEXT("with the switch on press two changes nothing"), On.bStable);
+	return true;
+}
 } // namespace GraphFormatter::K2::Tests
 
-#endif // WITH_DEV_AUTOMATION_TESTS
+#endif

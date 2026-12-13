@@ -24,11 +24,11 @@ readability gains pay for them (`EvaluateCrossingTradeoff`, `Private/K2/K2Readab
 | backward data distance | 0.25 per cell |
 
 The overlap term counts only *visible* overlaps: two semantic nodes, or a reroute whose drawn
-centre is inside a node. A 42×24 reroute box grazing a node edge is still a hard "no new overlap"
+centre is inside a node. A 42x24 reroute box grazing a node edge is still a hard "no new overlap"
 defect, but freeing it does not pay for crossings. Before this rule, `BPC_CommandQueue.EnqueueCommand`
 traded 6 real crossings for 3 such grazes.
 
-The cost of added crossings is multiplied by `1 + 0.25 × added`, so six crossings cost
+The cost of added crossings is multiplied by `1 + 0.25 x added`, so six crossings cost
 more than six single ones. A candidate is accepted when the net change is below zero, so a layout
 identical except for one crossing loses to the one without it.
 
@@ -59,26 +59,26 @@ The run covered 56 assets whose subsection shift fires (324 graphs), with `Subse
 
 | Run | Better | Worse | Penalty total | Graphs adding crossings |
 |---|---|---|---|---|
-| no shift (`shifted_noshift`) | 291 | 3 | 23,227 → 17,682 | 13, all paid for |
-| shift, hard crossings (`shifted_shift`) | 292 | 0 | → 17,503 | 13, all paid for |
-| shift, soft crossings (`shifted_soft`) | 297 | 0 | → 16,130 | 66, all paid for |
-| same, true node sizes (`shifted_soft_detached`) | 296 | 0 | 15,690 → 9,438 | 93, all paid for |
+| no shift (`shifted_noshift`) | 291 | 3 | 23,227 -> 17,682 | 13, all paid for |
+| shift, hard crossings (`shifted_shift`) | 292 | 0 | -> 17,503 | 13, all paid for |
+| shift, soft crossings (`shifted_soft`) | 297 | 0 | -> 16,130 | 66, all paid for |
+| same, true node sizes (`shifted_soft_detached`) | 296 | 0 | 15,690 -> 9,438 | 93, all paid for |
 
 Soft against hard, both shifted, as totals:
 
-- overlaps 1,012 → 915
-- wires under nodes 599 → 546
-- backward data 1,604 → 1,513
-- bent primary exec 804 → 732
-- crossings 2,943 → 2,985 (+1.4%)
-- knots 64 → 144
-- long wires 100 → 134
+- overlaps 1,012 -> 915
+- wires under nodes 599 -> 546
+- backward data 1,604 -> 1,513
+- bent primary exec 804 -> 732
+- crossings 2,943 -> 2,985 (+1.4%)
+- knots 64 -> 144
+- long wires 100 -> 134
 
 Mental-map stability is lower: `orthogonal_order_preserved` is worse in 74 graphs.
 
 The real-world case is `BPC_ResourceCarrier.WidgetHandling`. The hard gate rejected the shifted
 layout because the widget value from `AddHUDWidget` crosses the lower subsection's exec wire on
-its way to `CloseWidget`. Soft crossings accept it: penalty 54.7 → 0.5, with no backward data,
+its way to `CloseWidget`. Soft crossings accept it: penalty 54.7 -> 0.5, with no backward data,
 overlaps, wires under nodes or bends, and one data-over-exec crossing. See
 `scorecard/widgethandling_hard_vs_soft_crossings.png`.
 
@@ -91,14 +91,14 @@ The live probe is `K2NodeSizeAccuracyTests.cpp`. Its ground truth is each node's
 
 | Graph | Zoom-to-fit | Old capture wrong (>8 units) | Max error | Fallback wrong |
 |---|---|---|---|---|
-| `BP_LoomLiftCatWalk.EventGraph` | 0.25, LOD 1 | 18 / 29 | 129 × 30 | 25 / 29 |
-| `BPC_ResourceCarrier.EventGraph` | 0.20, LOD 0 | 62 / 68 | 206 × 21 | 68 / 68 |
+| `BP_LoomLiftCatWalk.EventGraph` | 0.25, LOD 1 | 18 / 29 | 129 x 30 | 25 / 29 |
+| `BPC_ResourceCarrier.EventGraph` | 0.20, LOD 0 | 62 / 68 | 206 x 21 | 68 / 68 |
 
 The old capture labelled every one of those sizes "Slate geometry".
 
 The cause is in the engine (`SGraphPin.cpp:1503`, `SGraphNode.cpp:1697`). Below full detail, pin names switch to low-detail and add-pin buttons collapse, so a zoomed-out node measures narrower than it draws. Culled nodes also keep stale tick geometry.
 
-The fix is `EGraphNodeSizeSource::DetachedWidget`. Each node is measured from a panel-free widget prepassed at scale 1, which reports `DefaultDetail`, and its pins are arranged inside that widget. After the fix (TESTED-PASS), 0 of 97 nodes are wrong at zoom-to-fit, with max error 0 × 0.
+The fix is `EGraphNodeSizeSource::DetachedWidget`. Each node is measured from a panel-free widget prepassed at scale 1, which reports `DefaultDetail`, and its pins are arranged inside that widget. After the fix (TESTED-PASS), 0 of 97 nodes are wrong at zoom-to-fit, with max error 0 x 0.
 
 Effect on `BPC_ResourceCarrier.EventGraph`, sub-cell gaps measured with true sizes (31 before formatting):
 
@@ -131,14 +131,14 @@ changes. Second pass moved 0 nodes in every graph. 6 safety-rejected.
 
 | Metric | Before | After |
 |---|---|---|
-| overlaps | 1,751 | 914 (−48%) |
-| wires under nodes | 1,238 | 865 (−30%) |
+| overlaps | 1,751 | 914 (-48%) |
+| wires under nodes | 1,238 | 865 (-30%) |
 | crossings, all wires | 7,273 | 8,177 (+12%) |
-| crossings, input wires excluded | 2,610 | 2,465 (−6%) |
+| crossings, input wires excluded | 2,610 | 2,465 (-6%) |
 | backward exec / data | 201 / 262 | 134 / 134 |
-| bent primary exec | 1,780 | 1,222 (−31%) |
-| sub-cell gaps | 9,932 | 2,168 (−78%) |
-| readability penalty | 46,520 | 21,604 (−54%); 2,016 graphs better, 11 worse |
+| bent primary exec | 1,780 | 1,222 (-31%) |
+| sub-cell gaps | 9,932 | 2,168 (-78%) |
+| readability penalty | 46,520 | 21,604 (-54%); 2,016 graphs better, 11 worse |
 | long wires | 163 | 609 (+274%) |
 | area (information) | | +97% |
 
@@ -151,7 +151,7 @@ Defects found in the images (VERIFIED from the dumps, causes INFERRED):
 - `Test_PauseMenu` and `TEST_LabUIService` EventGraphs: the candidate is under 5,200 wide; the
   fallback accepted 492 and 606 steps and widened them to 181,154 and 216,610.
 - The readability penalty rates all of these better. It does not price long wires or separation.
-- With the primary layout accepted (1,722 graphs), non-input crossings rose 331 → 547.
+- With the primary layout accepted (1,722 graphs), non-input crossings rose 331 -> 547.
 
 ### Fixes and rerun (`touched_3mo/run3`, same assets, 47 minutes)
 
@@ -195,18 +195,18 @@ than in `run` and 382 better. Regression tests: `K2Corpus.FallbackShape` (`Test_
 
 | Metric | Before | After |
 |---|---|---|
-| overlaps | 1,997 | 1,324 (−34%) |
-| wires under nodes | 2,456 | 1,613 (−34%) |
-| crossings | 7,228 | 6,947 (−4%) |
-| backward exec / data | 196 / 9,429 | 130 / 6,305 (−34% / −33%) |
-| bent primary exec | 1,953 | 1,339 (−31%) |
-| sub-cell gaps | 14,809 | 3,098 (−79%) |
-| readability penalty | 79,771 | 40,476 (−49%) |
+| overlaps | 1,997 | 1,324 (-34%) |
+| wires under nodes | 2,456 | 1,613 (-34%) |
+| crossings | 7,228 | 6,947 (-4%) |
+| backward exec / data | 196 / 9,429 | 130 / 6,305 (-34% / -33%) |
+| bent primary exec | 1,953 | 1,339 (-31%) |
+| sub-cell gaps | 14,809 | 3,098 (-79%) |
+| readability penalty | 79,771 | 40,476 (-49%) |
 | long wires | 149 | 764 (+413%) |
 | area (information) | | +85% |
 
 Open: 5 graphs safety-rejected; `BPC_ShelfDecoratorCarrier.CreateRotatorForBlock` moves 2 nodes on
-a second pass; long wires grew 5×, the main cost of a wider layout.
+a second pass; long wires grew 5x, the main cost of a wider layout.
 
 ## Corpus re-baseline (true sizes)
 
@@ -215,7 +215,7 @@ grid-X failures ("96"/"112") and the Preserve `AttachHeldItemToSocket` two-press
 
 - ResourceCarrier Canonical and Preserve: routed `DetachActor` leaves a 78-unit gap between
   `CallFunction_43` (290 wide, previously assumed 160) and `CallFunction_0`; closing it is
-  refused by the hard backward-exec step rule (16 → 64). Real defect, hidden before.
+  refused by the hard backward-exec step rule (16 -> 64). Real defect, hidden before.
 - Preserve `DrinkMeStation.BindBrewButtonEvent`: the movement budget (1,536) stops press one, a
   second press finishes. Preserve policy question.
 - `PlannedPinReconstruction`: failing before this work.

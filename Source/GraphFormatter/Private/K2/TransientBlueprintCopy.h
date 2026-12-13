@@ -6,18 +6,42 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Templates/ValueOrError.h"
+#include "UObject/StrongObjectPtr.h"
 
 class UBlueprint;
+class UEdGraph;
+class UTransactor;
 
 namespace GraphFormatter::K2
 {
-/**
- * Duplicates a Blueprint for transient formatting or measurement under its own name, in a unique
- * transient package. Self-target call nodes print the owning Blueprint's name in their subtitle
- * ("Target is BPC Resource Carrier"), so a renamed copy draws those nodes at a different width:
- * BPC_ResourceCarrier.HandlePhysics measured 231 in the source, 196 as "GF_SizeCopy" and 340 as
- * "GFCorpus_BPC_ResourceCarrier". The copy is transient and not compiled.
- */
 [[nodiscard]]
 UBlueprint* DuplicateBlueprintKeepingName(UBlueprint& Source, const TCHAR* Purpose);
+
+[[nodiscard]]
+TValueOrError<UEdGraph*, FString> FindCopiedGraph(UBlueprint& Copy, const UBlueprint& Source, const UEdGraph& SourceGraph);
+
+enum class EUndoIsolation : uint8
+{
+	Isolated,
+	NoEditorHistory,
+	Unavailable,
+};
+
+class FScopedIsolatedUndoBuffer final
+{
+public:
+	FScopedIsolatedUndoBuffer();
+	~FScopedIsolatedUndoBuffer();
+	FScopedIsolatedUndoBuffer(const FScopedIsolatedUndoBuffer&) = delete;
+	FScopedIsolatedUndoBuffer& operator=(const FScopedIsolatedUndoBuffer&) = delete;
+
+	[[nodiscard]]
+	EUndoIsolation GetIsolation() const noexcept;
+
+private:
+	EUndoIsolation Isolation = EUndoIsolation::Unavailable;
+	TStrongObjectPtr<UTransactor> Original;
+	TStrongObjectPtr<UTransactor> Isolated;
+};
 } // namespace GraphFormatter::K2

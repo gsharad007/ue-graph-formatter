@@ -1,0 +1,1783 @@
+# Source comments archive
+
+Comments removed from the plugin source under the comment rule, with the function they sat in.
+Line numbers refer to the source before removal.
+
+## Source/GraphFormatter/graph_layout/graph_layout.h
+
+- (file scope)
+  - L95: Is the node belongs to the head component?
+  - L97: Is the node belongs to the tail component?
+
+## Source/GraphFormatter/Private/Benchmark/ElkLayoutAdapter.h
+
+- (file scope)
+  - L37: Runs the unmodified elkjs bundle out of process and applies its node positions and orthogonal edge sections to a transient comparison graph. An empty artifact directory uses disposable Intermediate files; a non-empty directory preserves elk_input.json/output/process artifacts.
+
+## Source/GraphFormatter/Private/Benchmark/GraphFormatterBenchmark.cpp
+
+- GraphFormatter::Benchmark::BenchmarkPrivate::BuildRun
+  - L997: Candidates are transient copies, so the formatter resolves the project .graph-format for them; match it here.
+
+## Source/GraphFormatter/Private/Benchmark/GraphFormatterBenchmark.h
+
+- (file scope)
+  - L53: False when rendered metrics show a hard readability regression relative to the original.
+  - L81: Owns read-only transient Blueprint copies for one source-preserving, blinded comparison run.
+  - L109: Recaptures the original and every candidate pane, then recomputes metrics from real Slate geometry.
+  - L117: Opens a blinded original plus A/B/C/D judge window. The source Blueprint is never modified.
+  - L121: Creates the transient run without Slate UI; used by automation tests.
+  - L125: Runs the same backends from supplied headless geometry without writing report files.
+  - L131: Rejects misleading benchmark snapshots while allowing disconnected test graphs to have no pin anchors.
+
+## Source/GraphFormatter/Private/Benchmark/GraphFormatterBenchmarkMetrics.h
+
+- (file scope)
+  - L25: Lower is better for every penalty field and for CompositePenalty.
+
+## Source/GraphFormatter/Private/Benchmark/SGraphFormatterBenchmark.cpp
+
+- GraphFormatter::Benchmark::SGraphFormatterBenchmark::GetPaneStatusColor
+  - L355: A safe no-op is valid but did not perform the requested formatting work.
+
+## Source/GraphFormatter/Private/Formatter.cpp
+
+- (file scope)
+  - L58: The undo step on top of the editor's undo stack, or an invalid id when there is none.
+  - L65: Owner (2026-12-09): always format, but say so when the result scores worse than the user's layout, and offer an Undo that takes back only this format. Another change made after the format blocks the button instead.
+- FFormatter::IsAssetSupported
+  - L186: The editors that get the toolbar; a folder turns formatting off with DisableFormat in its .graph-format.
+- (file scope)
+  - L207: Matches widgets by type
+- FFormatter::GetCommentNodeTitleHeight
+  - L280: Titlebar Offset - taken from SGraphNodeComment.cpp
+- FFormatter::PreCommand
+  - L365: The generic layout reads its values from the default settings object, so it holds this graph's .graph-format
+  - L366: values (built-in defaults when the file is invalid; Format then refuses). The Blueprint layout resolves its own.
+
+## Source/GraphFormatter/Private/FormatterBlueprintLibrary.cpp
+
+- UGraphLayoutLibrary::AddNode
+  - L121: ~FFormatterNode deletes its sub-graph, so the wrapper must give up ownership here.
+
+## Source/GraphFormatter/Private/FormatterBlueprintLibrary.h
+
+- (file scope)
+  - L75: Returns null for a node of a destroyed graph, or of a graph attached to a node as its sub-graph.
+  - L79: Does nothing for pins of a destroyed graph, of an attached sub-graph, or of two different graphs.
+
+## Source/GraphFormatter/Private/FormatterCommands.h
+
+- (file scope)
+  - L29: Runs only against transient Blueprint copies; the active graph remains untouched.
+
+## Source/GraphFormatter/Private/FormatterGraph.cpp
+
+- FConnectedGraph::AssignPathDepthForNodes
+  - L813: Nodes keep their depth from an earlier Format; leaf detection needs every depth at 0.
+- FConnectedGraph::DoLayering
+  - L891: Nodes is deterministically seeded by the adapter (or by caller
+  - L892: insertion order for the runtime graph API), so this is a stable,
+  - L893: total tie-break even for nodes without persistent GUIDs.
+  - L898: MaxLayerNodes remains in the settings/API for compatibility. Splitting
+  - L899: a real topology rank into synthetic ranks changes edge direction and
+  - L900: made membership depend on TSet iteration order, so a rank now stays whole.
+
+## Source/GraphFormatter/Private/FormatterGraph.h
+
+- (file scope)
+  - L35: Guid for this Pin, used to mapping different instances to one instance
+  - L36: For example, in a duplicated graph, needs to know the original pin
+  - L39: User-defined pointer used as a mapping key from a child graph pin to the original graph pin
+  - L44: Owner of the pin
+  - L47: Position relate to Owner
+  - L50: When the "Owner" is assigned to a certain layer, this pin's index within that layer
+  - L51: Can be used to detect intersections
+  - L55: An edge is defined here as belonging to a specific node,
+  - L56: meaning the connection between two nodes, with each edge storing information about the connection between the two nodes
+  - L60: The owner's pin the edge linked to, it can be either an "In" or "Out" direction
+  - L63: Indicates which pin this edge is connected to, it can be either an "In" or "Out" direction
+  - L84: Guid for this node, used to mapping different instances to one instance
+  - L85: For example, in a duplicated graph, needs to know the original pin
+  - L88: Custom pointer for user-defined nodes tracking
+  - L91: Indicating whether this node is a subgraph
+  - L94: Representing the size of the node or the bounding box size of a subgraph
+  - L97: Edges with an "In" direction "From" pin
+  - L100: Edges with an "Out" direction "From" pin
+  - L103: All pins with an "In" direction
+  - L106: All pins with an "Out" direction
+  - L109: Path depth used in the longest path layering algorithm
+  - L112: Stable spatial index assigned whenever this node is placed in a layer.
+  - L115: Positioning priority used in priority positioning algorithm
+  - L166: Retained for settings and API compatibility. A topology rank is no longer
+  - L167: split into artificial ranks merely to satisfy this visual width hint.
+
+## Source/GraphFormatter/Private/FormatterModule.cpp
+
+- CollectActiveGraphTargets
+  - L108: SDockTab only holds its content; the content is presented elsewhere in the docking tree.
+- ResolveGraphTarget
+  - L138: Moving from a graph to its toolbar takes the graph off the cursor path, so the toolbar needs one clear target.
+- (file scope)
+  - L234: Unreal's wire curve values that Straighten replaced, saved per user so the toggle can put them back.
+- ToggleStraightenConnections
+  - L253: Without saved values, the defaults of Engine/Source/Editor/GraphEditor/Private/GraphEditorSettings.cpp.
+
+## Source/GraphFormatter/Private/FormatterSettings.h
+
+- (file scope)
+  - L15: Improve an authored layout in place while preserving event-island position and reading order.
+  - L17: Rebuild execution subsections as a deterministic top-to-bottom, left-to-right drawing.
+  - L21: The values one format reads, filled from the resolved .graph-format (GraphFormatter::FGraphFormattingStyle::ApplyTo) before every format. Not saved and not shown on any settings page: the nearest .graph-format decides every value. The constructor starts from the style's built-in defaults. Each field names the .graph-format key that sets it.
+  - L34: Generic layout: graphs that are not Blueprints, and Blueprint selections the Blueprint layout cannot take.
+  - L36: GenericAlgorithm.
+  - L40: GenericCommentPadding.
+  - L44: GenericLayerGap; also the gap the Place Block command leaves.
+  - L48: GenericNodeGap.
+  - L52: GenericGroupBlueprintInputs.
+  - L56: GenericInputGroupSpacingScale, on both axes.
+  - L60: GenericCrossingReductionSweeps.
+  - L64: Blueprint layout.
+  - L66: GridSnap = KeepExecPinsInLine.
+  - L70: CellSize.
+  - L74: CrossingReductionSweeps.
+  - L78: WorkBudgetPerPass.
+  - L82: ColumnGap.
+  - L86: CommentPadding.
+  - L90: ObstacleClearance.
+  - L94: RouteSearchStep.
+  - L98: MaxReroutesPerWire.
+  - L102: LongDataWireColumns.
+  - L106: RouteDataWires.
+
+## Source/GraphFormatter/Private/GraphFormatterChoices.h
+
+- (file scope)
+  - L13: One named value of a setting that has more than two values.
+  - L20: Reads Text as one of Choices by name (any case) or by its number, the form these settings had before 2026-12-09.
+  - L24: The name of Value in Choices, or the number when no choice has it.
+  - L28: "A|B|C", for help texts and messages.
+  - L32: A console switch with named values; an unknown value logs a warning once per value and reads as Fallback.
+
+## Source/GraphFormatter/Private/GraphFormattingStyle.cpp
+
+- (file scope)
+  - L48: A key renamed on 2026-12-09 (Docs/FORMATTING_STYLES.md, "Names"); files may still use the old name.
+  - L71: One documented key, in the order the ShowSettings command lists them and Labrador/.graph-format writes them.
+  - L226: Per-source parse state; rules themselves accumulate on the shared style.
+  - L264: Graph units, at most 1024.
+  - L269: A number above Minimum (exclusive) and at most Maximum.
+  - L280: Parses one of two named values into a boolean; returns false for anything else.
+  - L307: LaneRowSpacing: Cell (zero) or a positive number of units.
+  - L337: LaneRulePreset (before 2026-12-09): Classic, Layer or Layout sets the four lane keys it stood for.
+  - L360: A key that was removed: with bNoEffect the line loads with a note to delete it; otherwise the style is invalid and Replacement says what to write instead.
+- GraphFormatter::ParseRule
+  - L407: Only false was ever accepted, so the key said nothing.
+  - L425: Replaced by ColumnGap: one cell was always kept, so only 1 keeps its meaning.
+  - L486: StackBelowConsumer and StackFromConsumerTop are earlier names of StackBelowReader.
+  - L574: A file that lists its own bands replaces the inherited list instead of appending to it.
+- (file scope)
+  - L631: Reads only InheritParentConfig, so the chain can be resolved before any rule is applied.
+- GraphFormatter::ApplyFile
+  - L676: The base of the applied chain defines the format version; inheriting files may omit it.
+- (file scope)
+  - L739: Live FScopedRuleOverride scopes, oldest first.
+- GraphFormatter::FGraphFormattingStyle::LoadForDirectory
+  - L801: Assets outside the project tree (engine content, other mounts) use the project style.
+- (file scope)
+  - L1031: Console switches under GraphFormatter. that a user, ini or code has set.
+
+## Source/GraphFormatter/Private/GraphFormattingStyle.h
+
+- (file scope)
+  - L15: How an entry point is classified when matching EntryOrder patterns ("Kind:Name").
+  - L25: BranchPathPacking; the values are the layout core's BranchSliceFit modes.
+  - L28: The path's top clears the lowest node above it in any column it spans.
+  - L30: Columns, and the straight wires inside each path count too.
+  - L32: Each column is checked on its own (nodes and wire points), so paths can share rows in different columns.
+  - L36: LaneBundlesFromOneNode.
+  - L40: Planned together; they climb to upper readers when LaneClimbsToUpperReaders allows it for every lane.
+  - L42: Planned together, always below.
+  - L46: ReserveRowsForDataWires.
+  - L50: Node placement keeps an empty row for each long data wire, and its lane tries that row first.
+  - L52: The rows are kept, but lanes search rows as with Off.
+  - L56: One EntryOrder line: a case-insensitive regex, or the catch-all "*" band.
+  - L63: Formatting policy resolved from .graph-format files: the only source of formatting values. There are no per-user settings; only FScopedRuleOverride (measurement and tests) is applied after the files. Lookup mirrors .clang-format: the nearest file between an asset's folder and the project directory applies. A file with InheritParentConfig = true is applied over the next file up; without it (or with false) the file replaces its parents entirely. DisableFormat = true turns formatting off for its folder and every subfolder that does not re-enable it. A key no applied file sets keeps the built-in default written next to its field below. Safety and topology invariants intentionally are not configurable.
+  - L76: Each field notes its .graph-format key; DocumentedRules in the .cpp holds the help ShowSettings prints.
+  - L78: PreserveLayoutMethod = RebuildEachGroup (else MinimalMoves); was the console switch GraphFormatter.Layout.PreserveLayoutUsesReflowRules until 2026-12-09.
+  - L83: CellSize: graph units in one layout cell, the unit of every ...Cells key.
+  - L85: ColumnGap: graph units between execution columns, at least one cell.
+  - L87: DataNodeGapCells (earlier MinimumDataNodeGapCells, MinimumProviderGapCells).
+  - L89: EventGroupGridCells (earlier SubsectionGapCells).
+  - L91: GridSnap = KeepExecPinsInLine (else EveryNode).
+  - L94: RequireStableResult (earlier RequireFixedPoint).
+  - L104: Document rules (Docs/DOCUMENT_LAYOUT_RULES.md).
+  - L105: EventGroupOrder = Lifecycle (earlier SubsectionOrder).
+  - L107: AlignEventGroupBounds (earlier AlignSubsectionBounds).
+  - L110: InputLayout = StackBelowReader.
+  - L112: BranchPathGapCells (earlier BranchSliceGapCells): free cells above each branch path.
+  - L115: MaxReroutesPerWire (earlier MaxRerouteKnotsPerWire).
+  - L117: LaneBranchReroute (earlier LaneBranchKnot): a reader of a shared reroute lane leaves it from the lane's reroute at the previous column's output edge (PreviousExit, owner default 2026-12-07) or at its own column's input edge (NextEntry).
+  - L122: LaneReroutes: a generated lane keeps its first reroute (the next column's input edge), its last one, and the reroutes a reader branches from (Branches, owner 2026-12-08), or a reroute on every spanned column edge (ColumnEdges).
+  - L128: ReplaceAuthoredReroutes (earlier CleanUpReroutes): a routed Canonical Reflow format first replaces author data reroute nodes by direct links, so the router places reroutes for the new layout. Reroutes with a comment and exec reroutes stay.
+  - L134: EventGroupDataFlow = ShiftRight (earlier SubsectionDataFlow): a group moves right of data it reads from another.
+  - L136: EventGroupMinGapCells (earlier SubsectionMinGapCells). Zero: EventGroupGridCells below the previous group. Positive: on the next EventGroupGridCells line at least this many cells below it, so a group that grows into its free space moves nothing below.
+  - L142: BoundEventColumn = BeforeBinder: a bound event read after its Bind node moves right to end one cell left of it.
+  - L144: WireModel = Straight (owner): crossings and wires under nodes are judged on the straight path from pin through the reroute centres to pin, not on the drawn Kismet spline. Spline: the drawn curve. Drawing never changes.
+  - L149: LaneRowSpacing (earlier LanePitch): rows of generated reroute lanes step by this many units, snapped to the graph grid step (at least one step), so lanes may pack as tightly as pins. Zero (Cell): one layout cell. Node clearance stays one cell.
+  - L155: Rules that were console variables until 2026-12-09; the defaults are the values they had then.
+  - L171: Set by LaneRulePreset (earlier LaneStyle) before 2026-12-09: Layer = the first three, Layout = all four.
+  - L177: Ordered lifecycle bands; empty uses the built-in Begin, Tick, events, End order.
+  - L180: Generic layout: graphs that are not Blueprints, and Blueprint selections the Blueprint layout cannot take.
+  - L191: The nearest file that was applied; the project path when none was found.
+  - L193: Every file applied, farthest first.
+  - L196: Where each key that is not at its built-in default was set: "file:line", or the rule override.
+  - L199: Writes every value the layout code reads from UFormatterSettings (Blueprint and generic layout).
+  - L202: One line per key: name, value in effect, where it was set, built-in default, and help. The ShowSettings console command prints this.
+  - L209: The key names DescribeRules lists, in file order.
+  - L213: The value of one key as the file would write it; empty for an unknown key.
+  - L217: Resolves the style for the project directory itself.
+  - L221: Resolves the style for the folder that contains the graph's asset; transient graphs use the project style.
+  - L225: Resolves the style for Directory, searching upward but never above StopDirectory.
+  - L229: Lifecycle priority for a subsection root. With EntryOrder rules, the first matching line's band wins (case-insensitive regex against "Kind:Name"); unmatched roots use the "*" band or follow every band. Without rules, the built-in lifecycle order applies.
+  - L237: Measurement and tests only: while alive, Rules ("Rule = Value" lines) are applied after every resolved style chain, so a scorecard run or a test can vary a rule without editing checked-in files. Live scopes apply in the order they were created, so the newest wins; each removes only its own lines when it ends, in any order. Game thread only.
+
+## Source/GraphFormatter/Private/K2/GraphGeometrySnapshot.cpp
+
+- GraphFormatter::K2::MeasureDetachedNode
+  - L138: Both knot pins overlay at the knot centre, which is the formatter's knot wire model; edge
+  - L139: anchors of those overlaid pin widgets would misplace every aligned reroute by half a knot.
+
+## Source/GraphFormatter/Private/K2/GraphGeometrySnapshot.h
+
+- (file scope)
+  - L75: A panel-free widget for the node, prepassed at scale 1. It reports full detail, so the size is the 1:1 rendered size at any editor zoom and for off-screen nodes; panel tick geometry is not.
+  - L108: Read-only graph-space geometry captured from the last Slate tick. Capture never runs a prepass, ticks widgets, changes zoom, or changes the panel view. Persisted node positions, desired/persisted sizes, and deterministic adapter pin offsets are valid fallbacks for off-screen nodes. Missing panel geometry or a node with no measurable/persisted size requests one normal Slate-tick retry and then causes an atomic no-op instead of risking overlap from a guessed node rectangle.
+  - L133: Measures every node without a graph panel: detached-widget sizes and pin offsets, persisted positions. Requires Slate. Gives headless runs the same sizes the editor draws at 1:1.
+  - L140: Rebinds measured node sizes and pin offsets to a structurally duplicated graph. Positions and absolute pin anchors are rebuilt from the duplicate's persisted coordinates. This lets transient formatter comparisons use the exact same visual measurements as the source graph.
+
+## Source/GraphFormatter/Private/K2/K2CommentFrames.cpp
+
+- (file scope)
+  - L53: Same test as the C1 report: touching boxes count as overlapping.
+  - L69: One side shift of Pushed past Kept, moving the nodes at or right of Line in rows BandTop..BandBottom.
+
+## Source/GraphFormatter/Private/K2/K2CommentFrames.h
+
+- (file scope)
+  - L12: Space to open between two comment boxes: everything whose top is at or below Line moves down by Delta.
+  - L19: Space to open between two comment boxes side by side: MovedNodes move right by Delta.
+  - L31: The box a comment draws around its members: their bounds plus Padding, snapped outward to Grid.
+  - L35: The comment split rule. Members sorted by top start a new slice where the gap to every member above is at least SliceGap; neighbouring slices join again when one box around both encloses no more counted non-members than a box around each. Returns the slices when they enclose fewer counted non-members than one box around every member, otherwise one slice with every member. Counted[i] says whether NodeBoxes[i] is counted when it is not a member.
+  - L52: Finds the highest pair of comment boxes that overlap or touch, and whose members one horizontal line separates: every member of the upper comment starts above the lower box's top edge. Groups list member indices into NodeBoxes; groups that share a member (nested comments) are skipped. Delta is whole Cells and leaves at least one Grid step between the boxes. Returns nothing when no pair qualifies.
+  - L64: Finds the leftmost pair of overlapping comment boxes that a vertical cut can separate. Line is the right box's left edge. The rows of the pair are the Y range of every node that shares a band (NodeBands, e.g. layout component; INDEX_NONE or an empty view means none) with a member of either comment. Every node in those rows that starts at or right of Line moves right by Delta, except the left comment's members. Delta is whole Cells and leaves one Grid step between the boxes. A pair is skipped when a moved node would land on a node that stays, when a third comment would have members on both sides of the cut (unless it holds both comments), or when a new box overlap would appear. When those rows are refused, the rows of the two comment boxes alone are tried.
+
+## Source/GraphFormatter/Private/K2/K2ExecutionSpine.cpp
+
+- (file scope)
+  - L47: The loop body output when the node also has a wired Completed output, else null.
+  - L122: True when no node the arm reaches has a wired exec output: the arm stops at once, as an early Return does.
+- GraphFormatter::K2::FindSpineExecutionOutput
+  - L197: Nodes shared by every arm count once for each, so the arm with the most of its own steps wins:
+  - L198: the longer arm of a merge, the continuing arm of an early exit.
+
+## Source/GraphFormatter/Private/K2/K2ExecutionSpine.h
+
+- (file scope)
+  - L15: The execution output that continues the straight line (R1, Docs/FORMATTING_STYLES.md). One output linked: that one. Several: the arm that reaches the most nodes, so the arm with extra steps before a merge and the continuing arm of an early exit both win. Ties and Sequence nodes (every output runs) use pin order. Reroute knots are followed, never counted. The other arms keep pin order: an output above the spine pin is drawn above the line, one below it below.
+  - L25: True for the spine output above, and for the first linked execution input in pin order.
+
+## Source/GraphFormatter/Private/K2/K2GraphFormatter.cpp
+
+- (file scope)
+  - L57: Names an entry point for EntryOrder matching; nodes that only root a subsection by accident are "Other".
+  - L82: Game thread only: true while FormatWithRerouteCleanup holds the outermost transaction around FormatInternal.
+  - L139: A shared-lane tap: its knots are the first knots of this trunk route, which moves them.
+  - L153: Set for a shared-lane tap: the trunk route whose first knots this one uses.
+  - L165: Layout component, then the core's branch-slice path; empty when the node has no slice.
+  - L196: Overlaps a reader sees: two semantic nodes, or a reroute whose drawn centre is inside the other node. A 42x24 reroute box grazing a node edge is guarded as an overlap but is not a visible gain worth paying crossings for.
+  - L219: Includes data-over-exec crossings; ExecutionOnlyWireCrossingCount is the exec-over-exec part.
+  - L254: The trunk's key for every wire of one shared source lane, else Key; wires of one lane net do not cross.
+  - L266: One rendered wire passing through an unrelated node, kept so a rejection can explain itself.
+- GraphFormatter::K2::MakeStableNodeKey
+  - L332: DuplicateObject legitimately regenerates Blueprint node GUIDs. The node UObject name remains
+  - L333: unique within its graph, so place it before the persistent identity to keep layout/core
+  - L334: tie-breaks deterministic across benchmark copies while retaining the GUID for route ownership.
+- GraphFormatter::K2::MakeStablePinKey
+  - L354: Pin GUIDs can also be reconstructed in transient Blueprint copies. Direction, ordinal, and
+  - L355: display name provide a deterministic semantic order; the legacy identity remains as a suffix
+  - L356: so generated-route keys still uniquely own a physical pin.
+- GraphFormatter::K2::TryResolvePinAnchor
+  - L487: Validated formatter-generated knots are intentionally absent from semantic pin
+  - L488: records, but they still participate in a neighboring manual knot's Kismet tangent
+  - L489: average. Both knot pins render at the same physical center.
+- GraphFormatter::K2::IsPinAlignedRerouteTerminalContact
+  - L598: A reroute pin aligned to a directly connected pin can straddle the semantic node
+  - L599: boundary with its tiny visual box. This is the intended terminal tangent, not a
+  - L600: knot buried under an unrelated node.
+- GraphFormatter::K2::MeasureNodeReadability
+  - L653: A reroute is a wire control point, not a semantic node column. Requiring a complete
+  - L654: major-grid gutter beside its 16-pixel body blocks the exact input/output-column
+  - L655: alignment the reroute exists to express. Positive-area overlaps remain guarded above.
+  - L660: Rule 6 packs stacked inputs into grid rows one microgrid apart.
+- (file scope)
+  - L1060: `CrossingWeaveDistance`: the crossings between two drawn polylines that change their order. Hits (the same shared-terminal exclusions as `CountRenderedPolylineIntersections`) are ordered along First; two consecutive hits are one weave group when the hits and First's vertices between them lie within WeaveDistance of Second. A group of k hits counts k mod 2.
+- GraphFormatter::K2::CountWeaveFreePolylineIntersections
+  - L1106: Collinear overlap: the hit is where the overlap starts along First.
+  - L1117: A crossing on a polyline vertex is found once per adjacent segment; it is one crossing.
+  - L1139: The whole path between the hits, sampled at most half the weave distance apart, stays near Second.
+- (file scope)
+  - L1170: Defined with the other experiments below.
+- GraphFormatter::K2::MeasureWireReadability
+  - L1228: MinimumPreferredExecutionGap is the layout cell; every caller passes it.
+  - L1310: A Target input stacks above its reader (Docs/FORMATTING_STYLES.md, owner conventions), so its
+  - L1311: wire must cross the other wires entering that reader below the Target pin. That crossing is the
+  - L1312: convention, measured the same way on the authored and the candidate graph, not a defect.
+- GraphFormatter::K2::FindHardReadabilityRegression
+  - L1564: A row-wrapped execution chain can trade one straight incoming gap for a longer backward
+  - L1565: continuation. Its source can advance by one spacing cell while both endpoints snap by up to
+  - L1566: half a cell in opposite directions, so the bounded local correction is at most two cells.
+- (file scope)
+  - L1622: Explains every new wire-under-node pair by wire kind, column span, and obstacle type so a rejected layout says which layout decision produced it, not only the first offending key.
+- GraphFormatter::K2::FindBackwardDataRegression
+  - L1754: Generated/LLM graphs can begin with nearly every node stacked at one coordinate. In that
+  - L1755: state a canonical left-to-right redraw may lengthen some data returns while eliminating
+  - L1756: hundreds of overlaps, execution crossings, and wires under nodes. Treat a 50% aggregate
+  - L1757: structural cleanup as the dominant readability win; ordinary authored graphs keep the
+  - L1758: conservative backward-data gate.
+- (file scope)
+  - L1822: Crossings are a soft cost: a candidate may add them only when the rest of the layout pays.
+  - L1834: Console switches. Every rule in use is a .graph-format key (GraphFormattingStyle.cpp), and nothing per user or per
+  - L1835: session overrides the file. GraphFormatter.Experiment.* are trial code, off by default, kept to measure a choice.
+  - L1836: Words: main line = the straight execution line of an event or function; branch path = the
+  - L1837: nodes after one extra output of a Branch, Sequence or loop, laid out on rows below the main line; event group = one
+  - L1838: event or function and the nodes it reaches; lane = the row a rerouted wire runs on.
+- GraphFormatter::K2::FindAuthoredMovementRegression
+  - L2250: A paragraph receives the normalization only when its root actually made the
+  - L2251: canonical column translation. Otherwise a downstream-only shift could masquerade
+  - L2252: as harmless whole-paragraph movement and repeat on every invocation.
+  - L2276: Pure provider trees visually belong to their execution consumer. Extend the component
+  - L2277: translation only when every already-assigned neighbour agrees, so a shared provider that
+  - L2278: bridges two event islands is never dragged arbitrarily with one of them.
+  - L2318: A locally authored node can need one full execution-spacing column plus up to half a
+  - L2319: coarse-grid cell of snap correction. Treat that combined adjustment as local; otherwise a
+  - L2320: valid 620 -> 768 correction is postponed until a second formatter invocation.
+  - L2391: Preserve mode must not let a small tail of an otherwise hand-authored graph "walk" several
+  - L2392: columns on every invocation merely because earlier safe moves made the next rank admissible.
+  - L2393: A checked forward-only suffix expansion is exempt because its total displacement grows with
+  - L2394: chain length; every admitted cell still has to remove a measured defect without changing order.
+  - L2412: Preserve mode is deliberately conservative. A small graph may move up to three helper nodes
+  - L2413: when that straightens execution or removes a concrete readability defect. Larger authored
+  - L2414: paragraphs must retain most of their mental map; a broad canonical redraw belongs to Reflow.
+  - L2415: A severely tangled generated graph has no useful spatial mental map to preserve, so allow the
+  - L2416: complete deterministic cleanup when the ordinary readability gates confirm a real gain.
+- GraphFormatter::K2::FindReadabilityRegression
+  - L2458: Routing is best-effort and can be skipped when no safe path exists or its work budget is
+  - L2459: exhausted. Never accept a layout that depends on a later routing attempt for node clearance.
+- (file scope)
+  - L2540: The conservative fallback interpolates between the authored and the primary layout. Its steps are measured against both, never against the previous step, so no number of accepted steps can carry an input away from its reader or widen the graph past either layout. Slack is added to the primary side only: the next format's authored layout is this one's result, so slack on the authored side would grow the limit by one slack per format and the result would never settle.
+  - L2554: Input wires may grow this much beyond the longer of their authored and primary length.
+  - L2556: The layout may grow this much beyond the larger of its authored and primary extent.
+  - L2674: A plain authored data reroute chain: one link into and out of every knot, semantic ends.
+  - L2679: Source to reader.
+  - L2684: A horizontal reroute run already used by an earlier wire.
+  - L2690: LaneReservesRerouteSpanOnly: the checked path, pin through the reroute centres to pin; empty when unknown.
+  - L2694: The rows a comment's member nodes span, widened to just under the comment split gap; reroutes whose wire ends are all members stay in them.
+  - L2703: Member node boxes.
+  - L2705: One box per vertical slice of the members (cut where rows are two cells apart, as the comment split cuts), grown by the comment padding: a knot centre inside one lands in the comment.
+  - L2712: Boxes of the comments nested in Home (every member is Home's) that hold none of Ends; reroutes of those ends stay out of them. Comments outside Home are kept apart by the frame pass.
+  - L2737: The smallest band whose comment holds every one of Ends, or null.
+  - L2751: Execution slices (`AuthoredReroutesAvoidOtherBranchPaths`): every planned node's slice path, layout component first.
+  - L2761: The box around the member nodes of every slice and of every slice that contains it.
+  - L2776: Boxes of the outermost slices that hold none of Ends; a wire's drawn path stays out of them. Empty when an end has no slice or the ends are in two layout components.
+  - L2802: RoutesAvoidOtherBranchPaths: the box of every slice and of every slice that contains it, at Positions.
+  - L2836: The box of the smallest slice that holds both ends; invalid when an end has no slice or they are in two components.
+  - L2860: Whether the drawn wire through Logical passes through one of Boxes.
+  - L2876: One wire to put on a reroute lane, from its output pin anchor to its input pin anchor.
+  - L2886: The wire carries a Target (`self`) value, so its lane runs above.
+  - L2888: An authored chain keeps its knot count, spread evenly; 0 places knots on column edges.
+  - L2890: Top and bottom of the comment rows both ends sit in; the lane stays inside them when set.
+  - L2892: With Rows: boxes of comments that hold neither end; no knot centre may land in one.
+  - L2894: The drawn paths of the other wires, with their bounds, for counting the crossings of a lane.
+  - L2896: Boxes of the execution slices that hold neither end (`AuthoredReroutesAvoidOtherBranchPaths`).
+  - L2898: Layout component of each planned node; with it, only nodes of the source's component make lane columns.
+  - L2900: Boxes of the layout components that hold neither end; a clear lane's drawn wire enters none of them.
+  - L2902: With a value above 0, the lane row lies at most this many cells beyond the wire's ends.
+  - L2904: `LanePitch`: a generated lane's rows step by this many units (a multiple of the grid step); 0 steps one cell.
+  - L2906: A generated lane's last knot sits on the output edge of the slice before the reader, where clear.
+  - L2908: `LaneClearsOnlyNearReroutes`: only nodes within one cell of the reroutes' own run keep the row one cell away.
+  - L2910: `LaneClimbsToUpperReaders`: every reader lies above the source pin, so the search goes up from the pin's row.
+  - L2912: `ReserveRowsForDataWires`: the row the layout core kept for this wire, tried before the row search.
+  - L2914: `WireModel = Straight`: a lane whose last leg is not clear may end with a corner reroute at the reader pin's height.
+  - L2916: With bCornerAtReader (`StraightLaneFixes` bit 8): the climb may also rise in a gap between node columns.
+  - L2918: With bCornerAtReader: the vertical legs of earlier corner lanes; Y holds a leg's X, Left and Right its top and bottom.
+  - L2920: `GraphFormatter.Debug.RouteTrace`: receives the lane's columns when set.
+  - L2924: A generated lane that ends with a corner reroute: its last reroute leaves the lane's row, straight above or below.
+  - L2932: LaneReroutes = Branches: a lane with one reader keeps its first and last reroutes on its row, and its corner.
+  - L2943: Crossings between a drawn path and other drawn paths; segments that only touch do not count.
+  - L2981: Document reroute lanes (Docs/FORMATTING_STYLES.md, owner conventions): knot centres on one grid row at least one cell clear of every node the lane spans, endpoints included, below the wire's ends, or above when it feeds a Target pin; never on a row an earlier lane uses over the same span. The last knot sits in the reader's input column. An authored chain's first knot sits just right of its source and the rest evenly between. A generated lane's first knot sits on the input edge of the first column it spans (the next node's input pins), with one knot on each spanned column's output and input edge when `bColumnEdges` is set and the cap allows. When the drawn wire still passes under a node, the last knot steps left, then the lane steps further out. Returns the knot centres, or nothing when no free lane was found; `bOutClear` says whether the drawn wire is clear of every node. The chosen lane is added to `Lanes`.
+- GraphFormatter::K2::PlanRerouteLane
+  - L3013: Nodes between the wire's pins that can make lane columns; a lane row keeps the ones beside its path.
+  - L3026: Owner rule: the lane starts at the next slice's input. A node that starts left of the source pin is in
+  - L3027: the source's own slice, and another component's nodes are not slices this wire crosses.
+  - L3058: Columns at lane row Y: the X extents of the nodes between the row and the wire's ends, merged where they
+  - L3059: overlap. A node beyond the row or beyond both ends is not a column the lane passes.
+  - L3102: Over the knot cap: the first column's input edge, then output edges only (R8), spread evenly to fit.
+  - L3152: LaneReservesRerouteSpanOnly: another lane on the row keeps one cell from this run, and the two paths neither
+  - L3153: cross nor pass within half a reroute of the other's run.
+  - L3257: LanePitch (owner): generated lanes may pack as tightly as pins on a node. Rows step by the pitch and sit on its
+  - L3258: multiples; node clearance stays one cell, and every row limit keeps its reach in cells.
+  - L3266: Owner rule (2026-12-08): a wire leaves a generated lane where its other readers do, at the output edge of the
+  - L3267: slice before the reader (step 0). The later steps put the last knot beside the reader's input, further left
+  - L3268: each time, for a rise that would pass under a node.
+  - L3287: WireModel = Straight (owner, 2026-12-08): a lane whose last leg would cut a node climbs straight up or down from
+  - L3288: its last reroute to a corner reroute at the reader pin's height and enters the pin level. No two climbs share a
+  - L3289: column over the same rows.
+  - L3354: LaneClimbsToUpperReaders: only rows from the pin up to the reader's input; a lane above the reader loops back.
+  - L3414: StraightLaneFixes bit 8: no climb beside the reader is clear; rise in a gap between the columns the climb
+  - L3415: passes, nearest the reader first, at most three gaps.
+  - L3504: ReserveRowsForDataWires: the layout core's row for this wire wins when it is free and its drawn wire is clear.
+  - L3508: The layout core snaps placeholder rows to the grid step, also with LanePitch; the reserved row is kept exactly.
+  - L3531: A corner reroute is added only when no lane without one is clear.
+  - L3538: A clear lane on the other side wins when the wire travels less far up and down to reach it and
+  - L3539: passes no more wired pins on its two nodes (mode 1), or crosses fewer wires, else as many and
+  - L3540: travels less (mode 2).
+  - L3549: A wire that leaves its pin upward passes in front of the wired pins above it on that node.
+  - L3612: Owner rule: a reroute sits in the comment box of its wire's ends. A lane that leaves the ends'
+  - L3613: comment rows is replaced by the clear row inside them nearest the ends, else the nearest row whose
+  - L3614: knots sit on no node.
+  - L3677: AuthoredReroutesAvoidOtherBranchPaths: a lane whose drawn wire passes through a slice that holds neither end
+  - L3678: moves to the clear lane nearest its ends (its own side on a tie) that passes through none; else it stays.
+  - L3684: The moved lane travels at most two cells further than the lane it replaces.
+- (file scope)
+  - L3736: Places authored lane chains with `PlanRerouteLane`; returns knot top-left positions and fills `OutLanes`.
+- GraphFormatter::K2::BuildAuthoredRerouteColumnAlignments
+  - L4017: In a branching bus, every knot after the first is the outgoing continuation of the
+  - L4018: semantic node in the preceding column. That rule also applies to the terminal knot:
+  - L4019: snapping it to its eventual consumer would erase the final producer-column alignment.
+- (file scope)
+  - L4073: Document puts each remaining authored reroute net (knots joined by knot-to-knot links: buses, execution reroutes, fan-outs) on one lane: every knot centre on one grid row at least one cell clear of every node the net spans, below its pins, or above when every reader is a Target pin, never on a row an earlier lane uses over the same span. X stays as given (pin columns). Returns the knots that moved, with their new top-left positions. `bIgnoreCurrent` always takes a lane, even when the knots' current place is better, and returns every placed knot: a trial independent of where the knots are now.
+- GraphFormatter::K2::PlaceAuthoredKnotNets
+  - L4197: Knots inside a node, overlapping knots, and net wires under a node, for a placement of the
+  - L4198: net's knots (current positions where the placement has none).
+  - L4282: Owner rule: a reroute sits in the comment box of its wire's ends. When every end is a member of one
+  - L4283: comment, the knots stay in that comment's rows and out of the comments nested in it that hold none
+  - L4284: of the ends.
+  - L4288: A lane is taken when it is no worse than where the knots are; the first defect-free lane wins. With a
+  - L4289: band the lane is chosen without the current spot, which is compared once at the end (stable on a
+  - L4290: second format: the current spot is then the chosen lane).
+  - L4295: One reader: a run straight into its pin beats a lane when it is defect-free (keeps an exec
+  - L4296: spine straight). A knot that would sit on a node slides left until it clears it.
+  - L4358: Readers on several rows: a free grid row between the top and bottom pin rows comes first, nearest the
+  - L4359: preferred side, half a cell clear of every node it passes.
+  - L4380: The lanes on the other side win only with fewer defects than every lane on the preferred side. Exec
+  - L4381: nets keep their side: their lane is the spine's detour.
+  - L4416: A placement that leaves the band or lands in a foreign comment is replaced by the band row with the
+  - L4417: fewest defects, then nearest the ends.
+  - L4456: The knots stay where they are when that is inside the band and no worse.
+  - L4470: AuthoredReroutesAvoidOtherBranchPaths: knots whose wires pass through a slice that holds none of the net's ends move to the
+  - L4471: free row nearest the ends whose wires pass through none, with no more defects; exec nets keep their side.
+  - L4508: The moved knots travel at most two cells further than the farthest knot they replace.
+- GraphFormatter::K2::BuildConservativeFallback
+  - L4809: Do not translate an execution cycle through its own source; the individual and
+  - L4810: right-side fallbacks below can still admit a smaller safe correction.
+  - L4821: Solve every downstream preferred-execution gutter in the same atomic candidate. A
+  - L4822: uniform suffix translation only fixes the first short gap; each later formatter click
+  - L4823: would otherwise advance the next suffix by one more cell.
+  - L4904: Carry a pure provider tree only when every one of its consumers already belongs to this
+  - L4905: suffix and those consumers agree on one translation. This keeps local getter/operator
+  - L4906: wiring attached without dragging shared state or a neighbouring execution paragraph.
+  - L4969: Propagate the provider's actual snapped displacement, rather than the consumer's
+  - L4970: displacement. An upstream provider chain then converges on visible major-grid
+  - L4971: columns as one atomic candidate without independently snapping into itself.
+  - L4978: Let affected authored reroute chains follow their semantic terminals inside the same
+  - L4979: candidate. Unrelated reroutes remain exactly where the author placed them.
+  - L5028: Execution gutters are the primary visual spine. Admit this complete, converged suffix
+  - L5029: only when it trades at most one additional data wire-under-node defect; because every
+  - L5030: downstream gutter, owned provider, and affected reroute is included atomically, that
+  - L5031: bounded allowance cannot accumulate through partial suffix shifts or repeat clicks.
+  - L5039: A data-reroute adjustment may be the only unsafe part of an otherwise complete semantic
+  - L5040: fixed point. Keep execution knots attached to their shifted branch/merge pins, but retry
+  - L5041: with data knots authored; the bounded reconciliation phase below will independently admit
+  - L5042: every safe data-reroute endpoint.
+  - L5062: If even an execution-knot alignment is unsafe, leave every reroute authored and retain
+  - L5063: the semantic move only when it independently clears all strict readability gates.
+  - L5122: A shift that carries the node the gap is measured from cannot open the gap. Accepting it
+  - L5123: anyway changes no metric, so the passes below would repeat it without end.
+  - L5226: A move accepted later in a pass can make a previously unsafe grid snap viable. Iterate the
+  - L5227: grid and preferred-execution constraints together so a single format command reaches the same
+  - L5228: fixed point that previously required multiple clicks. Once a node has reached the major grid,
+  - L5229: do not pull it back toward its authored column after execution spacing advances it farther right.
+  - L5293: The visible gutter is measured between execution pins, not only between the
+  - L5294: cached node bounds. Some Slate node styles place their output pin slightly past
+  - L5295: the measured body, so the body-only rule could still leave a 96-unit wire.
+  - L5333: Never let a later semantic-group admission undo a gutter already established by the
+  - L5334: execution-first fallback. Anchor execution roots at their current authored row, then
+  - L5335: propagate exact pin alignment through each preferred execution chain. This makes the target
+  - L5336: independent of which neighbouring paragraph happened to become safe first.
+  - L5442: When the complete semantic layout is unsafe, retain coherent pieces that are safe in the
+  - L5443: original graph-wide wire field. Execution-connected paragraphs move atomically, including
+  - L5444: pure provider trees that belong unambiguously to one paragraph. Isolated semantic moves are
+  - L5445: deliberately not admitted here: accepting only one rank changes the authored rank medians on
+  - L5446: the next invocation and produces the rightward "stair-step" that used to require repeated
+  - L5447: formatter clicks.
+  - L5473: Attach a pure provider only when all of its already classified neighbours agree on the same
+  - L5474: execution paragraph. Shared providers that bridge paragraphs stay authored.
+  - L5525: Equal translations are a second safe atomic unit for data-only islands and for a paragraph
+  - L5526: whose full semantic target is rejected by a data-wire constraint.
+  - L5555: Solve each accepted execution paragraph to its transitive fixed point and admit that result
+  - L5556: atomically. Moving A after A->B was checked can otherwise make B->C safe only on the next
+  - L5557: formatter click, and moving one node at a time can temporarily create a wire-under-node defect
+  - L5558: that the complete paragraph position does not contain.
+  - L5636: Stacked inputs follow their reader. A reader that kept its authored position would otherwise
+  - L5637: leave its inputs either authored (often overlapping) or at their primary positions, beside a
+  - L5638: reader that is not there. Each input tree takes the primary layout's offsets from its reader's
+  - L5639: accepted position, as one step; if that is unsafe, each input is tried on its own. Canonical
+  - L5640: only: Preserve rebuilds its preferred layout from the accepted positions on every format, so the
+  - L5641: offsets would differ between formats and the result would not settle.
+  - L5666: The reader an input is stacked under is the one the primary layout put it nearest.
+  - L5734: Semantic snapping/gutter changes can make a reroute alignment safe, while anchoring a reroute
+  - L5735: can in turn make a previously rejected semantic snap or gutter safe. Solve both layers as one
+  - L5736: bounded fixed point so those dependent corrections do not leak into a second formatter click.
+  - L5755: Repair an authored sub-cell semantic gutter even when the primary layout was rejected
+  - L5756: for an unrelated wire or reroute constraint. Move the complete right-side column
+  - L5757: suffix first so provider trees and execution paragraphs remain coherent; fall back to
+  - L5758: the individual right node only when that smaller correction is independently safe.
+  - L5919: If one member makes a chain-level alignment unsafe, retain every independently safe
+  - L5920: endpoint/column instead of rolling back all authored reroutes in the graph.
+- GraphFormatter::K2::BuildConvergedConservativeFallback
+  - L6050: A locally safe pass can expose another correction which is safe against that pass but unsafe
+  - L6051: against the authored graph. Lock the rejected refinement moves at their last accepted positions,
+  - L6052: then continue solving the remaining constraints. This produces a constrained fixed point instead
+  - L6053: of discarding every useful move because one reroute or semantic column cannot safely converge.
+- (file scope)
+  - L6278: Retired 2026-11-29: stored non-members of a comment. Read nowhere; cleared when a format applies.
+  - L6280: On a comment made by splitting another: the source comment's GUID, so both stay one reading group.
+  - L6283: Reading-group key of a comment: its GUID, or its source comment's GUID when it is a split piece.
+- GraphFormatter::K2::IsOriginalCommentMember
+  - L6305: Membership is the graph as it is now (owner, 2026-11-29): a node inside the rectangle is a member.
+  - L6312: Comment membership must form a strict spatial hierarchy. This prevents overlapping
+  - L6313: comments (or stale engine membership) from manufacturing a recursive cycle.
+- GraphFormatter::K2::IsGeneratedRouteTopologyValid
+  - L6336: A knot before the last may also feed the readers its shared-lane taps name.
+- (file scope)
+  - L6433: Penalties are sums of weights of 0.05 and up; a smaller rise is rounding, not a worse layout.
+- GraphFormatter::K2::FK2FormatResult::ScoresWorseThanAuthored
+  - L6472: Removing author reroutes can draw wires under nodes before any node moves; count those as the user saw them.
+- GraphFormatter::K2::FK2GraphFormatter::FormatWithRerouteCleanup
+  - L6489: Without routing nothing would replace the removed reroutes, so only a routed format cleans up.
+  - L6591: The graph keeps the removed reroutes and a half-applied format; keep it dirty and say so.
+  - L6600: A format that changed the graph keeps the cleanup with it; only an unchanged one can take it back.
+- GraphFormatter::K2::FK2GraphFormatter::FormatInternal
+  - L6677: Tidy from Document (owner, 2026-12-01, "B"; PreserveLayoutMethod = RebuildEachGroup): the CanonicalReflow rules
+  - L6678: lay each subsection out, independent of authored positions; only the block translation reads them, so a second
+  - L6679: press finds the same layout.
+  - L6684: The values the rest of this format reads, all from the style; nothing per user.
+  - L6690: WireModel: every check in this format judges the same wire shape. Formatting runs on the game thread only.
+  - L6745: Treat generated reroutes as presentation artifacts only after validating the complete maximal
+  - L6746: chain, its ordinal metadata, exact one-to-one topology, real endpoint directions, and stable
+  - L6747: logical-edge identity. A stale/copied/malformed marker remains an ordinary K2 knot.
+  - L6791: A shared lane's last knot may also feed its taps; the trunk's reader is the link the chain's own key names.
+  - L6876: Normalize legacy metadata to the deterministic key in memory. Existing knots remain
+  - L6877: untouched; if the route is ever rebuilt, the router writes the new identity.
+  - L6880: Shared source lanes: a tap is the direct link from a validated trunk knot (not its last) to a reader whose
+  - L6881: logical edge from the trunk's source pin the knot names.
+  - L6985: UK2Node_Knot reports itself pure even after wildcard propagation turns it into an exec reroute.
+  - L6986: Treating that case as a pure provider makes the layout core reject a graph it routed itself.
+  - L6987: A node with no exec wire whose values are read is laid out as an input provider. UK2Node::IsNodePure is
+  - L6988: false by default, so this also covers exec-less nodes such as pure macro instances.
+  - L7046: Comment membership is a layout input (Docs/FORMATTING_STYLES.md): Reflow reads the subsections
+  - L7047: of one comment consecutively. Same membership the C1 report uses.
+  - L7092: Generated reroutes are presentation artifacts. Collapse every tagged knot chain back to its
+  - L7093: real endpoint pair for semantic layout, so a second Format + Route pass sees the same graph as
+  - L7094: the first pass rather than treating its own knots as new ranks/components.
+  - L7132: Prefer a real direct link if malformed topology exposes both a direct and routed path.
+  - L7216: Document: the layout core sees a plain authored data reroute chain as one edge from its real
+  - L7217: source to its reader, and the knots go on a lane after the layout settles
+  - L7218: (PlaceAuthoredLaneChains). A chain from a stacked input source is left to the core: that source
+  - L7219: moves under its reader, where a lane has nothing to route around. Tidy keeps authored channels.
+  - L7296: Document (owner, 2026-12-01): an authored exec reroute takes no column. An exec output links one
+  - L7297: input, so every exec knot leads to one reader; the core sees each wire into the knots as a wire
+  - L7298: to that reader, and the knots are placed after the layout (column alignment, then knot nets).
+  - L7413: Semantic layout edges and rendered physical wires are deliberately separate collections.
+  - L7414: Rebuild the readability field from the graph's direct pin links below instead of copying the
+  - L7415: logical layout edges: the latter collapse formatter-owned reroute chains and reject malformed
+  - L7416: exec/data links, either of which can hide a wire that Slate still renders. Validated generated
+  - L7417: routes are added once as logical polylines after the direct-link pass.
+  - L7480: Reacquire both pointers after insertion because TMap growth may relocate values.
+  - L7493: Every execution link crossing an explicit-selection boundary is fixed context.
+  - L7494: Preserve an authored straight boundary segment even when it is not a primary branch pin.
+  - L7514: A partial selection can also move beneath a completely stationary outside-to-outside wire.
+  - L7515: Include every remaining direct logical edge in the graph-wide readability field. Validated
+  - L7516: formatter knots are collapsed separately below; user-authored knots remain ordinary nodes.
+  - L7541: Even malformed or incompletely propagated wildcard links still render as physical
+  - L7542: wires in Slate. Semantic layout excludes an exec/data mismatch above, but the
+  - L7543: graph-wide safety field must retain it so a node cannot be moved underneath a wire
+  - L7544: merely because its endpoint pin categories disagree. Only two exec endpoints make
+  - L7545: an execution edge; every other physical link is conservatively measured as data.
+  - L7610: Stationary graph nodes still matter to readability: a moved selected wire must not
+  - L7611: start travelling beneath an unselected node, and selected roots must not cross an
+  - L7612: unselected event root. Keep this graph-wide view separate from the layout scope.
+  - L7681: LanePitch: a multiple of the grid step, at least one step; zero keeps one cell.
+  - L7706: BuildLayout is pure, so require the complete canonical style to converge before any
+  - L7707: UObject state can change. Provider shelves and authored-order tie breaks can otherwise
+  - L7708: expose a different candidate on the next button press.
+  - L7808: Preserve mode is already expressed in authored graph coordinates by the core. A second global
+  - L7809: translation would destroy its per-island anchors. Canonical Reflow treats its first execution
+  - L7810: root as local (0, 0), then translates that root back to its authored major-grid anchor. This
+  - L7811: keeps graph starts stable even when provider nodes extend above or left of the first root.
+  - L7847: A whole-graph format under DocumentOrigin keeps the core's (0, 0) document start. A partial
+  - L7848: selection still returns to its authored anchor because stationary nodes surround it.
+  - L7853: Tidy from Document: each subsection moves as one block so its start event stays on the cell nearest its
+  - L7854: authored place (a subsection without one uses the per-axis median of its nodes' authored offsets).
+  - L7855: Offsets are whole cells so columns stay on grid. Blocks are placed in authored top-to-bottom order.
+  - L7860: Tidy from Document: a node without wires is a block of its own. When the user's comment boxes around it hold
+  - L7861: nodes of exactly one other block, it joins that block, so it moves with its comment-mates and keeps their box.
+  - L7983: Tidy keeps a user-authored reroute's horizontal channel; after semantic columns settle, a
+  - L7984: separate pass aligns only its X to the relevant pin column. Document never reads authored
+  - L7985: positions (Docs/FORMATTING_STYLES.md), so there the core places authored knots like any node.
+  - L7986: Validated formatter-generated knots were excluded from NodeRecords and remain free to follow
+  - L7987: their owned logical route.
+  - L8007: A preserved reroute keeps its absolute authored channel, so it neither enlarges its
+  - L8008: component's placement box nor follows the component's shift. Otherwise a knot above the
+  - L8009: component pushes it down once, and the next format, finding the knot lower, moves it back.
+  - L8011: Tidy from Document: a block is sized by its semantic nodes. A reroute drawn outside it by press one
+  - L8012: would otherwise enlarge the block on press two and push every later block down.
+  - L8064: Enclosing comments are resized after layout. Every unrelated comment remains a fixed
+  - L8065: obstacle so a partial selection cannot accidentally move into a foreign group.
+  - L8080: Blocks keep the user's top-to-bottom order: earlier placed blocks are the obstacles below.
+  - L8094: Reroutes are drawn after the blocks settle: each reroute net (knots joined by knot-to-knot links) takes a
+  - L8095: grid row one cell clear of the nodes it spans. For a net whose ends all sit in one block, find that row
+  - L8096: against the block alone and grow the block to it, so the row cannot land inside the next block's box.
+  - L8120: A kept block's reroutes keep their drawing (restored after every later pass); they need no room.
+  - L8180: Only a real execution start (a linked execution output, no linked execution input) lines blocks up: a lone
+  - L8181: node or a cut-off chain has no start a reader would look for.
+  - L8205: Tidy from Document: two kept (pinned) blocks are the user's drawing. Left where they are, they collide only
+  - L8206: when their nodes overlap; the block clearance would otherwise push an already clear drawing down.
+  - L8274: Components are processed in authored top-to-bottom order. Only paragraphs that
+  - L8275: have already been placed are obstacles here; treating a later paragraph's
+  - L8276: unresolved authored bounds as fixed can push an earlier event graph below it
+  - L8277: and invert the layout the user authored.
+  - L8297: Tidy from Document: a block pushed below an earlier block lines its start event up with that
+  - L8298: block's start, once, then is pushed down from its own place again.
+  - L8391: The box of every execution slice from the planned member nodes where they are now (`AuthoredReroutesAvoidOtherBranchPaths`).
+  - L8430: Per comment reading group (a split piece joins its source, so a second format sees the same groups):
+  - L8431: the rows its planned member nodes (not reroutes) span.
+  - L8479: A knot less than the split gap from the members stays in their comment piece.
+  - L8588: Several exec wires from one node merging here: the knot sits just right of that node, on the
+  - L8589: reader's row clamped to the source pin rows, so they join there and one wire runs to the reader.
+  - L8644: Document (owner, 2026-12-01, "B"): a node whose exec outputs each end at a terminal node (no exec
+  - L8645: output, no wired data input), directly or through a reroute fed only by it, reads as a staircase:
+  - L8646: each reroute one cell out on its top pin's row, each terminal on that row in the first free spot
+  - L8647: from the left. Skipped when a placed box would land on another node. Its exec wires stay direct:
+  - L8648: a routed one would hide the terminal behind a reroute and the next press would not see a staircase.
+  - L8860: Every other authored reroute: knots on their pin columns, the net on one lane.
+  - L8867: A plain chain from a stacked input source stays where the core put it, in its reader's stack.
+  - L8914: Reroutes are placed after the layout, so one can stretch its comment's box into another comment's
+  - L8915: box. When a horizontal line separates the two comments' members, everything from the lower box's
+  - L8916: top edge down moves down until the boxes are apart; otherwise the right box moves right.
+  - L8929: One group per comment, as the comment bounds below: a split piece is its own comment there.
+  - L8958: The comment split runs after this; a comment holding another comment does not split.
+  - L9017: Side by side: the right comment and everything right of it in the same rows move right.
+  - L9123: Generated knots are presentation artifacts and do not participate in semantic ranking. Plan
+  - L9124: their movement before the readability gate so both the gate and the router inspect the exact
+  - L9125: endpoint-to-waypoint polyline that will be committed. Interpolating the endpoint deltas keeps
+  - L9126: a validated authored chain attached without changing pin topology.
+  - L9165: Preserve the router's exact first-pass waypoint. Snapping the absolute center here can
+  - L9166: shift an already valid knot on pass two when an endpoint-aligned channel is intentionally
+  - L9167: off the editor's fine grid. Snap only the displacement caused by endpoint movement.
+  - L9177: NodePos is integer-valued. Derive the measured waypoint from that exact applied
+  - L9178: top-left so the acceptance gate and the committed graph cannot disagree by a pixel.
+  - L9236: Tidy from Document: a pushed-apart subsection keeps its drawing whatever the later Document passes did,
+  - L9237: moved only by its block's shift (read from a planned member).
+  - L9285: Tidy from Document: a subsection whose authored drawing is no worse than its Document drawing on overlaps,
+  - L9286: backward exec wires, bent main wires and wires under nodes keeps its authored place. Plan again without it,
+  - L9287: before any edit, so press one draws what press two would draw.
+  - L9342: Push apart: top to bottom, a node that overlaps an earlier one moves down just clear of it, on the
+  - L9343: grid. A kept section is judged and drawn in this pushed state, so press two finds it unchanged.
+  - L9399: Judged as plain wires: the reroutes this formatter generated on press one must not change the
+  - L9400: decision on press two.
+  - L9413: Rebuild only when the Document drawing removes a defect and adds no crossing; otherwise keep.
+  - L9421: A section the work budget could not measure is not evaluated, so it keeps the authored drawing.
+  - L9452: A kept subsection stays in scope as a pinned block: its drawing is fixed, the block may move.
+  - L9584: Seeds the router from the current candidate positions; it only reads planning state.
+  - L9589: Seed routing with the complete graph-wide wire field used by the readability gate.
+  - L9590: Out-of-scope edges are skipped for mutation by the router, but their rendered paths
+  - L9591: remain reservations so a newly routed selected wire cannot cross them after acceptance.
+  - L9624: Input wires may cross nodes, so they get no new reroutes; their paths still reserve space.
+  - L9625: An authored lane chain was placed on its lane already; the router must not add to it.
+  - L9653: The router builds the column-edge chain itself; only the reserved lane is needed.
+  - L9669: ReserveRowsForDataWires: the row the layout core kept for this wire is its reserved lane.
+  - L9687: A wire spans the columns of both endpoint subsections that lie strictly between its
+  - L9688: pins; a backward wire visits the same spans right to left.
+  - L9708: Columns of two subsections can overlap; one knot pair per merged span keeps knots apart.
+  - L9745: A home lane must clear the slice's nodes by the clearance its candidate is checked with.
+  - L9860: Document has no fallback (Docs/FORMATTING_STYLES.md, Style 1): a comparison with the authored
+  - L9861: drawing is a report, never a veto. Tidy keeps the authored-graph gate and its fallback.
+  - L9925: The comment guard below the fallback judges only its final layout and refuses the whole
+  - L9926: format when a comment would capture a node. Judge every fallback step by the same rule, so a
+  - L9927: step that would trip it is skipped instead of discarding every other accepted step.
+  - L9957: Inner comments first: an outer comment's bounds include its nested comments' bounds.
+  - L10040: Only violations the authored layout does not already have count against a step.
+  - L10192: Formatting a selection can move nodes out of an unselected parent comment. Discover every
+  - L10193: affected enclosing comment, including nested ancestors, before any graph state is changed.
+  - L10251: Stationary members matter too: an affected parent comment must never shrink across
+  - L10252: an unselected node while it expands around the nodes that were formatted.
+  - L10327: Tidy: a comment drawn around one kept block moves with the block. Each side is the tighter of the
+  - L10328: user's edge and the padded edge, so the box is never larger than either; it then grows, to the grid,
+  - L10329: only where a pushed-apart member left it.
+  - L10366: Document (owner, 2026-11-29): a comment whose members end up in separate slices, with other
+  - L10367: nodes between them, becomes one comment per slice when that encloses fewer non-members.
+  - L10429: A nested comment may split: its parent's bounds already cover every piece.
+  - L10530: A parent's bounds came from its child's bounds before the split, which still cover the
+  - L10531: dropped reroutes; size the parents again from what the child's pieces now cover.
+  - L10588: C1 is a layout constraint, met or reported (Docs/FORMATTING_STYLES.md). Membership is the graph
+  - L10589: as it is (owner, 2026-11-29), so a node this format leaves inside a comment is a member on the
+  - L10590: next press. The comment is drawn around it now, as that press would draw it, and press one
+  - L10591: reports it.
+  - L10642: Inner comments first: a nested comment that grew around enclosed nodes keeps the padding of the
+  - L10643: comment around it, as the next press would draw it.
+  - L10680: The next press reads every absorbed node as a member and plans with it. Plan again with that
+  - L10681: membership now, before any edit, so press one draws what press two would draw.
+  - L10827: Owner reroute rules (Docs/FORMATTING_STYLES.md): a forward wire whose drawn path passes
+  - L10828: under a node goes onto a lane instead. The router keeps the wires this leaves.
+  - L10853: WireModel = Straight: the vertical legs of lanes that end with a corner reroute (PlanRerouteLane).
+  - L10855: A lane an earlier format placed stays occupied, so a second format picks the same lanes.
+  - L10895: A request that failed can succeed once later lanes exist, which a second format would do.
+  - L10896: Retrying until a pass adds no lane makes the first format end where a second one would.
+  - L10915: The drawn path with these knots (none: the direct wire) enters a node other than its two ends.
+  - L10937: WireModel = Straight: the router also bends a straight wire that only enters a node's clearance, with
+  - L10938: corner reroutes beside its pin; such a wire takes a lane instead.
+  - L10982: The drawn path with these knots enters one of the boxes.
+  - L11016: A generated lane between two nodes of one event group stays out of the other event groups.
+  - L11125: The router reserves the lane and leaves this wire alone.
+  - L11130: WiresFromOnePinShareLane: data wires from one source pin that need a lane, grouped by side (Target pins run above).
+  - L11153: The farthest reader in the source's event group (else the farthest reader) gives the trunk, so a lane to
+  - L11154: another group never carries this group's readers. Every other reader leaves the trunk from one of its
+  - L11155: reroutes (`LaneBranchKnot`) whose branch passes under no node and enters no other event group; else it
+  - L11156: keeps its own lane. Returns false when the trunk found no lane. A lane bundle passes its trunk
+  - L11157: (TrunkChoice) and its side (UpChoice); INDEX_NONE and unset keep the rules above.
+  - L11221: Owner rule (2026-12-07): a reader leaves the lane from one of the lane's own reroutes; no reroute is
+  - L11222: added for it. The reroute within one reroute of the reader's input pin is its column's entry; the one
+  - L11223: before it sits on the previous column's output edge. LaneBranchKnot picks which is tried first, then
+  - L11224: the other, then earlier reroutes. With bEndLanesAtPreviousExit the trunk's last reroute is a branch
+  - L11225: point too (owner, 2026-12-08), so a reader in the trunk reader's slice leaves where the trunk does.
+  - L11227: A trunk's corner reroute belongs to the trunk reader alone; no reader leaves from it.
+  - L11271: LaneReroutes = Branches (owner, 2026-12-08): the lane keeps its first and last reroutes and the ones
+  - L11272: a reader leaves from. The lane is one straight row, so the drawn wires do not change.
+  - L11310: LaneBundlesFromOneNode (owner request): lanes that start at one node and end at the same readers stick
+  - L11311: together, on one side in adjacent rows. A member is a shared lane or a single wire; members whose source
+  - L11312: pins are on one node and whose readers share a node form a bundle.
+  - L11395: Plans every member of one bundle on its side. Up (mode 1, with LaneClimbsToUpperReaders) when every member has a
+  - L11396: reader above its pin: each trunk is the farthest such reader. Else below, trunks as for any shared lane. Rows
+  - L11397: keep the pins' order, so the pin nearest the bundle's side plans first and takes the nearest row.
+  - L11442: A single wire, a reader that could not leave the trunk, or every reader of a trunk with no lane takes
+  - L11443: its own lane on the bundle's side; PlanRerouteLane's fallback applies when that side has no row.
+  - L11543: LaneBundlesFromOneNode: the first member reached plans the whole bundle; a wire it left
+  - L11544: without a lane waits for the retry passes like any other.
+  - L11595: LaneReroutes = Branches: a lane with one reader has nothing to branch, so only its ends stay.
+  - L11727: Rolling back is only safe when this is the outermost transaction; applying a nested one
+  - L11728: would also revert the caller's earlier edits. The reroute cleanup's transaction counts as this
+  - L11729: format's own: it holds only the removed reroutes, and the cleanup undoes it on a fatal failure.
+  - L11735: H3: only reroute installation can fail fatally, and inside a caller's transaction that failure
+  - L11736: could not be rolled back alone. Refuse before editing anything.
+  - L11842: H3 (Docs/FORMATTING_STYLES.md): apply the recorded transaction in reverse and drop it, so
+  - L11843: the pre-format graph is back before this command returns and no Redo entry remains.
+  - L11869: The graph keeps the half-applied format; keep the package dirty and the counts of what changed.
+  - L11891: WARNING: in this engine Cancel on a nested transaction cancels the outermost one
+  - L11892: (UTransBuffer::Cancel), which would drop the reroute cleanup's undo records.
+  - L11918: Retired stored non-member sets (written before 2026-11-29) no longer apply.
+  - L11938: Reached only when the transaction system did not record this format (nested routed formats
+  - L11939: are refused before editing), so there is nothing to roll back automatically.
+
+## Source/GraphFormatter/Private/K2/K2GraphFormatter.h
+
+- (file scope)
+  - L32: Comments added by splitting one whose members ended up in separate slices (Document).
+  - L37: Author reroute nodes replaced by direct links before layout (.graph-format ReplaceAuthoredReroutes).
+  - L40: Set only while the reroute cleanup owns the outermost transaction: routing failed fatally and that transaction, which also holds the removed reroutes, must be undone by the cleanup.
+  - L47: Docs/READABILITY_SCORE.md penalty of the graph this format started from, as the formatter measured it. With ReplaceAuthoredReroutes this is measured after the author reroutes were removed.
+  - L52: The same penalty for the layout this format applied. Unset when the format stopped before applying.
+  - L54: Drawn wires that pass under a node when this format started (after any reroute cleanup).
+  - L56: Drawn wires that passed under a node before the reroute cleanup removed the author reroutes.
+  - L59: The applied layout scores worse than the graph the user had: its penalty is above the authored penalty, or above the authored penalty with the wires under nodes counted as they were before the reroute cleanup.
+  - L65: Measurement only: the full layout's node positions, by node object name, before the safety gate judged it. Names survive DuplicateObject; node GUIDs do not.
+  - L79: Bridges measured Blueprint graph state to the deterministic, engine-independent K2 layout core. Every layout value comes from the .graph-format that applies to the graph's folder (FGraphFormattingStyle).
+  - L98: Formats a graph without an attached Slate editor. This is intended for commandlets and transient automation-test copies; it performs the same atomic layout work but has no editor selection to preserve.
+  - L109: Nodes a comment grows around during planning, by comment; read as members on a re-plan.
+  - L112: A routed full-reflow format with ReplaceAuthoredReroutes first replaces removable author reroute nets by direct links inside one transaction with the format. If that format is not applied, the reroutes come back exactly and the graph is formatted with them.
+
+## Source/GraphFormatter/Private/K2/K2InputWire.h
+
+- (file scope)
+  - L15: A pure node with no execution pins and not a reroute: the provider that rule 6 stacks below its consumer.
+  - L22: A data wire from a stacked input source to its consumer. Rule 6 places inputs below the consumer, left-aligned with it, so these wires run backward and may pass over nodes by design. Readability measurement never counts them as backward or as wire-under-node.
+  - L30: An input wire into the consumer's Target (`self`) pin. Rule 6 stacks that input above the consumer, so the wire crosses the other wires entering the consumer below the Target pin. Readability measurement does not count a crossing between this wire and another wire into the same consumer.
+
+## Source/GraphFormatter/Private/K2/K2LayoutCore.cpp
+
+- (file scope)
+  - L48: Lexicographic order where a prefix sorts before its extensions.
+  - L60: A slice key is only unique inside its component: every one-root subsection starts at [0].
+  - L83: True when a wire from SourceKey enters an arm containing Key from outside that arm and its ancestors.
+  - L125: The consumer a pure provider was placed against; providers move with their consumer's slice.
+  - L127: R6: the consumer this input stacks against, its stacked inputs in pin order, and their block.
+  - L130: Top-left relative to StackOwner's top-left.
+  - L132: This node plus everything stacked above (Target inputs) and below it.
+  - L134: Distance from the top of StackBlock down to this node's top.
+  - L136: Branch-slice path from the subsection root: one child index per branching ancestor.
+  - L159: bDataVirtualChains: source vertex, the shared placeholders it passes, target vertex. Empty otherwise.
+  - L161: The segment from its last placeholder to the target; INDEX_NONE without a chain.
+  - L163: The target is ordered above the source's spine in its rank (OrderDataDummies).
+  - L167: Where a data chain's placeholders go relative to the vertex continuing its source's block.
+  - L170: Wherever crossings are fewest.
+  - L172: Directly above it.
+  - L174: Directly below it.
+  - L178: bDataVirtualChains: one placeholder chain per source pin, shared by every long data wire from that pin.
+  - L183: Rank of the last placeholder: the farthest reader's rank minus one.
+  - L185: Data edges using a prefix of the chain, in DataEdges order.
+  - L187: Source vertex, then one placeholder per rank up to LastRank.
+  - L189: Hops[Index] is the segment from Vertices[Index] to Vertices[Index + 1].
+  - L191: End hops from the last placeholder whose reader slot execution left free, best first (ChooseDataReaders).
+  - L219: Extent above the node's top reserved for stacked Target inputs; Size.Y is measured from the top.
+  - L224: A data-wire placeholder (bDataVirtualChains). bVirtual is set too.
+  - L237: The data chain whose hop this is; ExecutionEdge is INDEX_NONE then.
+  - L443: Preserve: authored order. Reflow: stable key only, so authored positions never decide.
+  - L446: Subsection roots: lifecycle band, then Preserve authored order or Reflow entry name and key.
+  - L456: Settings.ReadersFollowProviders applied to a reading order.
+  - L481: Order-only constraints from BuildJoinLaneConstraints: no branch spacing is added for them.
+  - L483: Join nodes whose incoming wires are not kept straight (bJoinLanesTowardSpine).
+  - L486: Data-wire hops SelectAlignmentBlocks may not claim for the current component (SplitCyclicDataBlocks).
+  - L488: ChooseDataReaders is measuring chain rows: SelectAlignmentBlocks claims no reader hops.
+  - L490: OrderDataDummies is finding source spines: SelectAlignmentBlocks claims no data hops.
+  - L492: Per branching slice key: how many child slots (1..N, after the spine's slot 0) draw above the line.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::ResolveComponentRoots
+  - L625: Reflow: where the paths of several roots meet, the root entering the shared node through the
+  - L626: earlier input pin reads first, so the join keeps that wire straight. Authored order is never
+  - L627: consulted, and ordering between subsections (RootLess on anchors) does not use this.
+  - L655: Only a shared node entered through different pins says which path is primary.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::OrderComponentsForReading
+  - L742: Subsections that share a comment read consecutively, at the place of the earliest one. Lifecycle
+  - L743: bands still come first: only subsections of one band are grouped. A data-only island that shares
+  - L744: a comment follows the earliest execution subsection of that comment.
+  - L778: A subsection whose every root has an execution input is unreachable code, not an entry point, so
+  - L779: it has no lifecycle band of its own and follows its comment like a data-only island.
+  - L795: A follower joins one execution group at most, so two comments cannot merge two bands.
+  - L837: A group is read where its first leading subsection would be; its followers come after it.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::OrderReadersAfterProviders
+  - L878: Exec nodes only: their subsections are fixed before inputs join one, so the order read for
+  - L879: input ownership and the final order agree.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::OrderBoundEventsAfterBinder
+  - L939: Each bound event follows the earliest subsection that binds it.
+  - L973: Events that bind each other in a cycle keep the order.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::AttachProvidersToEarliestReader
+  - L983: Each provider joins the subsection of its earliest reader in reading order, counting readers
+  - L984: reached through other providers. Execution-only components are ranked first, so ownership
+  - L985: cannot feed back into the order that decided it.
+  - L1002: Ranks only decrease and are bounded, so this terminates, also on provider cycles.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::BuildExecutionSubsectionComponents
+  - L1578: Reflow reads subsections in an order decided without authored positions.
+  - L1616: A Blueprint reads as one document when every independent execution island begins on the
+  - L1617: same major-grid column. Use the scope-wide authored median so the shared column minimizes
+  - L1618: total horizontal movement. Data-only islands remain independent.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::RankLoopBodies
+  - L1843: In each cycle a depth-first walk from its entries, in stable order and exec pin order, marks the
+  - L1844: edges that reach a node still on the walk: they close the cycle and are the only backward ones.
+  - L1914: Longest-path columns over the remaining edges, as RankExecutionSccs does for the condensation.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::BuildComponentLayers
+  - L2069: Data placeholders join the layers after execution ordering (OrderDataDummies).
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::BuildDataVirtualChains
+  - L2091: Every long wire from one source pin passes the same first columns, so they share one chain: it
+  - L2092: reaches the farthest reader, and each wire leaves it in the column before its own reader.
+  - L2120: Chains of one source node sit in pin order, top pin first: bundles keep that order and claim readers in it.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::OrderDataDummies
+  - L2593: Execution order is final here, so placeholders only fill gaps between it: they never change the
+  - L2594: relative order, the crossing statistics, or the swap budget of execution vertices.
+  - L2607: A source's spine is its execution alignment block, found here with data claims off. A reader is an
+  - L2608: upper reader when it is ordered above the spine vertex of its own rank: it then lies above the row
+  - L2609: the source's pins start from.
+  - L2638: Bundles: chains of one source node whose reader sets overlap, joined transitively. A bundle of two
+  - L2639: or more goes up when every chain has an upper reader, else down. A lone chain goes up when all its
+  - L2640: readers are upper readers, else wherever crossings are fewest.
+  - L2704: Anchored placeholders form one run per spine vertex and side: up runs end directly above it, down runs
+  - L2705: start directly below it. Outer lanes come from sources further left; one source's lanes keep pin order,
+  - L2706: top pin on top. LaneLocks keeps free placeholders out of those runs.
+  - L2788: Free placeholders, left to right: each sees its source; the two later sweeps also see its successor.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::FindDataDummySlot
+  - L2811: Slot S puts the placeholder just above the vertex whose Order is S. Each placed wire between its
+  - L2812: neighbour layers that its two hops would cross adds one to a range of slots; vertices not placed
+  - L2813: yet (Order INDEX_NONE) are skipped. Ties go to the slot nearest the neighbours' mean position.
+  - L2860: A shared placeholder leads to the next placeholder and to every reader in the next column.
+  - L2903: No slot inside an anchored run or between it and its spine vertex.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::SelectAlignmentBlocks
+  - L2937: The spine output (both ends preferred) wins over an arm that only enters a first input.
+  - L2951: A rejoining node stays straight with the earliest slice that reaches it.
+  - L2997: A long edge whose endpoints are claimed by straighter edges still keeps its virtual run on
+  - L2998: one lane, so its column-edge reroutes form a single horizontal channel.
+  - L3021: Data hops only take slots execution left free. A placeholder run is always one lane; it then
+  - L3022: joins one reader (ChooseDataReaders), so the lane can sit at that reader's pin height, then its source.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::FindCyclicAlignmentBlocks
+  - L3117: The block-order constraints OrderAlignmentBlocks builds when it keeps layer order.
+  - L3141: Peel blocks without predecessors, then blocks without successors: the rest lies on or between cycles.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::SplitCyclicDataBlocks
+  - L3206: End hops join a chain to its source or a reader; lane hops join two placeholders.
+  - L3232: Execution blocks that conflict on their own keep today's relaxation in OrderAlignmentBlocks;
+  - L3233: the placeholders then stay single so they add no further conflicts.
+  - L3240: Data blocks caused the conflict: per round, split the first conflicting block that holds data hops,
+  - L3241: releasing its end hops (to a source or reader) before its placeholder-to-placeholder hops.
+  - L3254: A hop with a placeholder end is claimed exactly when both ends share a block.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::ChooseDataReaders
+  - L3292: A block is a path, so only a reader of the last placeholder can join a straight lane, and only
+  - L3293: when execution left its input slot free: it starts its own block when no reader hop is claimed.
+  - L3306: An up chain aligns only with an upper reader and a down chain only with another one: else its
+  - L3307: block would sit on both sides of the spine's block. The other readers bend from its last placeholder.
+  - L3322: Several candidates: lay the component out once without reader hops, then prefer the reader whose
+  - L3323: pin is nearest the chain's row. The trial leaves no trace: layers, orders and diagnostics are restored,
+  - L3324: and every position it writes is written again by the real pass.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::OrderAlignmentBlocks
+  - L3400: Blocks keep the crossing-optimized order of every layer. Ordering long blocks by their mean
+  - L3401: position alone can swap a side arm placed above the spine (R1) below it, add crossings,
+  - L3402: and make PlaceExecutionLayers drop every alignment block, bending the spine.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::BuildInputStacks
+  - L3553: An input stacks with its earliest execution reader, direct or through other inputs (R6), so a
+  - L3554: shared value reads from the start of its first use. Earliest[N] is that reader and Distance[N]
+  - L3555: the data hops to it; N stacks below a reader one hop closer, so owner chains end at Earliest[N]
+  - L3556: and cannot cycle. The minimum over the reachable set does not depend on visiting order.
+  - L3625: Ties between readers one hop closer: lower pin order into the reader, then stable key.
+  - L3675: The fork of an input: the branching node whose slices hold every execution reader it reaches.
+  - L3730: The top of an owner chain moves; inputs that feed it stay stacked on it.
+  - L3766: Every stack is laid out below its own node first. A column is as wide as its widest node or
+  - L3767: input stack, and an execution node's stacks may use that whole width before wrapping.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::StacksAbove
+  - L3829: The stack root splits its inputs: the Target input goes above, the rest below. Every deeper
+  - L3830: input keeps the direction of the input it feeds, so a chain reads in one direction.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::PackStackChildren
+  - L3838: Rows are measured from the node's top-left and packed in pin order, nearest the node first;
+  - L3839: inputs in a row are one microgrid apart on the microgrid. A row below starts on the first grid
+  - L3840: line at least one microgrid below what is above it; a row above has its top on the last grid
+  - L3841: line that leaves it at least one microgrid above what is below it.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::PositionRankColumns
+  - L3947: Preserve a generous authored statement column. A rank only moves right when
+  - L3948: the widest previous node, its provider corridor, or the configured gutter
+  - L3949: requires expansion; preservation mode never compacts a clean authored gap.
+  - L3950: Measure each adjacent authored delta independently so expanding an earlier
+  - L3951: cramped column propagates right without consuming a later generous gap. The
+  - L3952: absolute positions also keep root-column clustering from changing the delta.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::PositionAlignmentBlocks
+  - L4025: Placeholder-only rows snap to the fine grid so lanes can sit one pitch apart.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::PlaceExecutionLayers
+  - L4066: Alignment is a secondary objective. If block coalescing damages the saved crossing
+  - L4067: optimum, fall back to singleton blocks while preserving the exact layer order.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::FindCollisionFreeProviderY
+  - L4190: A candidate immediately beyond the outermost horizontally relevant obstacle is always
+  - L4191: directionally valid. This fallback also keeps malformed or zero-sized snapshots deterministic.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::PlaceDataOnlyAnchors
+  - L4419: The box the anchor and the input stack hanging from it cover, relative to the anchor's top-left.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::AddDataLaneObstacles
+  - L4465: Each placeholder keeps its lane free from its column's left edge to the next column it leads to.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::PlaceStackedInputs
+  - L4510: An input with no consumer in its subsection, or in a pure-data cycle, has no node to hang below.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::BuildSliceKeys
+  - L4592: Every root and every output of a branching node opens a slice. Ranks only increase along
+  - L4593: forward edges, so visiting by rank sees all of a node's offers before it passes its own key
+  - L4594: on; a node reachable from several slices keeps the earliest one.
+  - L4628: The spine child takes slot 0; the others keep pin order, those before the spine pin above it.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::SeparateBranchSlices
+  - L4707: Comment groups of every node. A comment box is its members' rectangle plus the padding.
+  - L4726: Head of the join group this member belongs to, if any.
+  - L4728: A wire point on the way out of its arm: it moves with the arm but does not size it.
+  - L4733: A loop selected without its entry has no root, but its forks still need their slices.
+  - L4775: Data placeholders are wire points like execution ones, keyed the same way. A shared one is a
+  - L4776: single member: it takes the slice all wires passing it share, and leaves only if they all leave.
+  - L4818: Every distinct parent prefix with two or more child slices is a branching level.
+  - L4819: Deepest levels go first so outer levels move already-separated inner slices rigidly.
+  - L4855: BranchPathPackingMode 1: every straight wire piece between two members, kept as its two end members and offsets.
+  - L4946: Slot 0 is the spine. Slots 1..Above sit above it in pin order, the rest below it.
+  - L4969: Join groups move with the slice but do not widen it: they are cleared separately below.
+  - L4983: A slice moved toward the spine carries its outgoing wires along: they widen it.
+  - L5025: Placed already: the spine and the slots between it and this one on the same side.
+  - L5034: Boxes of comments the slice is not in, drawn around their placed members.
+  - L5067: BranchPathPackingMode: the slice's own pieces and comment boxes; a join group is cleared separately below.
+  - L5111: The worst pair of a placed piece and a slice piece that overlap in X sets the edge the slice must clear.
+  - L5128: The slice's own comment box reaches this far past its members.
+  - L5223: Each join group steps away from the spine, one cell at a time, until every node in it is a
+  - L5224: cell clear of every other node on some axis. A group that cannot clear stays where it was.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::BuildSliceJoins
+  - L5284: A join sits in an arm but is also reached from outside that arm and its ancestors. It heads a
+  - L5285: group of the nodes that follow it inside its own slice.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::OuterSliceSide
+  - L5328: The outermost arm at or below FromDepth decides: +1 above its spine, -1 below, 0 on the spine.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::BuildJoinLaneConstraints
+  - L5341: A join's lane is the join and the wire points that reach it from outside its arm. In each
+  - L5342: column it runs on the spine side of every arm node on the same side under the branching level
+  - L5343: the join spans, so the arms can share one row and the lane passes between them and the spine.
+  - L5410: Same-side arm nodes stay outside the lane; spine nodes stay on its far side.
+  - L5419: A column whose lane order would contradict its branch order keeps the branch order only.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::IsSliceAbove
+  - L5466: The deepest branching level decides: slots 1..Above sit above that level's spine.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::PlaceDataNodesAndSlices
+  - L5480: Slices move providers with their consumers, but a stack displaced by a neighbouring lane
+  - L5481: keeps that displacement. Re-place every provider against the separated slices, then
+  - L5482: separate once more for any stack that grew.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::TuckCommentDataIslands
+  - L5565: A data-only island whose nodes all belong to one comment is drawn beside that comment's members
+  - L5566: in its leading subsection, where the comment can enclose it without enclosing anything else.
+  - L5567: Without such a place it keeps its own slice and the adapter reports any capture.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::PackComponents
+  - L5711: Canonical reflow uses one document-wide root column and only advances downward.
+  - L5712: The first subsection root is local (0, 0); every later root is snapped to the
+  - L5713: subsection-gutter cadence after the complete previous bounds.
+  - L5719: Each complete subsection, providers included, starts on the document's left edge and on
+  - L5720: a whole cell at least one gutter below the previous slice; the first starts at (0, 0).
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::ShiftSubsectionsForDataFlow
+  - L5801: Bound events, by event subsection: the subsections that bind them.
+  - L5814: The event hangs under its binder only when every subsection between them is another event it binds.
+  - L5834: A bound event read after its binder moves right until it ends one cell left of the Bind node.
+  - L5875: A wire between subsections that reach each other closes a loop when it points up the page;
+  - L5876: dropping exactly those leaves an acyclic set, so longest-path relaxation settles in Count passes.
+- GraphFormatter::K2Layout::Private::FLayoutBuilder::BuildResult
+  - L5984: The first waypoint already sits on the spanned column's input edge; add its output
+  - L5985: edge so a reroute frames every node the wire passes.
+- GraphFormatter::K2Layout::ResolveEntryPointPriority
+  - L6075: Native BlueprintImplementableEvent names (AActor, UActorComponent, UUserWidget, UAnimInstance),
+  - L6076: listed in runtime order within each band. Member names are FNames, so matching ignores case.
+
+## Source/GraphFormatter/Private/K2/K2LayoutCore.h
+
+- (file scope)
+  - L18: Stable keys are the only identity and tie-break information consumed by the layout core. Callers should derive them from persistent graph and pin identifiers, never pointer values.
+  - L105: The node's Target input (UEdGraphSchema_K2::PN_Self). Inputs feeding it are placed above the node.
+  - L107: A delegate pin, such as the output of a custom event that a Bind node reads.
+  - L111: Kind of execution entry point a node represents, as classified by the graph adapter.
+  - L116: An override of a native or parent event, identified by its member name.
+  - L119: Input, delegate-bound, component-bound, or other event-like roots.
+  - L123: Lifecycle bands for subsection ordering. Lower values are laid out first (higher on the canvas).
+  - L142: Authored graph-space position. Ignored unless bHasOriginalPosition is true.
+  - L145: Lifecycle band used when this node roots a subsection; see ResolveEntryPointPriority.
+  - L147: Readable name of the entry this node roots (event or function name), if any. Reflow orders same-band subsections by it before the stable key; authored positions are never consulted.
+  - L176: Nodes one comment groups, captured before planning. Reflow reads their subsections consecutively.
+  - L192: Do not quantize positions.
+  - L194: Snap every node top-left. Exact execution-pin alignment may be lost.
+  - L196: Snap rank columns and alignment-block anchors, preserving exact execution-pin offsets within a block.
+  - L202: Improve an authored layout while retaining event-paragraph anchors and reading order.
+  - L204: Reconstruct execution subsections and stack them vertically without authored-position constraints.
+  - L212: Additional clearance between ordered sibling execution branches emitted by the same source node.
+  - L220: Retained for source compatibility; canonical subsection packing does not wrap horizontally.
+  - L225: Coarse Blueprint canvas cell used for paragraph bands, statement columns, and minimum gutters.
+  - L229: Deterministic cap on expensive local crossing evaluations for interactive editor latency.
+  - L234: Document rules. Each applies to ELayoutMode::Reflow only and is off by default; see
+  - L235: Docs/DOCUMENT_LAYOUT_RULES.md.
+  - L237: Order execution subsections by their roots' SubsectionPriority before authored order.
+  - L239: Snap every subsection's complete bounds top-left to the layout cell; the first starts at (0, 0).
+  - L241: Stack pure inputs below their consumer, left-aligned with it, in pin order: grid rows starting one grid line below the node, inputs a microgrid apart, and a column as wide as its widest node or stack. Inputs of inputs stack below their own consumer.
+  - L247: When positive, each non-primary branch subtree gets its own slice at least this many cells below earlier siblings.
+  - L249: Experiment: a branch slice clears only earlier slices it overlaps in X (within one cell), not the full width.
+  - L251: Margin a comment box draws around its members. When positive, a branch slice also clears the boxes of comments it is not in, and keeps its own comment box off nodes outside that comment.
+  - L256: Experiment: a node that joins an arm from outside it, and the wires entering it from outside, are ordered on the spine side of the arms they pass, and wires into it are not kept straight.
+  - L261: A node whose exec input is not wired takes the column just before its earliest exec reader, not the first column. Entry nodes have no exec input and stay in the first column.
+  - L266: Experiment: the nodes of an execution cycle take columns in exec order from the cycle's entry, so only the edges that close the cycle point backward. Off: a cycle shares one column.
+  - L271: Experiment: a branch slice also moves back toward its spine until it is the slice gap clear of what it overlaps in X. Off: slices only move away from the spine.
+  - L276: Experiment: how far a branch slice moves away from the slices placed before it. 0: it clears the lowest (highest above the spine) placed member it overlaps in X, measured from its own top (bottom). 1: it moves only as far as the worst pair of a placed member and one of its own members that overlap in X needs, so pieces in different columns may share rows; nodes, wire points and the straight wires whose two ends move with one side count. 2: as 1, nodes and wire points only.
+  - L285: Experiment (Document): within a lifecycle band, a subsection whose exec nodes read a value from another subsection's exec node comes after it. 1: the provider moves up to just before its first reader. 2: also, each reader follows its provider right after it. 0: off.
+  - L291: Experiment: an input with no placed reader (a value nothing reads, or a pure-data cycle) is placed where its whole input stack is clear of other nodes, not only its own box. Off: only the input's own box is checked, so its stack may land on another stack.
+  - L297: Experiment (Document): an event whose delegate pin feeds a node in another subsection (a Bind node) is read right after that subsection. With bBoundEventsBeforeBinder, when nothing but other events it binds sits between them, the event also moves right until it ends one cell left of that node. Off: subsections keep band and name order.
+  - L304: Style BoundEventColumn = BeforeBinder: delegate wires take part in the data-flow shift, so a bound event read after its binder moves right until it ends one cell left of the Bind node. Off (Origin): delegate wires move no subsection, so bound events and their binders keep the shared left edge.
+  - L310: Experiment (Document): an input whose execution readers, direct or through other inputs, sit in two or more slices of one branching node, and none in that node's own slice, stacks under that node instead of under its first reader, so its wires run forward into every slice. Off: R6 (earliest reader).
+  - L316: Experiment (Document): subsections that follow each other and hold only nodes with no wire share one row, left to right, instead of one slice each. Off: every subsection is its own slice.
+  - L321: Experiment (Reflow): roots in the same lifecycle band and join order read in their current top-to-bottom order before entry name, as ELK's semi-interactive ordering does. Off: entry name, so authored positions never decide.
+  - L327: Experiment (Document): a node that several exec outputs of one branching node lead to takes the side of the spine where most of those outputs are (a tie keeps its first output's side). Off: its first output's side.
+  - L332: Style SubsectionMinGapCells, with bAlignSubsectionBoundsToCell: when positive, every later subsection starts on the next multiple of the subsection gap, counted from the first subsection's top, that is at least this many cells below the previous one, so it moves only when the subsection above grows past that line. 0: one subsection gap below the previous bounds.
+  - L339: Emit planned waypoints at the input and output edge of every column a long execution edge spans.
+  - L341: Move a subsection right until every data wire it receives from another subsection starts at least one cell before its consumer. Subsections that feed each other in a loop keep backward wires only on the loop-closing edges, the ones pointing up the page.
+  - L347: Experiment (Reflow): a data wire between two execution nodes of one subsection that skips one or more columns gets a zero-size placeholder in every column it passes, as a long execution wire does, so the layout keeps a lane free for it (FLayoutPlan::DataRoutes). Off: data wires reserve no space.
+  - L353: With bDataVirtualChains: when positive, two data placeholders next to each other in one column are this far apart instead of the vertical clearance, and placeholder-only rows snap to the grid instead of the layout cell. A placeholder and any other vertex keep the clearance. 0: placeholders use the clearance.
+  - L400: Branch-slice path from the subsection root; a data node takes its anchor's. Empty without branch slices.
+  - L404: Intermediate bend locations corresponding to virtual nodes introduced for a long execution or data edge.
+  - L411: Horizontal extent of one execution column, emitted when bColumnEdgeRouteWaypoints is set.
+  - L432: Placeholders added for data wires (bDataVirtualChains). VirtualNodeCount counts execution wires only.
+  - L440: bDataVirtualChains: per long data edge, its placeholder centres left to right, in ExecutionRoutes' space.
+  - L450: Maps an entry point to its lifecycle band: function entry, initialize, BeginPlay, Tick, other events, end.
+  - L454: Rounds a requested coarse cell up to a whole visible major graph-grid square.
+  - L458: Produces a deterministic plan without reading or mutating UObject/Slate state. Invalid snapshot records are omitted and reported; valid disconnected records are still laid out.
+
+## Source/GraphFormatter/Private/K2/K2ReadabilityScore.h
+
+- (file scope)
+  - L12: The soft readability terms of one layout. Hard defects (new overlaps, new wires under nodes, backward or bent execution, sub-cell gaps) are rejected by their own gates; here they only credit a candidate that removes them. Layout area is deliberately absent: a wider or taller layout is not worse.
+  - L30: Rendered wires longer than ReadabilityWeights::LongWireCells. Penalty only, not a trade-off term.
+  - L32: Sum over input wires of their pin distance beyond InputWireSlackCells. Penalty only.
+  - L36: Weights in "one backward data wire = 1.5" units. Untuned; see Docs/READABILITY_SCORE.md.
+  - L42: A crossing swapped for a different one at equal count: neutral, but never free.
+  - L44: The crossing cost of a change grows by this fraction per crossing it adds.
+  - L53: A wire is long when its rendered length exceeds this many layout cells (the scorecard's threshold).
+  - L56: A stacked input may sit this far from its reader's pin before it costs anything.
+  - L61: Lower is better. Linear, so it ranks layouts; the gate uses EvaluateCrossingTradeoff. Long wires and input distance count here but are not crossing trade-off terms: a wider canonical layout must not need to pay for its length with fewer crossings.
+  - L71: False when the candidate neither adds nor substitutes a crossing; other gates decide.
+  - L75: Weighted crossing change; positive when crossings were added.
+  - L77: Weighted change of every other term; negative when the candidate improves them.
+  - L81: A crossing is accepted only when the rest of the layout pays for it.
+  - L90: Crossings are a soft cost, never an outright rejection. A candidate that adds or substitutes crossings is accepted when its other readability gains outweigh them; the cost of added crossings grows with their number, so many crossings rarely pay off.
+
+## Source/GraphFormatter/Private/K2/K2RerouteCleanup.cpp
+
+- (file scope)
+  - L30: The reader's only link is the knot this direct link replaces, so "break the reader's other link" is accepted.
+- GraphFormatter::K2::FK2RerouteCleanup::Apply
+  - L131: Rewire as one topology edit without node notifications, as the router does: a temporary
+  - L132: disconnect broadcast can reconstruct wildcard K2 pins before the direct link exists.
+
+## Source/GraphFormatter/Private/K2/K2RerouteCleanup.h
+
+- (file scope)
+  - L17: Author reroute nodes that a routed format replaces by direct links (.graph-format ReplaceAuthoredReroutes). A net is every knot reached from another through knot-to-knot links. A net is removed only when it carries data (the router cannot rebuild exec reroutes), has one source and at least one reader, every knot and endpoint node is in the format scope, no knot is generated, carries a comment or has a snapped pin, and the schema accepts each direct link. Each real output keeps feeding exactly the same real inputs.
+  - L28: Collects the removable nets; changes nothing.
+  - L35: Every knot of every removable net, in a deterministic discovery order.
+  - L40: Records every touched object in the open transaction, links each source to its readers, and takes the knots out of the graph. On failure the graph is restored and OutFailure says why.
+  - L47: Puts the node list and every touched link list back exactly as they were before Apply.
+  - L50: After an accepted format: detaches the removed knots from their package linker, as a node delete does.
+
+## Source/GraphFormatter/Private/K2/K2RerouteRouter.cpp
+
+- (file scope)
+  - L28: Grows faster than linearly so a route adding many crossings almost never wins.
+  - L37: cos(20 degrees)
+  - L49: FRerouteSettings::bSkipFarSegmentPairs: pairs too far apart to interact are skipped without a charge.
+  - L74: Rendered points plus every knot box.
+  - L87: Rendered points plus every knot box.
+- GraphFormatter::K2::FlattenRenderedPolyline
+  - L153: FKismetConnectionDrawingPolicy reverses a knot when the average node to its right is
+  - L154: left of the average node to its left. Generated chains have exactly one peer per side.
+  - L169: The Kismet and base connection policies apply the signs above to the Hermite tangent at
+  - L170: output starts and input ends. These Bezier controls reproduce that rendered curve.
+- (file scope)
+  - L178: FK2RerouteRouter::FScopedStraightWireChecks. WARNING: game thread only; formatting never runs elsewhere.
+  - L217: True when the boxes of two segments are more than Margin apart on one axis, so no test between them can hit.
+  - L226: True when a segment's box is more than Margin from Box on one axis.
+  - L234: Margin for intersection-only pair tests; far above the parametric tolerance of GetSegmentInteraction.
+  - L249: Conservative broad-phase test: false only when the boxes are more than Margin apart on one axis. Callers skip a pairwise loop on false, so it must never reject a pair the loop could detect.
+- GraphFormatter::K2::GetSegmentInteraction
+  - L281: The ordinary collinearity/projection path already handles a degenerate second
+  - L282: segment. Swap the arguments so point-versus-segment tests are symmetric.
+- GraphFormatter::K2::RouteInteractionCost
+  - L414: Every term below needs the two routes within ChannelSpacing: knots are inflated by half of
+  - L415: it each, and parallel crowding costs nothing at a separation of ChannelSpacing or more.
+  - L471: Crowding needs a separation below ChannelSpacing, and a separation is never less than the gap between boxes.
+- (file scope)
+  - L517: FRerouteSettings::bLaneIntervalColoring: one straight horizontal or vertical run of a reserved wire.
+  - L563: No other wire's horizontal run lies within one channel of row Y across the span. Wires of one pin may share.
+  - L579: First-fit interval coloring: the first row from Y outward, one channel per step, whose span is free.
+  - L600: The collinear and crowding charges of the segment-pair loop, from the reserved axis-aligned runs only.
+  - L627: The scorecard's interior test: the box shrunk by one unit, so a wire along an edge does not count.
+  - L637: FRerouteSettings::SliceLaneMode: whether the drawn path enters one of Boxes.
+- GraphFormatter::K2::RenderedPolylineIntersectsAnyObstacle
+  - L773: Every segment lies inside RenderedBounds, and the effective box never exceeds the inflated one.
+  - L794: A user knot can reverse its rendered tangent. Retain only the half of the
+  - L795: endpoint obstacle opposite the permitted exit corridor.
+  - L809: Normal input pins are approached from the left; reversed user knots are
+  - L810: approached from the right. Keep the opposite half as a real obstacle.
+- (file scope)
+  - L835: FRerouteSettings::bObstructionLikeScorecard: the scorecard's wire-under-node test. Only the inside of a node box that is neither end nor a reroute counts; there is no clearance.
+  - L867: A wire whose input is not at least one channel right of its output; it must turn back.
+  - L886: Drops only repeated points, keeping collinear knots that mark column edges.
+- GraphFormatter::K2::RouteIntersectsReservedRoute
+  - L1010: A shared pin is only a zero-length terminal exemption. Collinear overlap or a
+  - L1011: later recrossing remains a real wire-pair interaction, matching the formatter gate.
+- GraphFormatter::K2::BaselineHasBlockingInteraction
+  - L1131: Execution flow is the primary visual spine. Data wires yield to it on their later pass,
+  - L1132: rather than bending a clear execution wire merely because a data baseline crosses it.
+  - L1134: Equal-priority wires yield in stable-key order: the earlier key keeps its baseline and
+  - L1135: the later key routes around it. Later reservations still participate in candidate scoring.
+- GraphFormatter::K2::BuildRoute
+  - L1182: Stays true when the node check runs out of budget before it finishes: obstruction is then unknown.
+  - L1227: A drop reroute sits on its pin's row, inside the endpoint node's height, so its box must end at the node edge.
+  - L1291: A layout-core hint that reduces to the clear direct connection must never bend a straight
+  - L1292: execution wire. Diagonal hints are ignored because generated knot plans are orthogonal.
+  - L1294: Column knots on a straight exec wire would sit on the line itself and add nothing.
+  - L1324: The column rule alone is presentation: if no column route is safe the wire stays direct
+  - L1325: without being reported as a failed required route.
+  - L1327: A multi-link manual knot derives its tangent direction from averages of every neighbor.
+  - L1328: Replacing only this edge can flip that average after installation, invalidating all planned
+  - L1329: spline geometry. Preserve such authored junctions rather than routing from stale tangents.
+  - L1336: Every direct baseline is reserved before planning begins. Crossings are a soft cost: a route
+  - L1337: that adds crossings to a clear direct wire loses to that wire, but a wire hidden under a node
+  - L1338: takes the route with the fewest added crossings, because a visible crossing reads better.
+  - L1380: SliceLaneMode 2: a candidate on a lane beside the ends' own slice needs one cell from nodes, not the clearance.
+  - L1534: X ranges that a vertical run between the two rows cannot use, merged left to right.
+  - L1558: Grid-aligned centres of the clear gaps right of the leftmost drop, and the column right of everything.
+  - L1575: The gaps nearest the input and the output drops, then the column right of every node between.
+  - L1607: A backward wire leaves its output to the right, runs right to left along one lane with a
+  - L1608: reroute at every spanned column's output and input edge, and enters its input from the left.
+  - L1609: The endpoints' own rows are excluded: the lane would pass back through both endpoint nodes.
+  - L1702: A drop that cannot clear its node before the first or last column reroute keeps its old place.
+  - L1758: Preserve the stock Kismet side chosen for user-authored reversed knots. Routing a
+  - L1759: reversed endpoint through the ordinary right-output/left-input stubs would make the
+  - L1760: rendered spline curl back through its endpoint node and can also change the knot's
+  - L1761: reversal after the new neighbor is installed.
+  - L1814: The real endpoints are pins, not knot waypoints.
+- GraphFormatter::K2::RestoreOriginalDirectLink
+  - L1933: This exact relationship was valid immediately before replacement. Normalize any asymmetric
+  - L1934: residue as a last resort rather than leaving a Blueprint with silently corrupted topology.
+- GraphFormatter::K2::InstallRoute
+  - L1979: A merge input keeps its other links; the count after install must match the count before.
+  - L2011: The only link an exclusive source may lose is the one this route replaces.
+  - L2051: Replace the direct link as one complete topology edit. Broadcasting a temporary disconnect here
+  - L2052: can reconstruct wildcard/dynamic K2 pins before the replacement chain exists.
+- (file scope)
+  - L2124: Moves the direct link Source -> Reader onto Knot's output; restores it when the link cannot be verified.
+- GraphFormatter::K2::FK2RerouteRouter::Plan
+  - L2354: Existing generated routes retain their original planning slot. This prevents their
+  - L2355: inexpensive second-pass reservation from donating work to later wires and creating
+  - L2356: another route on every formatter invocation.
+  - L2361: Whether a direct wire is blocked ignores reroutes an earlier format generated: they are reserved routes below,
+  - L2362: as this format's own planned reroutes are on a first format, so a second format judges the wire the same way.
+  - L2372: Seed the complete current wire field before planning. Each direct edge temporarily removes
+  - L2373: its own baseline below, so early routes account for later untouched wires without making the
+  - L2374: result depend on caller insertion order.
+  - L2410: A previous routing pass already owns this wire segment. Do not grow knot chains on
+  - L2411: repeated Format + Route invocations; the regular layout may still reposition the knots.
+  - L2454: A finished retry knows the real obstruction; only backward or hidden wires take its result.
+  - L2467: The current baseline was removed only for planning. Restore it and continue with the
+  - L2468: next wire's deterministic fair share; one pathological wire must not consume the
+  - L2469: entire graph budget or make later passes progressively add routes.
+  - L2488: The unchanged real wire still occupies rendered space and must constrain every later
+  - L2489: route in this deterministic pass, including disabled or unrouteable data wires.
+- (file scope)
+  - L2509: Test-only fault injection for the atomic-apply contract (Docs/FORMATTING_STYLES.md, H3): once N routes are installed, report a fatal restoration failure as InstallRoute does when it cannot restore a link. -1 disables it. The graph itself is not damaged.
+- GraphFormatter::K2::FK2RerouteRouter::ApplyPlan
+  - L2555: A tap may leave any trunk knot, the last included; the tap keys on the knot tell its readers apart.
+
+## Source/GraphFormatter/Private/K2/K2RerouteRouter.h
+
+- (file scope)
+  - L26: Maximum primitive geometry comparisons performed by one deterministic routing pass.
+  - L29: Give every wire that passes whole layout columns a reroute at each spanned column's input and output edge, on one horizontal lane. A wire whose only reason to route is this rule stays direct when no such route is safe.
+  - L35: Install a route whose source pin is exclusive (an exec output) when that pin's only link is the wire being replaced. Off: the schema's break-others answer for such a source rejects the route.
+  - L40: Install a route into an exec input that other wires also reach (a merge). The other links stay; only the routed one is replaced. Off: a route needs an input with exactly one link.
+  - L45: Experiment: a pair of segments, or a segment and a box, whose bounding boxes are too far apart to touch or crowd is skipped without charging PlanningWorkBudget. Every test result is unchanged; only long wires that ran out of budget on such pairs now reach their route candidates. Off: every pair is charged.
+  - L51: Experiment: a wire that ran out of PlanningWorkBudget is planned once more with far pairs skipped, but the new result is kept only when the direct wire runs backward or passes under a node. Every other wire keeps today's outcome. Off: an exhausted wire is left unchanged.
+  - L57: With bRetryObstructedSkipFar: only a backward direct wire keeps the retried result.
+  - L59: Experiment: a direct wire is obstructed only when its drawn path enters the inside (shrunk by one unit) of a node box other than its two ends, as the scorecard's wire-under-node count tests it. Candidate routes still keep ObstacleClearance. Off: a box grown by ObstacleClearance, with the far half of each end node.
+  - L65: Experiment, with bObstructionLikeScorecard: a direct wire that only enters a node's clearance (not its inside) still tries routes, and keeps one only when it removes a crossing and adds none. Not a required route.
+  - L70: Experiment: a candidate may not pass through FRerouteEdge::ForeignSliceBoxes, and FRerouteEdge::HomeSliceLanesY are tried first. 1: those lanes keep ObstacleClearance. 2: a candidate on one of them needs one grid cell from nodes. 0: off.
+  - L76: Experiment: a lane moves out to the first row whose span is free of reserved horizontal runs (first-fit interval coloring), and collinear runs are charged from the reserved axis-aligned runs instead of the segment-pair crowding loop. Off: every lane is scored against every reserved segment.
+  - L82: Experiment: a candidate's drop beside an endpoint pin moves out, on the grid, until its reroute box clears that endpoint node. Off: the drop is one channel from the pin, and on a grid-aligned node the reroute overlaps the node by a few units, so every such candidate is rejected.
+  - L88: Experiment: a wire between two subsections may also leave along a free row beside the output's subsection, cross the subsections between them in a vertical gap that is clear of every node there, and enter along a free row beside the input's subsection. Off: only lanes reached by drops beside the two pins.
+  - L103: Optional engine-independent layout-core route, excluding the two real pin anchors.
+  - L105: Validate the preferred polyline exactly; do not silently replace an unsafe external proposal with a native route.
+  - L109: Stock Kismet reverses endpoint tangents when a user knot points back toward its input side.
+  - L112: A previously generated logical chain supplied only to reserve its existing polyline.
+  - L114: An ordinary stationary wire supplied as routing context; reserve it without reporting a skip.
+  - L116: Layout columns strictly between the endpoints, left to right: X is the input edge, Y the output edge. A backward wire visits them right to left.
+  - L121: Lane the layout reserved for this wire, tried before generic channels.
+  - L123: Lanes in the gutters beside the endpoints' subsections, tried after PreferredLaneY.
+  - L125: Free rows above and below the output's and the input's subsection; set only when the two differ.
+  - L128: FRerouteSettings::SliceLaneMode: boxes of the outermost execution slices that hold neither end.
+  - L130: FRerouteSettings::SliceLaneMode: rows just above and below the smallest slice that holds both ends.
+  - L144: Stable endpoint identities captured while planning, before any route can reconstruct a K2 pin.
+  - L149: Shared source lane: set when this wire leaves knot TapKnotIndex of the earlier route TapOfKey (same source pin) instead of the source pin. No knot is created; Waypoints hold that route's first TapKnotIndex + 1 knots.
+  - L157: A deterministic, non-mutating routing decision that can be inspected before graph changes are committed.
+  - L161: Stable keys whose direct baseline had a routing defect, even when no safe route was found.
+  - L165: FRerouteSettings::bReplaceExclusiveSourceLink of the settings the plan was made with.
+  - L167: FRerouteSettings::bAllowMergeInputs of the settings the plan was made with.
+  - L177: True only if a failed replacement could not restore the exact original direct pin link.
+  - L179: True when the deterministic geometry-comparison budget left the remaining wires unchanged.
+  - L187: Adds standard K2 knot nodes only after a node layout has been accepted. The router is deliberately topology-conservative: it operates on direct links whose real endpoints are both in scope, stages every knot chain before replacing the boundary link, and restores the original link if any schema operation fails.
+  - L196: Reproduces the stock Kismet spline approximation used by routing from pin anchors and optional logical knot centers. Readability validation uses the same geometry so accepted layouts cannot disagree with the router about a wire passing through a node.
+  - L204: The polyline every geometric check uses (crossings, wires under nodes, clearances): the drawn spline above, or, while an FScopedStraightWireChecks is alive, the straight path through the logical points unchanged. What is drawn or captured keeps BuildRenderedPolyline.
+  - L213: WireModel = Straight (owner rule): while alive, checks judge a wire on pin -> reroute centres -> pin, because the drawn curve changes with the user's wire style (straight-wire styles, Electric Nodes). Game thread only: formatting runs there, one format at a time; scopes nest and restore the previous model.
+  - L229: Returns true when two already-rendered polyline approximations touch, overlap, or cross.
+  - L231: As above, but ignores a non-overlapping touch only when it occurs at an explicitly supplied point that is also a terminal of both polylines. This mirrors the Kismet router's shared-pin exception without hiding a later recrossing or a shared initial/final segment.
+  - L242: Returns true only for reroute nodes created and tagged by this formatter.
+  - L244: Reads the non-empty logical-edge identity from a tagged generated reroute node.
+  - L246: Logical edges that leave a generated reroute node as taps of a shared source lane (FPlannedReroute::TapOfKey).
+  - L249: Returns tagged knot nodes and centers in validated route-ordinal order for one logical edge.
+  - L254: Plans every required route without modifying graph nodes, links, metadata, transactions, or package state.
+  - L263: Applies a previously inspected plan. Each failed route restores its original direct link before continuing.
+
+## Source/GraphFormatter/Private/K2/TransientBlueprintCopy.cpp
+
+- GraphFormatter::K2::DuplicateBlueprintKeepingName
+  - L23: UE's Blueprint merge tool uses this guard for read-only transient copies: no compile,
+  - L24: and self-typed nodes keep a valid Blueprint context.
+
+## Source/GraphFormatter/Private/K2/TransientBlueprintCopy.h
+
+- (file scope)
+  - L14: Duplicates a Blueprint for transient formatting or measurement under its own name, in a unique transient package. Self-target call nodes print the owning Blueprint's name in their subtitle ("Target is BPC Resource Carrier"), so a renamed copy draws those nodes at a different width: BPC_ResourceCarrier.HandlePhysics measured 231 in the source, 196 as "GF_SizeCopy" and 340 as "GFCorpus_BPC_ResourceCarrier". The copy is transient and not compiled.
+
+## Source/GraphFormatter/Private/NewGraphAdapter.cpp
+
+- NewGraphAdapter::BuildNodes
+  - L157: Topmost comment node has smallest negative depth value
+  - L160: Collapse all topmost comment nodes into virtual nodes.
+
+## Source/GraphFormatter/Private/Scorecard/GraphFormatterScorecard.cpp
+
+- (file scope)
+  - L53: GraphFormatter.Scorecard formats transient copies of Blueprint graphs and writes the geometry before and after, the format result, a second-pass stability check, and the benchmark metrics to JSON for Tools/Scorecard. Source assets are never modified. Geometry is headless: node sizes come from saved NodeWidth/NodeHeight or the formatter's fallback, exactly as the corpus tests measure. GraphFormatter.Scorecard Out=<dir> [Paths=/Game/A+/Game/B] [Assets=/Game/X.X+...] [AssetsFile=<file with one object path per line>] [Rules=Rule=Value+Rule=Value] [Route=0|1] [Limit=N] Listed assets that are not Blueprints or worlds are skipped from the asset registry without loading; a world contributes its level script Blueprint. Lists use '+' because -ExecCmds splits on ',' and ';'; values must not contain spaces.
+  - L78: Sizes and pin offsets for the graph being captured; null measures with saved sizes or 160x80.
+  - L435: Replaces user reroute nets with direct links; returns the number of knots removed.
+  - L500: The copy of Source in Duplicate: same class and same outer chain below the Blueprint. Graph names repeat across outers (every transition graph of an AnimBP is "Transition"), so a name match is not enough.
+- GraphFormatter::Scorecard::RunScorecard
+  - L587: Edit=1: after press two, delete the first linked stacked input (by name) and format once more ("edited").
+  - L588: Edit=2: instead delete one plain exec node at the start of a branch arm and link the arm past it.
+  - L667: Every value comes from the resolved .graph-format chain. Mode=preserve and RoutingBudget= are rule overrides
+  - L668: applied after the files, before Rules=, so Rules= can still change them.
+  - L776: When the gate rejected or trimmed the full layout, show what it proposed: a fresh copy of
+  - L777: the source graph with the candidate positions applied, without routing.
+
+## Source/GraphFormatter/Private/Scorecard/GraphFormatterScorecard.h
+
+- (file scope)
+  - L21: One graph state (nodes and rendered wires) in the scorecard file format; null geometry uses saved sizes.
+  - L28: Writes a scorecard graph record so `scorecard.py render` and the metrics read it.
+
+## Source/GraphFormatter/Private/Tests/FormatterGraphLifetimeTests.cpp
+
+- (file scope)
+  - L26: Source -> Middle -> Sink plus Source -> Sink. The direct edge spans two layers, so the first
+  - L27: Format adds a dummy node that the second Format must accept.
+  - L249: WITH_DEV_AUTOMATION_TESTS
+
+## Source/GraphFormatter/Private/Tests/GraphCommandTargetTests.cpp
+
+- (file scope)
+  - L34: WITH_DEV_AUTOMATION_TESTS
+
+## Source/GraphFormatter/Private/Tests/GraphFormatterBenchmarkTests.cpp
+
+- (file scope)
+  - L732: WITH_DEV_AUTOMATION_TESTS
+
+## Source/GraphFormatter/Private/Tests/GraphFormattingStyleDiscovery.Spec.cpp
+
+- (file scope)
+  - L685: WITH_DEV_AUTOMATION_TESTS
+
+## Source/GraphFormatter/Private/Tests/GraphFormattingStyleTests.cpp
+
+- GraphFormatter::Tests::FGraphFormattingProjectStyleTest::RunTest
+  - L45: Owner (2026-12-09): the project file states the layout for everyone; there are no per-user settings.
+  - L69: The settings object the layout code reads holds the file's values, not saved per-user values.
+- (file scope)
+  - L80: WITH_DEV_AUTOMATION_TESTS
+
+## Source/GraphFormatter/Private/Tests/K2BlueprintCorpusTests.cpp
+
+- (file scope)
+  - L58: This is deliberately a checked-in manifest, not a test-discovery query. Local editor history and
+  - L59: currently opened Perforce files select candidates, then a fresh .T3D review admits them here. That
+  - L60: keeps CI deterministic while retaining the authored graphs that matter most to day-to-day work.
+  - L134: Centres of the generated reroutes the wire passes, source first.
+  - L151: Semantic pairs, or a reroute whose drawn centre is inside the other node.
+  - L156: Includes data-over-exec pairs; ExecutionOnlyCrossingCount is the exec-over-exec part.
+- GraphFormatter::K2::Tests::ResolveLogicalTargets
+  - L240: Every reroute is transparent: CleanUpReroutes may replace author reroutes by direct links.
+- (file scope)
+  - L326: One corpus graph's states for `scorecard.py render`; inert unless the dump directory is set.
+  - L362: The 1:1 node sizes and pin offsets of the graph under test; null measures with fallback sizes.
+  - L376: Detached-widget sizes are what the editor draws at 1:1; NodeWidth/NodeHeight are zero for most K2 nodes, and the 160x80 fallback was wrong for 89% of real nodes. Captured from current positions.
+  - L418: A reroute either aligns to its pin column or the formatter reports that aligning it would create a hard defect (a wire under a node, or an overlap) and kept its authored column. With true node sizes two DetachActor reroutes are in the second case; 160x80 fallback sizes hid that conflict.
+- GraphFormatter::K2::Tests::VerifyResourceCarrierDetachRerouteColumns
+  - L472: The column is a real pin anchor, which sits inside the node edge: the pin wired to this
+  - L473: reroute, else (bus continuation) the node's output column, its rightmost output anchor.
+- (file scope)
+  - L1046: The project .graph-format, with the layout mode a folder file would set for a Preserve Human Layout run.
+  - L1138: Owner (2026-12-09): the formatter always formats and warns when the result scores worse than the authored graph, so a readability term that is worse than authored is a note, not a failure.
+  - L1147: Crossings are a soft cost: any crossing a format adds should be paid for by other readability gains.
+- GraphFormatter::K2::Tests::VerifyReadabilityDoesNotRegress
+  - L1236: Tidy from Document (owner, 2026-12-02, "accept"): a rebuilt section may add wires under nodes only when it
+  - L1237: removes more overlaps plus bent main wires than it adds wires under nodes.
+- GraphFormatter::K2::Tests::VerifyHumanMovementBudget
+  - L1288: Preserve mode deliberately aligns execution roots to one major-grid column. That operation is
+  - L1289: a coherent paragraph translation, not destruction of the internal mental map, so measure each
+  - L1290: node relative to the expected translation of its execution-connected paragraph. Pure provider
+  - L1291: trees inherit the translation only when all already-classified neighbours agree.
+- (file scope)
+  - L1515: PreserveLayoutMethod = RebuildEachGroup in the resolved project style.
+  - L1520: Tidy from Document (Docs/FORMATTING_STYLES.md) moves each section as one block, so the old local movement budget does not apply. Its contract: per wired section, the authored top-left start event (the anchor) ends within half a cell of its authored X, or lined up on another start event's X, and never more than half a cell above its authored Y (blocks keep the authored top-to-bottom order and only move down).
+- GraphFormatter::K2::Tests::VerifyTidyBlockPlacement
+  - L1548: Sections are joined by any wire, through reroutes.
+- GraphFormatter::K2::Tests::VerifyFormattedSemanticNodeXGrid
+  - L1652: Rule 6 packs stacked inputs after the first in a grid row a microgrid apart.
+- (file scope)
+  - L1672: Document rules checked on the output itself (Docs/FORMATTING_STYLES.md), next to the comparison with the authored graph (owner, 2026-11-29: both). W1 applies to the drawn wire only when routing is on; with routing off a wire past intermediate nodes is accepted.
+  - L2260: Repro for the else-if chain bend (Docs/FORMATTING_STYLES.md, 2026-11-30): with every `then` arm above
+  - L2261: the spine, block ordering added crossings and the layout dropped all alignment blocks. Only the
+  - L2262: layout core reproduced it on this real graph; the exec-only fixtures stayed straight.
+  - L2337: Reroutes whose centre is inside a comment box that holds none of their net's end nodes.
+  - L2399: Sets switches for one test and restores them when it ends. GraphFormatter.Experiment.* names are console variables. GraphFormatter.Style.<Key> names (console values until 2026-12-09) become .graph-format rule overrides; for a true/false key 0 and 1 read as false and true. Each Set adds an override, so the newest value of a key wins.
+  - L2455: Owner rule (2026-12-02, option 1): a reroute sits in the comment box of its wire's ends. In
+  - L2456: BP_TheLight a three-reroute net feeding Target pins found its first free lane 2,300 units above its
+  - L2457: section, and the comment split then boxed the reroutes alone (Docs/FORMATTING_STYLES.md).
+- GraphFormatter::K2::Tests::FK2CorpusRerouteStaysInCommentTest::RunTest
+  - L2468: The split rule also removes the reroute-only box this defect produced; keep it off to test this rule alone.
+  - L2475: The two-cell slice gap (2026-12-04) also keeps this reroute out of the foreign box; the defect needs one cell.
+  - L2476: The defect is in an author reroute, which reroute cleanup (2026-12-07) would remove first.
+  - L2477: The lane rules of 2026-12-08 (WireModel, LanePitch, LaneStyle) also keep this reroute out of the foreign box.
+- (file scope)
+  - L2546: Owner rule (2026-12-03): the comment split does not box reroutes alone. In VM_Ship_Data.VisitFeature
+  - L2547: an authored reroute in Comment_0 moved next to its other wire end, and the split made a new comment
+  - L2548: holding only that reroute (Docs/FORMATTING_STYLES.md).
+- GraphFormatter::K2::Tests::FK2CorpusSplitDropsRerouteOnlyPiecesTest::RunTest
+  - L2560: The reroute-only piece holds an author reroute, which reroute cleanup (2026-12-07) would remove first.
+- (file scope)
+  - L2632: Experiment (2026-12-04, PROPOSED): an execution cycle is ranked left to right from its entry. In
+  - L2633: STT_LookAtLocation the six-node retry loop shared one column, so five exec links ran back into it.
+- GraphFormatter::K2::Tests::FK2CorpusRankLoopBodiesTest::RunTest
+  - L2663: Exec links between semantic nodes, through reroutes, whose reader does not start right of the source.
+- (file scope)
+  - L2763: Every exec link between semantic nodes, followed through reroutes: "source.pin->reader.pin".
+  - L2812: One copy of a corpus graph formatted twice with the current switches.
+  - L2818: Generated reroutes whose chain ends at an exec input that other wires also reach.
+  - L2820: Generated reroutes whose output feeds more than one pin: shared-lane taps.
+  - L2824: After press one: semantic nodes whose boxes overlap.
+  - L2826: After press one: links from a pure node into a pure reader whose source does not end left of it.
+  - L2828: After press one: summed vertical distance between the ends of every delegate link.
+  - L2830: After press one: comment pairs that overlap where neither holds the other.
+  - L2832: After press one: generated reroutes that sit below the bottom of every other node.
+  - L2834: After press one: user reroutes that sit below the bottom of every other node.
+  - L2836: After press one: drawn wires that pass under a node (MeasureQuality).
+  - L2838: After press one: loop nodes whose LoopBody and Completed outputs are both wired.
+  - L2840: Of those, loops whose body reader's pin is on the LoopBody pin row and whose Completed reader is lower.
+  - L2842: After press one: wires between two nodes of one subsection (nodes linked to each other) whose drawn path enters the box of another subsection's nodes.
+  - L2847: After press one: the farthest a generated reroute lies above or below both ends of its wire.
+- GraphFormatter::K2::Tests::FK2CorpusLaneRetryTest::RunTest
+  - L3075: run78: with these three switches press two added 6 reroutes here; a lane was found only once
+  - L3076: a later wire's lane existed.
+- GraphFormatter::K2::Tests::FK2CorpusMergeReroutesTest::RunTest
+  - L3128: run81: exec wires into Broadcast inputs that other wires also reach ran under the spine nodes.
+- GraphFormatter::K2::Tests::FK2CorpusSharedSourceLanesTest::RunTest
+  - L3179: run189 (2026-12-07): with reroute cleanup, Event Interact's PlayerController fed three lanes, one below the
+  - L3180: next event's lanes.
+- GraphFormatter::K2::Tests::FK2CorpusSharedLaneEventGroupTest::RunTest
+  - L3228: run203 (2026-12-07): Cast To BP_AdvancedInteract's shared lane took its trunk from a reader in another event
+  - L3229: group, 6,660 units below the source, and SetSwitchBehavior, on the source's row, branched from it.
+- (file scope)
+  - L3266: The Document switches of the 2026-12-04 corpus runs (run92), before the switch under test is set, less the removed left-input switches.
+  - L3282: Loads a corpus Blueprint and one of its graphs, or reports which is missing.
+- GraphFormatter::K2::Tests::FK2CorpusStackFootprintAnchorsTest::RunTest
+  - L3306: run65-run81: three Distance/float chains that nothing reads were placed on each other's stacks.
+- GraphFormatter::K2::Tests::FK2CorpusNestedCommentsGrowParentsTest::RunTest
+  - L3342: run84: a nested comment grew around nodes it enclosed after its parent was sized; press two grew the parent.
+- GraphFormatter::K2::Tests::FK2CorpusSecondFormatOwnLanesTest::RunTest
+  - L3373: run261: press one left a direct wire unrouted because every route added a crossing; on press two the lane
+  - L3374: reroutes press one generated counted as obstacles, the wire was judged blocked and got a corner and a lane.
+- GraphFormatter::K2::Tests::FK2CorpusBoundEventsFollowBinderTest::RunTest
+  - L3409: run90: delegate wires from bound events ran up the page across other subsections (27 under nodes).
+- GraphFormatter::K2::Tests::FK2CorpusTidyKeepsAuthoredFramesTest::RunTest
+  - L3449: tidy_v2af: a kept subsection's comments were refitted with the full padding; the user's boxes sat
+  - L3450: closer than that, so three pairs overlapped.
+- GraphFormatter::K2::Tests::FK2CorpusLanesNearerSideTest::RunTest
+  - L3493: run94: Branch False ran down past the getter stacks to a lane below every node and back up to
+  - L3494: AddHUDWidget; the rows above the spine were empty. The lane rules of 2026-12-08 change that lane too.
+  - L3495: Owner (2026-12-09): the default stays mode 0; mode 2 must be no worse than mode 0 on this graph.
+- GraphFormatter::K2::Tests::FK2WorseThanAuthoredRuleTest::RunTest
+  - L3563: The cleanup drew 2 more wires under nodes (weight 4 each), so the user's layout scored 2, not 10.
+- GraphFormatter::K2::Tests::FK2WorseThanAuthoredUndoTest::RunTest
+  - L3584: run286: the scorecard rated this graph 8.0 worse than authored and the formatter's own score agreed.
+- (file scope)
+  - L3639: Owner (2026-12-08, WireModel = Straight): a lane whose last leg would cut a node climbs straight up or down to a
+  - L3640: corner reroute at the reader pin's height. In GetPOIEncounterSkillCheck the For Each element wire to Get
+  - L3641: IsDiscovered cut GetFeatures with no lane (Docs/FORMATTING_STYLES.md).
+- GraphFormatter::K2::Tests::FK2CorpusStraightLaneCornerTest::RunTest
+  - L3667: A corner: a generated reroute that feeds a node pin and sits straight above or below the reroute before it.
+- GraphFormatter::K2::Tests::FK2CorpusStraightLaneCornerGutterTest::RunTest
+  - L3745: run262: two delegate wires climb 8,700 units to a reader whose column leaves a 21-unit gap beside the
+  - L3746: ClearSelectedGate node; no climb beside the reader fits, so they stayed direct under nodes.
+- GraphFormatter::K2::Tests::FK2CorpusLaneChainsStraightFirstTest::RunTest
+  - L3790: run98: the one reroute between For Each Loop and Add Unique went to a lane below every node, so its
+  - L3791: wire dropped past Get (a copy) and rose back up through Print String's column.
+  - L3794: The switch places author reroute chains, which reroute cleanup (2026-12-07) would remove first.
+- GraphFormatter::K2::Tests::FK2CorpusAuthoredLanesNearerSideTest::RunTest
+  - L3836: run116: every authored reroute chain took a lane below all nodes, and the wires from the lower
+  - L3837: For Each Loop rose back through the exec rows (11 wires under a node; 2 in run118).
+  - L3844: The switch places author reroute chains, which reroute cleanup (2026-12-07) would remove first.
+- (file scope)
+  - L3877: The run121 switch set (2026-12-04): run92 plus the lane switches that later runs added.
+- GraphFormatter::K2::Tests::FK2CorpusLoopBodySpineTest::RunTest
+  - L3897: run118 (owner review): the sort loop's For Each Loop ran its body up into the For Loop slice and continued
+  - L3898: straight with Completed.
+- GraphFormatter::K2::Tests::FK2CorpusReroutesStayInSliceTest::RunTest
+  - L3946: run121: the authored reroutes of On Craft's Recipe wires ran up through the RegisterPlatform event above.
+  - L3947: Since 2026-12-05 (arm-side fix, left-input switches removed) the switch-off layout no longer shows it.
+- (file scope)
+  - L3991: WITH_DEV_AUTOMATION_TESTS
+
+## Source/GraphFormatter/Private/Tests/K2ColumnReroute.Spec.cpp
+
+- (file scope)
+  - L20: Two columns sit between a source at X 0 and a destination at X 900. Column A owns X 200..400
+  - L21: and has a node below the lane; column B owns X 550..700 and has a node above it.
+  - L76: A wire from a knot right of both columns back to a knot left of them. Both endpoint knots are obstacles, so a lane on the endpoints' own row would pass through them.
+  - L111: Index of the first waypoint at (X, LaneY), or INDEX_NONE.
+- GraphFormatter::K2::ColumnRerouteTests::FK2ColumnRerouteSpec::Define
+  - L253: Far blockers push the generic channels to Y -680 and 880; Y 400 is clear of every
+  - L254: obstacle's 48-unit clearance, the nearest being column A's node ending at 300.
+
+## Source/GraphFormatter/Private/Tests/K2CommentFrames.Spec.cpp
+
+- GraphFormatter::K2::CommentFrameTests::FK2CommentFramesSpec::Define
+  - L47: Upper comment: a node and a reroute under it. Lower comment: one node 108 units below the reroute.
+  - L70: Unsnapped boxes end at 972 and start at 975; snapped they are 976 and 960.
+  - L78: Boxes end at 128 and start at 128.
+  - L86: Boxes end at 128 and start at 144.
+  - L114: The upper comment has a member at the lower comment's height, so no horizontal line separates them.
+  - L175: Left comment: a node and a reroute after it (box ends at 416). Right comment starts at 336. Node 3 follows.
+  - L206: Node 1 belongs to the left comment and sits below the right comment, right of its left edge.
+  - L228: Node 3 reaches into the rows and moves; node 4 is below the rows, stays, and is in node 3's way.
+  - L253: The third comment holds node 3 (in the rows, would move) and node 4 (below the rows, would stay).
+  - L273: Nodes 3 and 4 are one comment in the same layout component, below both boxes, on both sides of the cut.
+
+## Source/GraphFormatter/Private/Tests/K2DocumentLayout.Spec.cpp
+
+- (file scope)
+  - L37: The execution node a pure provider's stack hangs from, following first consumers; scenarios have no shared inputs.
+- GraphFormatter::K2Layout::DocumentRulesTests::FK2DocumentLayoutSpec::Define
+  - L215: Revised deliberately (Docs/FORMATTING_STYLES.md, Document): authored order no longer decides.
+  - L216: CustomB is authored first; with no calls between them the entry names decide.
+  - L440: BeginPlay -> A -> B -> Bind; OnDone -> Handle. OnDone's delegate pin feeds Bind.
+  - L485: The shift is whole cells, so the event ends within the last cell before Bind.
+  - L497: Alpha reads before Zed by name; Zed binds it at its first statement.
+  - L577: R6 packs a stack's inputs a microgrid apart and starts it a microgrid below its node.
+  - L941: Branch -> A -> B over Branch -> C -> D. A tall input hangs below A; a tall Target input stands above D,
+  - L942: one column right. BranchPathPackingMode compares them piece by piece, so the two inputs may share rows.
+  - L1064: BeginPlay -> A -> B -> Apply -> Destroy; a comment over Apply, its input, Destroy and an
+  - L1065: unconnected getter Loose. Tick follows as a second subsection.
+  - L1161: R7 branch slice scenario: comment A over the true arm (T1, tall T2), comment B over the false
+  - L1162: arm (F1, FInput). Slices one cell apart, comment boxes 64 units around their members.
+
+## Source/GraphFormatter/Private/Tests/K2DocumentLayoutFixtures.h
+
+- (file scope)
+  - L13: Synthetic snapshots and geometry queries shared by the document-rule spec and unit tests. Settings mirror what the adapter resolves for the project style: a 128-unit major cell, 16-unit snap, one-cell spacing and clearance, and a four-cell subsection gutter.
+  - L83: An event-like root: no execution input, one or more ordered execution outputs.
+  - L109: An impure statement: one execution input, ExecOutputs ordered outputs, and DataInputs data pins.
+  - L140: A pure provider with one output and DataInputs data pins.
+  - L162: A statement whose "Value" data output, like a function's return value, feeds other nodes.
+  - L244: Complete node bounds of each planned component, in component-index order.
+  - L289: First grid line at least one microgrid below Bottom, measured from a grid-aligned origin.
+  - L294: Every pin-aligned (horizontal) wire whose straight run passes through the interior of an unrelated node. This is the dominant wire-under-node pattern the adapter's physical gate rejects, measured on plan geometry: a straight Kismet wire renders as its straight segment. Input wires from pure providers are exempt, as in the gate: rule 6 stacks inputs below their consumer, so their wires cross nodes by design.
+  - L344: Re-runs the plan with its own output as the authored layout, as the adapter's fixed-point loop does.
+  - L359: ---- Scenarios -----------------------------------------------------------------------------
+  - L361: R1: BeginPlay -> A -> Branch; Branch.True -> T; Branch.False -> F.
+  - L378: R2: four one-statement subsections authored in reverse lifecycle order, plus a second custom event.
+  - L397: R6: BeginPlay -> Call(Self, ValueA, ValueB). ValueA has its own pure input ValueA2. The widest provider is deliberately not the first, so a shared left edge is observable.
+  - L419: R6 row packing: Call (256 wide) reads four 64-wide inputs. Three fit one row a microgrid apart; the fourth does not fit the rest of the row and starts the next grid line.
+  - L439: R6 slice width: Call's only input is wider than Call, so the next column must clear the input.
+  - L454: R6 shared input: Shared feeds Early's second input and Late's first input.
+  - L470: Light feeds only inputs: AReadLate (read by Late) and ZReadEarly (read by Early). The later reader's input has the smaller key, so ownership by key alone would stack Light under Late (BPC_SoftRevealSource, GetComponentByClass).
+  - L494: Else-if chain (BP_GYM_AnalogicInteraction_Lever_3.OnStopInteraction): B1..B3 continue through `else` (pin 1, the spine: it reaches the most nodes); each `then` (pin 0, above) goes to a short arm S1..S3. The chain BeginPlay, A, B1, B2, B3, End must stay one straight line.
+- GraphFormatter::K2Layout::DocumentRulesTests::MakeElseIfChainScenario
+  - L544: Authored exec reroutes reach the core as ordinary one-in, one-out nodes.
+- (file scope)
+  - L564: The exact execution shape of BP_GYM_AnalogicInteraction_Lever_3.OnStopInteraction: Event, Rotate (Target input above), five Branches chained through `else`; S1 and S2 merge into knot K12, K12 and S3 into K11 (dead end), S4 ends, B5 splits into S5 (`then`) and S6 (`else`).
+  - L660: Mesh is read directly by Late and, through Check, by Early: the earlier indirect reader wins.
+  - L678: Marks the data input Port of Node as its Target (`self`) pin.
+  - L687: Target inputs: BeginPlay -> Call -> Next. GetChild feeds the Target pin (In0) of both Call and Next; Value feeds Call's second input. GetChild reads its own Target from GetComponent and an ordinary input from Index; Value reads its Target from ValueOwner.
+  - L723: Target input on a lower branch arm: BeginPlay -> Branch; True -> T1 with an ordinary input TInput; False -> F1 whose Target pin reads FTarget. FTarget must clear T1's stack.
+  - L747: R7: BeginPlay -> Branch. True -> T1 -> T2 where T2 is tall; False -> F1 with a pure input. Without slices, F1 only clears T1 and sits beside the tall T2.
+  - L768: BeginPlay -> A -> B, B loops back to A and continues to Branch. True -> T1 -> T2 where T2 is tall; False -> F1. Without BeginPlay (a selection that leaves out the entry) no node of the loop is a root.
+  - L798: R7 nesting: Sequence.Then0 -> Inner branch (True -> A1, False -> A2); Sequence.Then1 -> B1.
+  - L817: R7 ownership: both branches rejoin at Merge, which must stay in the primary slice.
+  - L835: R8: Sequence.Then0 -> A -> B -> C and Sequence.Then1 -> C, a long edge spanning A's and B's columns.
+  - L853: R3 data flow, modelled on a widget create/remove pair: Create (third column of the first subsection) returns a value read by Close in the second subsection, whose value Use reads in the third. With a shared left edge both wires would run backward.
+  - L878: R3 data loop: each subsection reads in its first column and produces in its second, and First.Give feeds Second.Take while Second.Give feeds First.Take. Both wires cannot run forward.
+  - L901: R3 data flow upward: BeginPlay's statement reads a value produced on Tick.
+  - L918: Every rule at once: two subsections, providers, a branch, and a long edge.
+
+## Source/GraphFormatter/Private/Tests/K2FallbackShapeTests.cpp
+
+- (file scope)
+  - L30: Regressions found by the touched_3mo scorecard (Docs/READABILITY_SCORE.md). Both graphs reject their primary layout and take the conservative fallback: - Test_PauseMenu.EventGraph: an execution cycle made the right-side spacing shift carry the node its gap is measured from, so the shift was repeated until the graph was 181,000 units wide. - BP_EvaSuit.EventGraph: inputs moved to their primary positions while their readers stayed authored, leaving inputs 15,000 units from their readers. The oracle measures node positions and detached sizes directly, independently of the formatter's own fallback limits.
+  - L45: Generous bounds: the defects were 30x and 60x past them.
+  - L57: A test map: its level script Blueprint holds the graph.
+- GraphFormatter::K2::Tests::FallbackShape::FK2FallbackShapeTest::RunTest
+  - L168: The scorecard run that found both defects used this rule.
+
+## Source/GraphFormatter/Private/Tests/K2LayoutCoreTests.cpp
+
+- GraphFormatter::K2Layout::Tests::FK2LayoutCrossingInvariantTest::RunTest
+  - L428: K2,2 has exactly one inversion in the stable S0,S1 / T0,T1 order. Pairs sharing
+  - L429: either endpoint must not be counted as crossings.
+- GraphFormatter::K2Layout::Tests::FK2LayoutCanonicalReflowSubsectionsTest::RunTest
+  - L1168: Which subsection reads first is decided without authored positions (Docs/FORMATTING_STYLES.md),
+  - L1169: so this test checks the stacking rules for whichever order the plan chose.
+- GraphFormatter::K2Layout::Tests::FK2LayoutCommentGroupOrderTest::RunTest
+  - L1233: Entry subsections A, B, C (read in that order by name), an unreachable chain E whose root has an
+  - L1234: unconnected execution input, and a loose pure island D.
+- GraphFormatter::K2Layout::Tests::FK2LayoutPreservationDeterminismIdempotenceTest::RunTest
+  - L2129: Geometry/routes must be a fixed point. Displacement is intentionally relative to the
+  - L2130: supplied authored snapshot, so it becomes zero on this second pass.
+- (file scope)
+  - L2183: WITH_DEV_AUTOMATION_TESTS
+
+## Source/GraphFormatter/Private/Tests/K2LiveSlateRegressionTests.cpp
+
+- (file scope)
+  - L32: This bounds retries while still allowing the off-screen graph window to receive normal Slate ticks.
+- GraphFormatter::K2::Tests::LiveSlateRegressionPrivate::FLoomLiftCatWalkLiveSlateState::Update
+  - L231: EditorCommandServer-driven automation advances latent commands without guaranteeing
+  - L232: that this auxiliary window is painted. A widgets-only Slate tick produces the real
+  - L233: node and pin geometry which this regression is specifically intended to exercise.
+- (file scope)
+  - L417: WITH_DEV_AUTOMATION_TESTS
+
+## Source/GraphFormatter/Private/Tests/K2NodeSizeAccuracyTests.cpp
+
+- (file scope)
+  - L37: Measures whether the node sizes the formatter reads match what the editor draws. Ground truth is each node's Slate geometry captured at 1:1 zoom while the node is fully inside the view. The probe compares it with the sizes captured at zoom-to-fit (what a user pressing Format on a zoomed-out graph gets) and the persisted/fallback sizes headless runs use, then formats copies with each geometry and counts overlaps and wires under nodes against the true sizes.
+  - L115: Row-sharing neighbours closer than one layout cell (128) horizontally.
+  - L235: The panel's own widget geometry: what the editor actually draws, independent of Capture.
+  - L617: A node widget outside any panel reports DefaultDetail LOD, so its prepassed desired size is the 1:1 size regardless of the user's zoom or whether the node is on screen.
+  - L827: WITH_DEV_AUTOMATION_TESTS
+
+## Source/GraphFormatter/Private/Tests/K2RerouteRouterTests.cpp
+
+- GraphFormatter::K2::Tests::MakeDenseRouteFixture
+  - L359: Make every logical edge backward so even the first sorted edge must enter bounded route search.
+- (file scope)
+  - L443: H3 (Docs/FORMATTING_STYLES.md): the formatter's fatal path rolls back by applying its own outermost
+  - L444: transaction with Undo(false). This checks that installed knots and relinked pins are recorded in
+  - L445: that transaction, which the end-to-end atomic test cannot show while no fixture installs a route.
+- GraphFormatter::K2::Tests::FK2RerouteTransactionRollbackTest::RunTest
+  - L460: Unreal's Blueprint undo handler needs a real generated class, which MakeGraph's bare Blueprint lacks.
+- GraphFormatter::K2::Tests::FK2RerouteFutureBaselineReservationTest::RunTest
+  - L1205: This shallow angle stays outside the generated-knot boxes but within one channel of the
+  - L1206: upper candidate. It exercises distance/angle crowding on flattened spline microsegments,
+  - L1207: rather than the old exact-horizontal special case.
+- GraphFormatter::K2::Tests::FK2RerouteCrossingPairMonotonicityTest::RunTest
+  - L1572: The two-knot preferred path overlaps the barrier, while every non-crossing generated
+  - L1573: alternative needs four knots. This isolates the hard crossing-pair acceptance rule.
+- GraphFormatter::K2::Tests::FK2RerouteCrossingMultiplicityMonotonicityTest::RunTest
+  - L1609: This non-self-intersecting S route crosses the same reserved wire three times. Its direct
+  - L1610: baseline crosses that wire once, so preserving only the crossing partner identity is unsafe.
+  - L1624: Move generated alternatives far away without obstructing the compact preferred S route.
+  - L1625: Before the multiplicity gate, the preferred-route bonus makes the unsafe S route win.
+- (file scope)
+  - L1721: A direct wire from (0,0) to (600,0) runs under a node at X 250..350. Vertical reserved wires at X 300 stop 100 units above and below it, so the direct wire is clear of them but every detour around the node crosses the barrier on its side.
+- GraphFormatter::K2::Tests::FK2RerouteReversedManualKnotHintSideTest::RunTest
+  - L1897: This authored hint uses ordinary endpoint sides and would flip both manual-knot
+  - L1898: tangents after installation. The router must discard it and use a reversed-side route.
+
+## Source/GraphFormatter/Private/Tests/K2StyleContractTests.cpp
+
+- (file scope)
+  - L49: Acceptance tests for Docs/FORMATTING_STYLES.md, written before the rewrite and run against the current implementation. Assertions that fail record where the current formatter breaks the contract; they are not regressions of this file.
+  - L60: Everything a format may change, keyed by node object name so it survives comparison.
+  - L116: A transient Actor Blueprint with an empty event graph.
+  - L189: Start -> PrintA -> PrintB -> PrintC, each print fed by a pure int-to-string, all scattered.
+- GraphFormatter::K2::Tests::StyleContract::FFixture::Format
+  - L246: The project .graph-format applies, with what a folder file would add for bTidy or bCleanUpReroutes off.
+- (file scope)
+  - L257: Reports each kind of difference separately, so a failure says what changed.
+  - L298: Document never reads authored positions, including an authored reroute's: the knot is placed with
+  - L299: the layout, not left in the channel where it was drawn.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractAuthoredRerouteTest::RunTest
+  - L313: Chain[2] is the input of the first print (Chain[1]); send it through an authored reroute.
+- (file scope)
+  - L363: R6 owner convention: a pure input on a node's Target pin sits above that node. Its wire crosses
+  - L364: the execution wire into the same node by construction, so the gate must keep the primary layout.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractTargetInputAboveTest::RunTest
+  - L421: R1: the Target input goes above without moving the reader off the straight line.
+- (file scope)
+  - L435: Owner, 2026-11-29: the straight line follows the flow that continues. An arm that only exits early,
+  - L436: or skips the extra steps of the other arm before a merge, leaves the line, above the line when its
+  - L437: pin is above the spine pin and below when below. Pin order breaks ties.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractSpineFollowsContinuationTest::RunTest
+  - L471: The arm off the line and the side it belongs on: -1 above, +1 below.
+  - L476: One output does one thing and ends; the other carries on for three nodes.
+  - L495: BPC_ResourceCarrier.CanSocketHeldItemInTarget: the early exit and the long flow end at one
+  - L496: shared node. Ending together is not a merge, so the long flow stays straight.
+  - L509: One arm does extra work, then both arms merge and continue. The extra steps stay straight.
+- (file scope)
+  - L583: 2026-12-05: the count of arms above a spine was stored per slice key for the whole graph, and every one-event
+  - L584: subsection's first branch has the key [0]. A Branch whose spine is False then put the False arm of every other
+  - L585: subsection's Branch above its spine (BPC_Interactable_Push, 78 arms in the corpus).
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractArmSideIsPerSubsectionTest::RunTest
+  - L606: First subsection: True exits at once, False carries on, so False is the spine and True sits above.
+  - L612: Second subsection: True carries on, so True is the spine and the False exit sits below.
+- (file scope)
+  - L663: Owner reroute rules for an authored data chain in Document: one straight lane on a grid row, at
+  - L664: least one cell clear of the nodes it spans, below them, the last knot in the reader's input column.
+  - L759: Owner reroute rules for a generated route in Document: a data wire that would pass under the node
+  - L760: between its ends gets a lane on a LaneRowSpacing row (32 units, owner 2026-12-08), a cell below what it spans, its
+  - L761: first reroute on the next node's input edge and its last on the output edge of the node before the reader (owner,
+  - L762: 2026-12-08: LaneReroutes = Branches, LaneBranchReroute = PreviousExit); press two changes nothing.
+  - L847: H3: a failure after earlier edits succeeded restores the pre-format graph before any Undo.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractAtomicFailureTest::RunTest
+  - L862: The failure follows the node moves. No end-to-end fixture installs a route yet, so rollback of
+  - L863: installed knots and relinked pins is covered by K2Routing.AppliedRouteRollsBackWithItsTransaction.
+- (file scope)
+  - L878: H3: the fatal path takes back only this format's own Undo entry. A routed press on a formatted graph records no
+  - L879: change, so Unreal drops that entry when it closes; the edit below it on the Undo stack must survive.
+  - L926: H3: a completed format is one Undo entry, and that Undo restores everything.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractUndoTest::RunTest
+  - L949: Undo does not clear the dirty flag in Unreal; that is outside the formatter's contract.
+- (file scope)
+  - L955: Real output pin -> real input pin, seen through every reroute node.
+  - L1008: Start -> PrintA -> PrintB. One string feeds both prints through two author reroutes chained in the wrong order: the knot near PrintB comes first and feeds the knot near PrintA (BP_InventoryBox shape).
+  - L1038: ReplaceAuthoredReroutes (owner, 2026-12-07): a routed format replaces author data reroutes, keeps every
+  - L1039: logical link, and one Undo brings the reroutes back.
+  - L1074: ReplaceAuthoredReroutes keeps a reroute with a comment, a reroute with a snapped pin, exec reroutes, every
+  - L1075: reroute of a format that does not route, and every reroute when .graph-format sets ReplaceAuthoredReroutes = false.
+  - L1132: H3: a format that cannot record its own Undo entry changes nothing. Unreal does not begin a transaction while it
+  - L1133: routes PostLoad or loads a package.
+  - L1170: H3: inside a caller's transaction a routing failure could not be rolled back alone, so a routed
+  - L1171: format refuses before editing; a node-only format cannot fail fatally and still runs.
+  - L1206: H3: a no-op adds no Undo entry and leaves the dirty flag as it was, clean or already dirty.
+  - L1233: Stability on imperfect output: press two reads press one's output and must change nothing.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractImperfectStabilityTest::RunTest
+  - L1258: Learn where the chain's first print lands, then put an unselected node exactly there.
+  - L1269: The comment holds Start and the last print; the middle print sits inside it unselected
+  - L1270: by membership, so wrapping the members must either exclude it or report C1.
+  - L1279: A loop from the last print back to the first: the backward exec wire needs at least two
+  - L1280: knots to go around the chain, so a one-knot cap cannot be met.
+  - L1336: Owner, 2026-11-29: membership is the graph as it is; a node inside the rectangle is a member.
+  - L1337: Press one already plans with the membership press two reads, and reports the growth instead.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractCommentSplitTest::RunTest
+  - L1355: The comment holds Start, Branch and the false arm; the true arm is drawn on the spine, inside
+  - L1356: the rectangle of those three, so one comment would enclose it.
+- (file scope)
+  - L1430: Owner (2026-12-01): an authored reroute on an exec wire takes no column. A node reached through one
+  - L1431: sits in the first column after its exec source, like a node reached directly.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractMergeExecRerouteBesideSourceTest::RunTest
+  - L1524: A wired data input keeps the prints out of the terminal staircase, so only the merge rule applies.
+- (file scope)
+  - L1559: Owner (2026-12-01, "B"): when every exec output of a node ends at a terminal node (no exec output, no
+  - L1560: wired data input), each terminal sits on its pin's row and steps right where it would overlap.
+  - L1661: EndNodesOnPinRows in a partial format: an end node never lands on a node the format leaves where it is.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractUnwiredNodesShareRowTest::RunTest
+  - L1768: One wired event and two with no wire, as a new Blueprint has Event Tick and Event ActorBeginOverlap.
+- (file scope)
+  - L1837: A macro instance whose only pin is a string output named Label; nullptr if the macro cannot be built.
+  - L1869: Owner (2026-12-01): a node with no exec wire whose values are read (for example a macro with only data
+  - L1870: pins, which Unreal does not report as pure) is an input of its reader, not a section of its own.
+  - L1921: Partial selections (FORMATTING_STYLES.md): unselected nodes stay where they are, in both styles, also
+  - L1922: when an exec reroute, a staircase terminal or an exec-less input sits outside the selection.
+- GraphFormatter::K2::Tests::StyleContract::FK2ContractExecRouteInstallTest::RunTest
+  - L2071: A backward exec wire needs a route. Its source is an exec output, which holds one link, so the
+  - L2072: schema answers "break others" for the first knot.
+  - L2104: Follow the chain from the exec output: it must end at the print's exec input.
+- (file scope)
+  - L2142: Document independence fixture: two subsections in one lifecycle band (CustomA, CustomB) and a shared input read by a statement in each. A third band (BeginPlay) anchors the document.
+  - L2165: Deterministic scramble: every node gets another node's authored position, far apart.
+- GraphFormatter::K2Layout::StyleContractTests::FK2StyleContractIndependenceSpec::Define
+  - L2249: P -> Q -> ReadA, and P -> ReadB directly. CustomA reads first (same band, entry name), so P
+  - L2250: and Q belong to CustomA's subsection, although P is authored next to ReadB.
+
+## Source/GraphFormatter/Private/UEGraphAdapter.cpp
+
+- UEGraphAdapter::BuildNodes
+  - L278: Topmost comment node has smallest negative depth value
+  - L281: Collapse all topmost comment nodes into virtual nodes.
+
+## Source/GraphFormatterAdaptagrams/GraphFormatterAdaptagrams.Build.cs
+
+- (file scope)
+  - L1: Adaptagrams is isolated in its own dynamically loaded editor-module DLL under LGPL-2.1-or-later.
+
+## Source/GraphFormatterAdaptagrams/Public/GraphFormatterAdaptagrams.h
+
+- (file scope)
+  - L55: LGPL implementation boundary for Adaptagrams/libavoid.

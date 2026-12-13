@@ -3,34 +3,36 @@
 Owner request (2026-11-26): eight Blueprint layout rules that refine
 [Canonical Reflow](CANONICAL_REFLOW.md). Restated as constraints, with the Document and Tidy
 styles, in [FORMATTING_STYLES.md](FORMATTING_STYLES.md) (PROPOSED, 2026-11-28). This file records the interpretation of
-each rule, the `.graphformatter` rule that turns it on, and what the tests prove.
+each rule, the `.graph-format` rule that turns it on, and what the tests prove.
 
 ## Rules
 
-| # | Rule | Interpretation | `.graphformatter` rule |
+| # | Rule | Interpretation | `.graph-format` rule |
 |---|---|---|---|
 | R1 | Entry points run left to right; most common path straight | Primary spine = the arm that reaches the most nodes (owner, corrected 2026-11-29; `K2/K2ExecutionSpine.h`), so an arm with extra steps before a merge stays straight. Other arms sit above the line when their exec pin is above the spine pin, below when it is below. Ties, single outputs and Sequence nodes: first linked output in pin order. Was: always pin order; briefly (run29) the arm with the fewest nodes before a merge. | existing |
-| R2 | Order subsections Begin -> Tick -> Events -> End | Root priority from `EntryOrder` regex bands; ties keep authored order. | `SubsectionOrder = Lifecycle`, `EntryOrder` |
-| R3 | Subsections own whole slices, >= 4 cells apart, top-left on the major grid | Complete bounds (providers included) snapped to the cell, shared left edge. Optional data-flow shift: a subsection that reads a value from another moves right until the reader starts a cell after the source; in a loop between subsections only wires pointing up the page may stay backward. | `AlignSubsectionBounds`, `SubsectionGapCells`, `SubsectionDataFlow = ShiftRight` (off in the project; see status) |
+| R2 | Order subsections Begin -> Tick -> Events -> End | Root priority from `EntryOrder` regex bands; ties keep authored order. | `EventGroupOrder = Lifecycle`, `EntryOrder` |
+| R3 | Subsections own whole slices, >= 4 cells apart, top-left on the major grid | Complete bounds (providers included) snapped to the cell, shared left edge. Optional data-flow shift: a subsection that reads a value from another moves right until the reader starts a cell after the source; in a loop between subsections only wires pointing up the page may stay backward. | `AlignEventGroupBounds`, `EventGroupGridCells`, `EventGroupMinGapCells` (2: start on the next 4-cell line at least 2 cells below, 2026-12-04), `EventGroupDataFlow = ShiftRight` (on in the project; see status), `BoundEventColumn` (Origin: delegate wires move nothing), `BoundEventOrder` (AfterBinder: a bound event follows its binder's group, 2026-12-11). Names before 2026-12-09: `Subsection*`. |
 | R4 | First node top-left at origin | Whole-graph formats start at (0, 0); partial selections keep their authored anchor. | `DocumentOrigin = GraphOrigin` |
 | R5 | At least one grid cell between nodes | Every node pair is one cell apart on some axis, except inside one R6 input stack, where one microgrid (16) is the minimum. | existing gaps |
 | R6 | Inputs below their node, left-aligned with it | Inputs go below the node that reads them, at its left edge, in pin order (self/target first). The first starts on the first grid line at least one microgrid below the node; rows are measured from the node's top. Small inputs share a row one microgrid apart; one that does not fit the rest of the row starts the next grid line. Inputs of inputs stack below their own reader. A column is as wide as its widest node or input stack, and the next node in the column clears the whole stack. A shared input stacks with its earliest execution reader, direct or through other inputs, under the reader one hop closer to it (2026-11-30; before, an input read only by inputs took the one with the smallest key). Input wires (pure, exec-free source) are never counted as backward or wire-under-node and get no new reroutes. | `InputLayout = StackBelowConsumer` (old name `StackFromConsumerTop` still accepted) |
-| R7 | Branches and sequences follow the subsection slice rules | Each non-primary branch subtree gets its own slice, one cell below earlier siblings (four until 2026-12-01). | `BranchSliceGapCells = 1` |
-| R8 | Reroutes start at the next node's input, one at each spanned node's output | Routed wires get a knot at the input and output edge of every spanned column, on one lane; drops sit beside the pins. Backward wires visit the same edges right to left on a lane off the endpoints' rows, preferring the gutters beside their subsections. Spans come from both endpoint subsections. | `ColumnReroutes`, `MaxRerouteKnotsPerWire` |
+| R7 | Branches and sequences follow the subsection slice rules | Each non-primary branch subtree gets its own slice, one cell below earlier siblings (four until 2026-12-01). | `BranchPathGapCells = 1` (earlier `BranchSliceGapCells`) |
+| R8 | Reroutes start at the next node's input, one at each spanned node's output | Routed wires get a knot at the input and output edge of every spanned column, on one lane; drops sit beside the pins. Backward wires visit the same edges right to left on a lane off the endpoints' rows, preferring the gutters beside their subsections. Spans come from both endpoint subsections. A generated lane's columns are the nodes between its row and the wire's ends (2026-12-07). Over the knot cap: the first input edge, then output edges only, spread to fit. Wires from one pin share a lane, trunk to the farthest reader in the source's event group; each reader branches from a lane reroute, never a new one, and its branch enters no other event group. With `LaneReroutes = Branches` (project, 2026-12-08) a generated lane keeps only its first reroute, its last, and the ones readers branch from. | `ColumnReroutes`, `MaxRerouteKnotsPerWire`, `LaneBranchKnot = PreviousExit \| NextEntry`, `LaneReroutes = Branches \| ColumnEdges` |
 
 ## Style files
 
-Lookup mirrors `.clang-format`: the nearest `.graphformatter` from the asset's folder
-up to the project directory applies. `InheritParentConfig = true` applies a file on top
-of the next one up; otherwise it replaces its parents. `DisableFormat = true` turns
-formatting off for that folder and its subfolders (all graph types). `EntryOrder` lines
+Lookup mirrors `.clang-format`: the nearest `.graph-format` from the asset's folder
+up to the project directory applies; nothing above the project directory is read, and
+there are no per-user settings (2026-12-09). `InheritParentConfig = true` applies a file on top
+of the next one up; without it (or with `false`) the file replaces every file above it.
+`DisableFormat = true` turns formatting off for that folder and its subfolders (all graph
+types) until a nearer file sets it `false` or replaces the chain. `EntryOrder` lines
 are case-insensitive regexes over `Kind:Name` (`Function`, `Event`, `CustomEvent`,
 `Other`); `*` is the unmatched band; a file with its own lines replaces inherited ones.
 
 ## Status (2026-11-27, seventh pass)
 
 - Corpus and scorecard measure true 1:1 sizes. Whole project: 2,434 of 2,802 graphs better,
-  0 worse, penalty −49%, sub-cell gaps −79%, long wires ×5 ([READABILITY_SCORE.md](READABILITY_SCORE.md)).
+  0 worse, penalty -49%, sub-cell gaps -79%, long wires x5 ([READABILITY_SCORE.md](READABILITY_SCORE.md)).
 - Fixed: reroute pin anchors (half-knot offset) and crossings paid for by invisible knot grazes.
 - Suite 171/175; the four failures and why are listed in READABILITY_SCORE.md.
 

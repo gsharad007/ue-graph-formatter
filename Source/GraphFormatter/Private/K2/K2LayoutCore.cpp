@@ -5,7 +5,10 @@
 
 #include "K2LayoutCore.h"
 
+#include "Algo/AllOf.h"
+#include "Algo/NoneOf.h"
 #include "Algo/Sort.h"
+#include "Algo/Transform.h"
 #include "Containers/BitArray.h"
 #include "Containers/Map.h"
 #include "Containers/Set.h"
@@ -45,7 +48,6 @@ double SnapUp(const double Value, const double Grid)
 double SnapDown(const double Value, const double Grid)
 { return Grid > 0.0 ? FMath::FloorToDouble(Value / Grid) * Grid : Value; }
 
-/** Lexicographic order where a prefix sorts before its extensions. */
 [[nodiscard]]
 bool SliceKeyLess(const TArray<int32>& A, const TArray<int32>& B)
 {
@@ -58,9 +60,9 @@ bool SliceKeyLess(const TArray<int32>& A, const TArray<int32>& B)
 }
 
 [[nodiscard]]
-FString SliceKeyString(const TArray<int32>& Key)
+FString SliceKeyString(const int32 Component, const TArray<int32>& Key)
 {
-	FString Text;
+	FString Text = FString::Printf(TEXT("%d:"), Component);
 	for (const int32 Part : Key)
 	{
 		Text += FString::Printf(TEXT("%d."), Part);
@@ -79,7 +81,6 @@ bool SliceKeyHasPrefix(const TArray<int32>& Key, const TArray<int32>& Prefix)
 	return true;
 }
 
-/** True when a wire from SourceKey enters an arm containing Key from outside that arm and its ancestors. */
 [[nodiscard]]
 bool EntersArmFromOutside(const TArray<int32>& Key, const TArray<int32>& SourceKey)
 {
@@ -121,20 +122,12 @@ struct FNodeState
 	int32 Rank{ INDEX_NONE };
 	int32 Order{ INDEX_NONE };
 	int32 Vertex{ INDEX_NONE };
-	/** The consumer a pure provider was placed against; providers move with their consumer's slice. */
 	int32 ProviderAnchor{ INDEX_NONE };
-	/** R6: the consumer this input stacks against, its stacked inputs in pin order, and their block. */
 	int32 StackOwner{ INDEX_NONE };
 	TArray<int32> StackChildren;
-	/** Top-left relative to StackOwner's top-left. */
 	FVector2D StackOffset{ FVector2D::ZeroVector };
-	/** This node plus everything stacked above (Target inputs) and below it. */
 	FVector2D StackBlock{ FVector2D::ZeroVector };
-	/** Distance from the top of StackBlock down to this node's top. */
 	double StackAbove{ 0.0 };
-	/** How far StackBlock reaches left of this node's left edge (inputs that grow left). */
-	double StackLeft{ 0.0 };
-	/** Branch-slice path from the subsection root: one child index per branching ancestor. */
 	TArray<int32> SliceKey;
 	bool bPlaced{ false };
 };
@@ -157,6 +150,28 @@ struct FDataEdgeState
 	int32 SourcePort{ INDEX_NONE };
 	int32 TargetNode{ INDEX_NONE };
 	int32 TargetPort{ INDEX_NONE };
+	TArray<int32> Chain;
+	int32 EndHop{ INDEX_NONE };
+	bool bUpperReader{ false };
+};
+
+enum class EDataLaneSide : uint8
+{
+	Free,
+	Up,
+	Down,
+};
+
+struct FDataChainState
+{
+	int32 SourceNode{ INDEX_NONE };
+	int32 SourcePort{ INDEX_NONE };
+	int32 LastRank{ INDEX_NONE };
+	TArray<int32> Edges;
+	TArray<int32> Vertices;
+	TArray<int32> Hops;
+	TArray<int32> EndHopPreference;
+	EDataLaneSide Side{ EDataLaneSide::Free };
 };
 
 struct FSccState
@@ -182,11 +197,11 @@ struct FVertexState
 	int32 Order{ INDEX_NONE };
 	int32 AlignmentBlock{ INDEX_NONE };
 	double RelativeY{ 0.0 };
-	/** Extent above the node's top reserved for stacked Target inputs; Size.Y is measured from the top. */
 	double Above{ 0.0 };
 	FVector2D OriginalPosition{ FVector2D::ZeroVector };
 	bool bVirtual{ false };
 	bool bHasOriginalPosition{ false };
+	bool bData{ false };
 };
 
 struct FSegmentState
@@ -198,6 +213,7 @@ struct FSegmentState
 	double TargetPortY{ 0.0 };
 	int32 SourcePortOrder{ 0 };
 	int32 TargetPortOrder{ 0 };
+	int32 DataChain{ INDEX_NONE };
 };
 
 struct FOrderConstraint
@@ -230,7 +246,6 @@ struct FComponentState
 	TArray<int32> Nodes;
 	TArray<int32> Vertices;
 	TArray<TArray<int32>> Layers;
-	FVector2D PackedOffset{ FVector2D::ZeroVector };
 	int32 AnchorNode{ INDEX_NONE };
 	FVector2D AuthoredAnchor{ FVector2D::ZeroVector };
 	bool bHasAuthoredAnchor{ false };
@@ -238,10 +253,625 @@ struct FComponentState
 	int32 LifecyclePriority{ EntryPointPriority::Event };
 };
 
+enum class EBlockClaims : uint8
+{
+	ExecutionAndData,
+	ExecutionOnly,
+	ExecutionAndDataWithoutEndHops,
+};
+
+enum class EHopClaim : uint8
+{
+	Claimed,
+	Taken,
+};
+
+struct FSegmentClaims
+{
+	explicit FSegmentClaims(const int32 VertexCount)
+	{
+		Incoming.Init(INDEX_NONE, VertexCount);
+		Outgoing.Init(INDEX_NONE, VertexCount);
+	}
+
+	void Claim(const int32 SegmentIndex, const int32 Source, const int32 Target)
+	{
+		Outgoing[Source] = SegmentIndex;
+		Incoming[Target] = SegmentIndex;
+	}
+
+	TArray<int32> Incoming;
+	TArray<int32> Outgoing;
+};
+
+class FDisjointSets
+{
+public:
+	explicit FDisjointSets(const int32 Count)
+	{
+		Parent.SetNum(Count);
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			Parent[Index] = Index;
+		}
+	}
+
+	[[nodiscard]]
+	int32 Find(int32 Index)
+	{
+		while (Parent[Index] != Index)
+		{
+			Parent[Index] = Parent[Parent[Index]];
+			Index = Parent[Index];
+		}
+		return Index;
+	}
+
+	void Attach(const int32 Root, const int32 NewParent) { Parent[Root] = NewParent; }
+
+private:
+	TArray<int32> Parent;
+};
+
+class FCommentBands
+{
+public:
+	FCommentBands(const TConstArrayView<int32> Order, const int32 ComponentCount)
+		: Sets(ComponentCount)
+	{
+		Position.SetNum(ComponentCount);
+		for (int32 Rank = 0; Rank < Order.Num(); ++Rank)
+		{
+			Position[Order[Rank]] = Rank;
+		}
+	}
+
+	void Join(const int32 A, const int32 B)
+	{
+		const int32 RootA = Sets.Find(A);
+		const int32 RootB = Sets.Find(B);
+		if (RootA == RootB) { return; }
+		if (Position[RootA] < Position[RootB]) { Sets.Attach(RootB, RootA); }
+		else
+		{
+			Sets.Attach(RootA, RootB);
+		}
+	}
+
+	void JoinDataOnly(const int32 FirstExecution, const int32 Component)
+	{
+		if (JoinedDataOnly.Contains(Component)) { return; }
+		JoinedDataOnly.Add(Component);
+		Join(FirstExecution, Component);
+	}
+
+	[[nodiscard]]
+	TArray<int32> SortedByPosition(TArray<int32> ComponentIndices) const
+	{
+		ComponentIndices.Sort([this](const int32 A, const int32 B) { return Position[A] < Position[B]; });
+		return ComponentIndices;
+	}
+
+	[[nodiscard]]
+	TArray<int32> Emit(const TConstArrayView<int32> Order)
+	{
+		TMap<int32, TArray<int32>> LeadersByRoot;
+		TMap<int32, TArray<int32>> FollowersByRoot;
+		for (const int32 ComponentIndex : Order)
+		{
+			TMap<int32, TArray<int32>>& Bucket = JoinedDataOnly.Contains(ComponentIndex) ? FollowersByRoot : LeadersByRoot;
+			Bucket.FindOrAdd(Sets.Find(ComponentIndex)).Add(ComponentIndex);
+		}
+		TArray<int32> Grouped;
+		Grouped.Reserve(Order.Num());
+		TSet<int32> EmittedRoots;
+		for (const int32 ComponentIndex : Order)
+		{
+			const int32 Root = Sets.Find(ComponentIndex);
+			if (EmittedRoots.Contains(Root) || JoinedDataOnly.Contains(ComponentIndex)) { continue; }
+			EmittedRoots.Add(Root);
+			Grouped.Append(LeadersByRoot.FindChecked(Root));
+			if (const TArray<int32>* Followers = FollowersByRoot.Find(Root)) { Grouped.Append(*Followers); }
+		}
+		return Grouped;
+	}
+
+private:
+	FDisjointSets Sets;
+	TArray<int32> Position;
+	TSet<int32> JoinedDataOnly;
+};
+
+constexpr double MinimumSharedRowWidthCells = 8.0;
+
+struct FCellPackState
+{
+	double PreviousBandBottom{ 0.0 };
+	bool bHasPreviousBand{ false };
+	double DocumentRight{ 0.0 };
+	double RowTop{ 0.0 };
+	double RowRight{ 0.0 };
+	bool bRowOpen{ false };
+};
+
+[[nodiscard]]
+bool HasAnyWire(const FNodeState& Node)
+{
+	return !Node.ExecutionIn.IsEmpty() || !Node.ExecutionOut.IsEmpty() || !Node.DataIn.IsEmpty()
+		|| !Node.DataOut.IsEmpty();
+}
+
+[[nodiscard]]
+bool IsEmptyComponent(const FComponentState& Component)
+{ return Component.Nodes.IsEmpty() && Component.Vertices.IsEmpty(); }
+
+struct FCommentIslands
+{
+	int32 Leader{ INDEX_NONE };
+	TArray<int32> Islands;
+};
+
+class FSlotCrossings
+{
+public:
+	explicit FSlotCrossings(const int32 InSlotCount)
+		: SlotCount(InSlotCount)
+	{ Delta.Init(0, SlotCount + 1); }
+
+	void AddBefore(const int32 Order) { AddRange(0, Order); }
+
+	void AddAfter(const int32 Order) { AddRange(Order + 1, SlotCount - 1); }
+
+	[[nodiscard]]
+	int64 DeltaAt(const int32 Slot) const
+	{ return Delta[Slot]; }
+
+	[[nodiscard]]
+	int32 Count() const
+	{ return SlotCount; }
+
+private:
+	void AddRange(const int32 First, const int32 Last)
+	{
+		++Delta[First];
+		--Delta[Last + 1];
+	}
+
+	int32 SlotCount{ 0 };
+	TArray<int64> Delta;
+};
+
+struct FDummySlotScan
+{
+	FSlotCrossings Crossings;
+	double DesiredSum{ 0.0 };
+	int32 DesiredCount{ 0 };
+
+	explicit FDummySlotScan(const int32 SlotCount)
+		: Crossings(SlotCount)
+	{
+	}
+
+	void AddDesired(const double Fraction)
+	{
+		DesiredSum += Fraction;
+		++DesiredCount;
+	}
+
+	[[nodiscard]]
+	double DesiredSlot() const
+	{
+		const double LastSlot = static_cast<double>(Crossings.Count() - 1);
+		return DesiredCount > 0 ? DesiredSum / static_cast<double>(DesiredCount) * LastSlot : LastSlot;
+	}
+};
+
+[[nodiscard]]
+bool PortEndpointLess(const int32 OrderA, const int32 PortA, const int32 OrderB, const int32 PortB)
+{ return OrderA != OrderB ? OrderA < OrderB : PortA < PortB; }
+
+[[nodiscard]]
+int32 LaneLockOf(const TMap<int32, int32>& LaneLocks, const int32 VertexIndex)
+{
+	const int32* Lock = LaneLocks.Find(VertexIndex);
+	return Lock != nullptr ? *Lock : INDEX_NONE;
+}
+
+[[nodiscard]]
+bool SplitsLockedLane(const TArray<int32>& Layer, const int32 Slot, const TMap<int32, int32>& LaneLocks)
+{
+	if (Slot <= 0 || Slot >= Layer.Num()) { return false; }
+	const int32 Lock = LaneLockOf(LaneLocks, Layer[Slot - 1]);
+	return Lock != INDEX_NONE && Lock == LaneLockOf(LaneLocks, Layer[Slot]);
+}
+
+struct FAnchoredDummy
+{
+	int32 Dummy{ INDEX_NONE };
+	int32 Spine{ INDEX_NONE };
+	int32 SourceRank{ 0 };
+	int32 Chain{ INDEX_NONE };
+};
+
+struct FRankAnchors
+{
+	TArray<FAnchoredDummy> Up;
+	TArray<FAnchoredDummy> Down;
+	TArray<int32> Free;
+};
+
+struct FDummyAnchors
+{
+	TMap<int32, int32> LaneLocks;
+	TArray<TArray<int32>> FreeByRank;
+};
+
+struct FBundleTally
+{
+	TArray<int32> Size;
+	TArray<bool> AllUpper;
+};
+
+struct FDataFlowRequirement
+{
+	FShiftConstraint Constraint;
+	int32 SourceNode{ INDEX_NONE };
+	int32 TargetNode{ INDEX_NONE };
+};
+
+enum class EShiftRelax : uint8
+{
+	Settled,
+	Changed,
+};
+
+enum class ELayoutCellCheck : uint8
+{
+	Valid,
+	Rejected,
+};
+
+enum class EWalkState : uint8
+{
+	Open,
+	Closed,
+};
+
+struct FForwardExecutionGraph
+{
+	TArray<TArray<int32>> Out;
+	TArray<int32> InDegree;
+};
+
+[[nodiscard]]
+TArray<int32> SetBitIndices(const TBitArray<>& Bits)
+{
+	TArray<int32> Indices;
+	for (int32 Index = 0; Index < Bits.Num(); ++Index)
+	{
+		if (Bits[Index]) { Indices.Add(Index); }
+	}
+	return Indices;
+}
+
+class FBlockOrderGraph
+{
+public:
+	explicit FBlockOrderGraph(const int32 BlockCount)
+	{
+		Out.SetNum(BlockCount);
+		InDegree.Init(0, BlockCount);
+	}
+
+	void AddPair(const int32 BeforeBlock, const int32 AfterBlock)
+	{
+		if (BeforeBlock == AfterBlock) { return; }
+		const uint64 Pair = static_cast<uint64>(static_cast<uint32>(BeforeBlock)) << 32 | static_cast<uint32>(AfterBlock);
+		if (SeenPairs.Contains(Pair)) { return; }
+		SeenPairs.Add(Pair);
+		Out[BeforeBlock].Add(AfterBlock);
+		++InDegree[AfterBlock];
+	}
+
+	[[nodiscard]]
+	TArray<int32> Roots() const
+	{
+		TArray<int32> Result;
+		for (int32 BlockIndex = 0; BlockIndex < InDegree.Num(); ++BlockIndex)
+		{
+			if (InDegree[BlockIndex] == 0) { Result.Add(BlockIndex); }
+		}
+		return Result;
+	}
+
+	[[nodiscard]]
+	bool IsAcyclic() const
+	{
+		TArray<int32> Remaining = InDegree;
+		TArray<int32> Stack = Roots();
+		int32 Visited = 0;
+		while (!Stack.IsEmpty())
+		{
+			const int32 BlockIndex = Stack.Pop(EAllowShrinking::No);
+			++Visited;
+			for (const int32 Target : Out[BlockIndex])
+			{
+				if (--Remaining[Target] == 0) { Stack.Add(Target); }
+			}
+		}
+		return Visited == InDegree.Num();
+	}
+
+	[[nodiscard]]
+	TArray<int32> BlocksOnOrBetweenCycles() const
+	{
+		TBitArray<> Remaining(true, Out.Num());
+		TrimSources(Remaining);
+		TrimSinks(Remaining);
+		return SetBitIndices(Remaining);
+	}
+
+	[[nodiscard]]
+	const TArray<int32>& Successors(const int32 BlockIndex) const
+	{ return Out[BlockIndex]; }
+
+	[[nodiscard]]
+	const TArray<int32>& InDegrees() const
+	{ return InDegree; }
+
+private:
+	void TrimSources(TBitArray<>& Remaining) const
+	{
+		TArray<int32> Degree = InDegree;
+		TArray<int32> Stack = Roots();
+		while (!Stack.IsEmpty())
+		{
+			const int32 BlockIndex = Stack.Pop(EAllowShrinking::No);
+			Remaining[BlockIndex] = false;
+			for (const int32 Target : Out[BlockIndex])
+			{
+				if (--Degree[Target] == 0) { Stack.Add(Target); }
+			}
+		}
+	}
+
+	void TrimSinks(TBitArray<>& Remaining) const
+	{
+		const TArray<TArray<int32>> In = Predecessors();
+		TArray<int32> OutDegree = RemainingOutDegrees(Remaining);
+		TArray<int32> Stack;
+		for (int32 BlockIndex = 0; BlockIndex < Out.Num(); ++BlockIndex)
+		{
+			if (Remaining[BlockIndex] && OutDegree[BlockIndex] == 0) { Stack.Add(BlockIndex); }
+		}
+		while (!Stack.IsEmpty())
+		{
+			const int32 BlockIndex = Stack.Pop(EAllowShrinking::No);
+			Remaining[BlockIndex] = false;
+			for (const int32 Source : In[BlockIndex])
+			{
+				if (Remaining[Source] && --OutDegree[Source] == 0) { Stack.Add(Source); }
+			}
+		}
+	}
+
+	[[nodiscard]]
+	TArray<TArray<int32>> Predecessors() const
+	{
+		TArray<TArray<int32>> In;
+		In.SetNum(Out.Num());
+		for (int32 BlockIndex = 0; BlockIndex < Out.Num(); ++BlockIndex)
+		{
+			for (const int32 Target : Out[BlockIndex])
+			{
+				In[Target].Add(BlockIndex);
+			}
+		}
+		return In;
+	}
+
+	[[nodiscard]]
+	TArray<int32> RemainingOutDegrees(const TBitArray<>& Remaining) const
+	{
+		TArray<int32> OutDegree;
+		OutDegree.Init(0, Out.Num());
+		for (int32 BlockIndex = 0; BlockIndex < Out.Num(); ++BlockIndex)
+		{
+			if (!Remaining[BlockIndex]) { continue; }
+			for (const int32 Target : Out[BlockIndex])
+			{
+				OutDegree[BlockIndex] += Remaining[Target] ? 1 : 0;
+			}
+		}
+		return OutDegree;
+	}
+
+	TArray<TArray<int32>> Out;
+	TArray<int32> InDegree;
+	TSet<uint64> SeenPairs;
+};
+
+[[nodiscard]]
+TArray<int32> SortedByDesiredOrder(TArray<int32> BlockIndices, const TArray<FAlignmentBlock>& Blocks)
+{
+	BlockIndices.Sort(
+		[&Blocks](const int32 A, const int32 B)
+		{
+			if (Blocks[A].DesiredOrder != Blocks[B].DesiredOrder)
+			{
+				return Blocks[A].DesiredOrder < Blocks[B].DesiredOrder;
+			}
+			return StableLess(Blocks[A].StableKey, Blocks[B].StableKey);
+		}
+	);
+	return BlockIndices;
+}
+
+[[nodiscard]]
+TArray<int32> TopologicalBlockOrder(const FBlockOrderGraph& Graph, const TArray<FAlignmentBlock>& Blocks)
+{
+	TArray<int32> InDegree = Graph.InDegrees();
+	TArray<int32> Ready = Graph.Roots();
+	TArray<int32> Ordered;
+	while (!Ready.IsEmpty())
+	{
+		Ready = SortedByDesiredOrder(MoveTemp(Ready), Blocks);
+		const int32 BlockIndex = Ready[0];
+		Ready.RemoveAt(0, 1, EAllowShrinking::No);
+		Ordered.Add(BlockIndex);
+		for (const int32 Target : Graph.Successors(BlockIndex))
+		{
+			if (--InDegree[Target] == 0) { Ready.Add(Target); }
+		}
+	}
+	return Ordered;
+}
+
+[[nodiscard]]
+TArray<int32> UnorderedBlocks(const TArray<int32>& Ordered, const TArray<FAlignmentBlock>& Blocks)
+{
+	TArray<int32> Remaining;
+	for (int32 BlockIndex = 0; BlockIndex < Blocks.Num(); ++BlockIndex)
+	{
+		if (!Ordered.Contains(BlockIndex)) { Remaining.Add(BlockIndex); }
+	}
+	return SortedByDesiredOrder(MoveTemp(Remaining), Blocks);
+}
+
+void AssignGlobalOrder(TArray<FAlignmentBlock>& Blocks, const TArray<int32>& Ordered)
+{
+	for (int32 GlobalOrder = 0; GlobalOrder < Ordered.Num(); ++GlobalOrder)
+	{
+		Blocks[Ordered[GlobalOrder]].GlobalOrder = GlobalOrder;
+	}
+}
+
+struct FJoinLanePoint
+{
+	int32 Vertex{ INDEX_NONE };
+	TArray<int32> Scope;
+	int32 Side{ 0 };
+};
+
+struct FJoinLanePoints
+{
+	TArray<FJoinLanePoint> Points;
+	TSet<int32> PointVertices;
+	TArray<int32> Heads;
+
+	void Add(FJoinLanePoint&& Point)
+	{
+		PointVertices.Add(Point.Vertex);
+		Points.Add(MoveTemp(Point));
+	}
+};
+
+struct FJoinEntryWires
+{
+	int32 Scope{ 0 };
+	TArray<TPair<int32, int32>> WirePoints;
+};
+
+struct FSparseOrderGraph
+{
+	TMap<int32, int32> InDegree;
+	TMap<int32, TArray<int32>> Out;
+};
+
+[[nodiscard]]
+bool IsOtherFirstOnLane(const int32 OtherSide, const int32 PointSide)
+{ return (OtherSide == PointSide) == (PointSide > 0); }
+
+[[nodiscard]]
+int32 CountTopologicallyVisited(const TArray<int32>& Layer, FSparseOrderGraph Graph)
+{
+	TArray<int32> Ready;
+	for (const int32 VertexIndex : Layer)
+	{
+		if (Graph.InDegree.FindChecked(VertexIndex) == 0) { Ready.Add(VertexIndex); }
+	}
+	int32 Visited = 0;
+	while (!Ready.IsEmpty())
+	{
+		const int32 VertexIndex = Ready.Pop();
+		++Visited;
+		const TArray<int32>* Targets = Graph.Out.Find(VertexIndex);
+		if (Targets == nullptr) { continue; }
+		for (const int32 Target : *Targets)
+		{
+			if (--Graph.InDegree.FindChecked(Target) == 0) { Ready.Add(Target); }
+		}
+	}
+	return Visited;
+}
+
 enum class EProviderSide : uint8
 {
 	Above,
 	Below,
+};
+
+struct FPureWaveCandidate
+{
+	int32 Node{ INDEX_NONE };
+	TArray<int32> Targets;
+	int32 PrimaryTarget{ INDEX_NONE };
+	int32 TargetPortOrder{ MAX_int32 };
+	int64 ProviderColumnKey{ 0 };
+	EProviderSide ProviderSide{ EProviderSide::Above };
+
+	[[nodiscard]]
+	bool HasSharedTargets() const
+	{ return Targets.Num() > 1; }
+};
+
+enum class ESweepDirection : uint8
+{
+	Upward,
+	Downward,
+};
+
+enum class EOrderingPrimaryMetric : uint8
+{
+	Barycenter,
+	Median,
+};
+
+enum class ENeighbourSide : uint8
+{
+	Outgoing,
+	Incoming,
+};
+
+enum class ESwapScanOrder : uint8
+{
+	Forward,
+	Reverse,
+};
+
+enum class EDocumentRule : uint8
+{
+	BranchSlices,
+	StackInputsFromConsumerTop,
+	DataVirtualChains,
+	OrderSubsectionsByLifecycle,
+	RankLoopBodies,
+	ColumnEdgeRouteWaypoints,
+	SharedInputsAtFork,
+	UnwiredNodesShareRow,
+	ShiftSubsectionsForDataFlow,
+};
+
+enum class ELayerOrderConstraints : uint8
+{
+	Drop,
+	Keep,
+};
+
+enum class EVertexAnchor : uint8
+{
+	Origin,
+	Centre,
 };
 
 struct FRect
@@ -250,6 +880,584 @@ struct FRect
 	double Top{ 0.0 };
 	double Right{ 0.0 };
 	double Bottom{ 0.0 };
+};
+
+constexpr int32 MaxSliceJoinSteps = 32;
+
+enum class ESliceSide : uint8
+{
+	Below,
+	Above,
+};
+
+enum class ESliceMembership : uint8
+{
+	Inside,
+	Leaving,
+};
+
+enum class ESliceCommentMode : uint8
+{
+	Ignore,
+	Respect,
+};
+
+struct FSliceComments
+{
+	ESliceCommentMode Mode{ ESliceCommentMode::Ignore };
+	double Padding{ 0.0 };
+	TArray<TArray<int32>> NodeGroups;
+};
+
+struct FSliceMember
+{
+	int32 Node{ INDEX_NONE };
+	int32 Vertex{ INDEX_NONE };
+	TArray<int32> Key;
+	int32 Join{ INDEX_NONE };
+	ESliceMembership Membership{ ESliceMembership::Inside };
+};
+
+struct FSliceReader
+{
+	TConstArrayView<int32> Key;
+	int32 Join{ INDEX_NONE };
+	ESliceMembership Membership{ ESliceMembership::Inside };
+};
+
+struct FSliceFitWire
+{
+	int32 From{ INDEX_NONE };
+	FVector2D FromOffset{ FVector2D::ZeroVector };
+	int32 To{ INDEX_NONE };
+	FVector2D ToOffset{ FVector2D::ZeroVector };
+};
+
+struct FSliceFitPath
+{
+	int32 SourceNode{ INDEX_NONE };
+	int32 SourcePort{ INDEX_NONE };
+	int32 TargetNode{ INDEX_NONE };
+	int32 TargetPort{ INDEX_NONE };
+	TConstArrayView<int32> Middle;
+	EVertexAnchor MiddleAnchor{ EVertexAnchor::Origin };
+};
+
+struct FSliceMemberIndex
+{
+	TMap<int32, int32> NodeMembers;
+	TMap<int32, int32> VertexMembers;
+};
+
+struct FSlotSides
+{
+	int32 AboveCount{ 0 };
+
+	[[nodiscard]]
+	bool IsAbove(const int32 Slot) const
+	{ return Slot >= 1 && Slot <= AboveCount; }
+};
+
+struct FSliceSlot
+{
+	const TArray<int32>& Prefix;
+	int32 Child{ INDEX_NONE };
+	FSlotSides Sides;
+
+	[[nodiscard]]
+	int32 Depth() const
+	{ return Prefix.Num(); }
+
+	[[nodiscard]]
+	ESliceSide Side() const
+	{ return Sides.IsAbove(Child) ? ESliceSide::Above : ESliceSide::Below; }
+};
+
+[[nodiscard]]
+FRect UnionRect(const FRect& A, const FRect& B)
+{
+	return FRect{
+		FMath::Min(A.Left, B.Left), FMath::Min(A.Top, B.Top), FMath::Max(A.Right, B.Right), FMath::Max(A.Bottom, B.Bottom)
+	};
+}
+
+[[nodiscard]]
+FRect PadRect(const FRect& Rect, const double Padding)
+{ return FRect{ Rect.Left - Padding, Rect.Top - Padding, Rect.Right + Padding, Rect.Bottom + Padding }; }
+
+struct FSliceSpan
+{
+	double Left{ 0.0 };
+	double Right{ 0.0 };
+};
+
+struct FSliceExtent
+{
+	TOptional<FRect> Bounds;
+	TOptional<FSliceSpan> OwnWidth;
+	TArray<int32> Groups;
+	TBitArray<> InSlice;
+
+	void AddSliceRect(const FRect& Rect) { Bounds = Bounds.IsSet() ? UnionRect(Bounds.GetValue(), Rect) : Rect; }
+
+	void AddOwnWidth(const FRect& Rect)
+	{
+		if (!OwnWidth.IsSet())
+		{
+			OwnWidth = FSliceSpan{ Rect.Left, Rect.Right };
+			return;
+		}
+		OwnWidth = FSliceSpan{ FMath::Min(OwnWidth->Left, Rect.Left), FMath::Max(OwnWidth->Right, Rect.Right) };
+	}
+
+	void NarrowToOwnWidth()
+	{
+		if (!Bounds.IsSet() || !OwnWidth.IsSet()) { return; }
+		Bounds->Left = OwnWidth->Left;
+		Bounds->Right = OwnWidth->Right;
+	}
+};
+
+struct FSliceNeighbours
+{
+	TArray<const FSliceMember*> Placed;
+	TBitArray<> InPlaced;
+	TMap<int32, FRect> ForeignFrames;
+};
+
+struct FSliceFitItems
+{
+	TArray<FRect> Items;
+	TArray<TPair<int32, FRect>> Frames;
+};
+
+struct FSliceNeighbourBox
+{
+	FRect Rect;
+	double Reach{ 0.0 };
+};
+
+struct FSliceEdge
+{
+	ESliceSide Side{ ESliceSide::Below };
+	TOptional<double> Value;
+
+	void Add(const double Candidate)
+	{
+		if (!Value.IsSet())
+		{
+			Value = Candidate;
+			return;
+		}
+		Value = Side == ESliceSide::Above ? FMath::Min(Value.GetValue(), Candidate)
+										  : FMath::Max(Value.GetValue(), Candidate);
+	}
+};
+
+[[nodiscard]]
+bool AreRectsApart(const FRect& A, const FRect& B, const double Clearance)
+{
+	const bool bApartX = A.Right + Clearance <= B.Left || B.Right + Clearance <= A.Left;
+	const bool bApartY = A.Bottom + Clearance <= B.Top || B.Bottom + Clearance <= A.Top;
+	return bApartX || bApartY;
+}
+
+[[nodiscard]]
+bool IsClearInX(const FSliceNeighbourBox& Other, const FRect& Own, const double Clearance)
+{
+	return Other.Rect.Right + Clearance <= Own.Left - Other.Reach || Own.Right + Other.Reach + Clearance <= Other.Rect.Left;
+}
+
+[[nodiscard]]
+double FitEdgeValue(const ESliceSide Side, const FSliceNeighbourBox& Other, const FRect& Own, const FRect& Slice)
+{
+	if (Side == ESliceSide::Above) { return Other.Rect.Top - Other.Reach + (Slice.Bottom - Own.Bottom); }
+	return Other.Rect.Bottom + Other.Reach - (Own.Top - Slice.Top);
+}
+
+[[nodiscard]]
+double WholeSliceEdgeValue(const ESliceSide Side, const FSliceNeighbourBox& Other)
+{ return Side == ESliceSide::Above ? Other.Rect.Top - Other.Reach : Other.Rect.Bottom + Other.Reach; }
+
+[[nodiscard]]
+int32 SharedPrefixLength(const TConstArrayView<int32> A, const TConstArrayView<int32> B)
+{
+	int32 Shared = 0;
+	while (Shared < A.Num() && Shared < B.Num() && A[Shared] == B[Shared])
+	{
+		++Shared;
+	}
+	return Shared;
+}
+
+[[nodiscard]]
+TConstArrayView<int32> ChainMiddle(const TArray<int32>& Chain)
+{ return Chain.Num() > 2 ? TConstArrayView<int32>(Chain).Slice(1, Chain.Num() - 2) : TConstArrayView<int32>(); }
+
+template<typename EdgeType>
+[[nodiscard]]
+FSliceFitPath MakeFitPath(const EdgeType& Edge, const EVertexAnchor MiddleAnchor)
+{
+	return FSliceFitPath{ Edge.SourceNode, Edge.SourcePort,         Edge.TargetNode,
+						  Edge.TargetPort, ChainMiddle(Edge.Chain), MiddleAnchor };
+}
+
+[[nodiscard]]
+ESliceMembership WireMembership(const TArray<int32>& SourceKey, const TArray<int32>& TargetKey)
+{ return SliceKeyHasPrefix(TargetKey, SourceKey) ? ESliceMembership::Inside : ESliceMembership::Leaving; }
+
+[[nodiscard]]
+FSliceMember MergeReaders(const int32 Vertex, const TConstArrayView<FSliceReader> Readers)
+{
+	FSliceMember Member{ INDEX_NONE, Vertex, {}, INDEX_NONE, ESliceMembership::Leaving };
+	if (Readers.IsEmpty()) { return Member; }
+	Member.Key = TArray<int32>(Readers[0].Key.GetData(), Readers[0].Key.Num());
+	Member.Join = Readers[0].Join;
+	for (const FSliceReader& Reader : Readers)
+	{
+		Member.Key.SetNum(SharedPrefixLength(Member.Key, Reader.Key));
+		Member.Join = Member.Join == Reader.Join ? Member.Join : INDEX_NONE;
+		if (Reader.Membership == ESliceMembership::Inside) { Member.Membership = ESliceMembership::Inside; }
+	}
+	return Member;
+}
+
+[[nodiscard]]
+int32 SlotAtDepth(const FSliceMember& Member, const int32 Depth)
+{ return Member.Key.Num() == Depth ? 0 : Member.Key[Depth]; }
+
+[[nodiscard]]
+bool IsInChildSlice(const FSliceMember& Member, const FSliceSlot& Slot)
+{
+	const int32 Depth = Slot.Depth();
+	return Member.Key.Num() > Depth && Member.Key[Depth] == Slot.Child && SliceKeyHasPrefix(Member.Key, Slot.Prefix);
+}
+
+[[nodiscard]]
+bool IsPlacedBeside(const FSliceMember& Member, const FSliceSlot& Slot)
+{
+	const int32 MemberSlot = SlotAtDepth(Member, Slot.Depth());
+	if (MemberSlot == 0) { return true; }
+	if (Slot.Side() == ESliceSide::Above) { return Slot.Sides.IsAbove(MemberSlot) && MemberSlot > Slot.Child; }
+	return !Slot.Sides.IsAbove(MemberSlot) && MemberSlot < Slot.Child;
+}
+
+[[nodiscard]]
+bool IsSliceNeighbour(const FSliceMember& Member, const FSliceSlot& Slot)
+{
+	if (!SliceKeyHasPrefix(Member.Key, Slot.Prefix)) { return false; }
+	if (IsInChildSlice(Member, Slot)) { return false; }
+	if (Member.Membership == ESliceMembership::Leaving) { return false; }
+	return IsPlacedBeside(Member, Slot);
+}
+
+[[nodiscard]]
+bool IsOutsideAnySliceComment(const TArray<int32>& MemberGroups, const TArray<int32>& SliceGroups)
+{
+	return SliceGroups.ContainsByPredicate([&MemberGroups](const int32 Group) { return !MemberGroups.Contains(Group); });
+}
+
+[[nodiscard]]
+TArray<TArray<int32>> CollectSlicePrefixes(const TArray<FSliceMember>& Members)
+{
+	TArray<TArray<int32>> Prefixes;
+	for (const FSliceMember& Member : Members)
+	{
+		for (int32 Length = 0; Length < Member.Key.Num(); ++Length)
+		{
+			TArray<int32> Prefix(Member.Key.GetData(), Length);
+			if (!Prefixes.Contains(Prefix)) { Prefixes.Add(MoveTemp(Prefix)); }
+		}
+	}
+	Prefixes.Sort([](const TArray<int32>& A, const TArray<int32>& B)
+				  { return A.Num() != B.Num() ? A.Num() > B.Num() : SliceKeyLess(A, B); });
+	return Prefixes;
+}
+
+[[nodiscard]]
+TArray<int32> SliceChildIndices(const TArray<FSliceMember>& Members, const TArray<int32>& Prefix)
+{
+	const int32 Depth = Prefix.Num();
+	TArray<int32> ChildIndices;
+	for (const FSliceMember& Member : Members)
+	{
+		if (Member.Key.Num() > Depth && SliceKeyHasPrefix(Member.Key, Prefix))
+		{
+			ChildIndices.AddUnique(Member.Key[Depth]);
+		}
+	}
+	ChildIndices.Sort();
+	return ChildIndices;
+}
+
+[[nodiscard]]
+TArray<int32> SliceSlotOrder(const TArray<int32>& ChildIndices, const FSlotSides& Sides)
+{
+	TArray<int32> SlotOrder;
+	for (int32 SlotIndex = 1; SlotIndex < ChildIndices.Num(); ++SlotIndex)
+	{
+		if (!Sides.IsAbove(ChildIndices[SlotIndex])) { SlotOrder.Add(ChildIndices[SlotIndex]); }
+	}
+	for (int32 SlotIndex = ChildIndices.Num() - 1; SlotIndex >= 1; --SlotIndex)
+	{
+		if (Sides.IsAbove(ChildIndices[SlotIndex])) { SlotOrder.Add(ChildIndices[SlotIndex]); }
+	}
+	return SlotOrder;
+}
+
+struct FLayerOrderGraph
+{
+	TMap<int32, int32> DesiredOrder;
+	TMap<int32, int32> InDegree;
+	TMap<int32, TArray<int32>> Out;
+};
+
+struct FBlockStacking
+{
+	const FComponentState& Component;
+	TArray<FAlignmentBlock>& Blocks;
+	double Clearance = 0.0;
+	double LaneRowSpacing = 0.0;
+};
+
+struct FBlockFloor
+{
+	int32 BlockIndex = INDEX_NONE;
+	double BaseY = 0.0;
+};
+
+struct FEntryPortSearch
+{
+	TMap<int32, int32> LowestPortByNode;
+	TArray<int32> Queue;
+	TSet<int32> Reached;
+};
+
+struct FCrossingSegment
+{
+	uint64 SourceKey = 0;
+	uint64 TargetKey = 0;
+	int32 SegmentIndex = INDEX_NONE;
+};
+
+[[nodiscard]]
+uint64 CrossingEndpointKey(const int32 Order, const int32 PortOrder)
+{
+	const uint32 BiasedOrder = static_cast<uint32>(Order) ^ 0x80000000U;
+	const uint32 BiasedPort = static_cast<uint32>(PortOrder) ^ 0x80000000U;
+	return static_cast<uint64>(BiasedOrder) << 32 | static_cast<uint64>(BiasedPort);
+}
+
+[[nodiscard]]
+bool CrossingSegmentLess(const FCrossingSegment& Left, const FCrossingSegment& Right)
+{
+	if (Left.SourceKey != Right.SourceKey) { return Left.SourceKey < Right.SourceKey; }
+	if (Left.TargetKey != Right.TargetKey) { return Left.TargetKey < Right.TargetKey; }
+	return Left.SegmentIndex < Right.SegmentIndex;
+}
+
+[[nodiscard]]
+TMap<uint64, int32> RankTargetKeys(const TArray<FCrossingSegment>& Segments)
+{
+	TArray<uint64> TargetKeys;
+	TargetKeys.Reserve(Segments.Num());
+	for (const FCrossingSegment& Segment : Segments)
+	{
+		TargetKeys.Add(Segment.TargetKey);
+	}
+	TargetKeys.Sort();
+	TMap<uint64, int32> TargetRanks;
+	for (const uint64 TargetKey : TargetKeys)
+	{
+		if (!TargetRanks.Contains(TargetKey)) { TargetRanks.Add(TargetKey, TargetRanks.Num()); }
+	}
+	return TargetRanks;
+}
+
+// https://en.wikipedia.org/wiki/Fenwick_tree
+class FFenwickCounter
+{
+public:
+	explicit FFenwickCounter(const int32 SlotCount) { Tree.Init(0, SlotCount + 1); }
+
+	[[nodiscard]]
+	int64 CountAtOrBelow(const int32 Slot) const
+	{
+		int64 Count = 0;
+		for (int32 TreeIndex = Slot + 1; TreeIndex > 0; TreeIndex -= TreeIndex & -TreeIndex)
+		{
+			Count += Tree[TreeIndex];
+		}
+		return Count;
+	}
+
+	void Add(const int32 Slot)
+	{
+		for (int32 TreeIndex = Slot + 1; TreeIndex < Tree.Num(); TreeIndex += TreeIndex & -TreeIndex)
+		{
+			++Tree[TreeIndex];
+		}
+	}
+
+private:
+	TArray<int64> Tree;
+};
+
+class FCrossingTally
+{
+public:
+	explicit FCrossingTally(const TArray<FCrossingSegment>& Segments)
+		: TargetRanks(RankTargetKeys(Segments))
+		, PlacedTargets(TargetRanks.Num())
+	{
+	}
+
+	void AddSourceGroup(const TConstArrayView<FCrossingSegment> Group)
+	{
+		for (const FCrossingSegment& Segment : Group)
+		{
+			Crossings += PlacedCount - PlacedTargets.CountAtOrBelow(TargetRanks.FindChecked(Segment.TargetKey));
+		}
+		for (const FCrossingSegment& Segment : Group)
+		{
+			Place(Segment);
+		}
+	}
+
+	[[nodiscard]]
+	int64 Total() const
+	{ return Crossings; }
+
+private:
+	void Place(const FCrossingSegment& Segment)
+	{
+		PlacedTargets.Add(TargetRanks.FindChecked(Segment.TargetKey));
+		++PlacedCount;
+	}
+
+	TMap<uint64, int32> TargetRanks;
+	FFenwickCounter PlacedTargets;
+	int64 PlacedCount = 0;
+	int64 Crossings = 0;
+};
+
+[[nodiscard]]
+int32 SourceGroupEnd(const TArray<FCrossingSegment>& Segments, const int32 GroupBegin)
+{
+	int32 GroupEnd = GroupBegin + 1;
+	while (GroupEnd < Segments.Num() && Segments[GroupEnd].SourceKey == Segments[GroupBegin].SourceKey)
+	{
+		++GroupEnd;
+	}
+	return GroupEnd;
+}
+
+[[nodiscard]]
+int64 CountSortedSegmentCrossings(const TArray<FCrossingSegment>& Segments)
+{
+	FCrossingTally Tally(Segments);
+	for (int32 GroupBegin = 0; GroupBegin < Segments.Num();)
+	{
+		const int32 GroupEnd = SourceGroupEnd(Segments, GroupBegin);
+		Tally.AddSourceGroup(MakeConstArrayView(Segments).Slice(GroupBegin, GroupEnd - GroupBegin));
+		GroupBegin = GroupEnd;
+	}
+	return Tally.Total();
+}
+
+[[nodiscard]]
+TArray<TArray<int32>> ShiftConstraintSuccessors(const TConstArrayView<FShiftConstraint> Constraints, const int32 GroupCount)
+{
+	TArray<TArray<int32>> Successors;
+	Successors.SetNum(GroupCount);
+	for (const FShiftConstraint& Constraint : Constraints)
+	{
+		Successors[Constraint.Source].AddUnique(Constraint.Target);
+	}
+	return Successors;
+}
+
+[[nodiscard]]
+TArray<TBitArray<>> GroupReachability(const TArray<TArray<int32>>& Successors)
+{
+	const int32 Count = Successors.Num();
+	TArray<TBitArray<>> Reaches;
+	Reaches.SetNum(Count);
+	for (int32 Start = 0; Start < Count; ++Start)
+	{
+		Reaches[Start].Init(false, Count);
+		TArray<int32> Pending = Successors[Start];
+		while (!Pending.IsEmpty())
+		{
+			const int32 Next = Pending.Pop(EAllowShrinking::No);
+			if (Reaches[Start][Next]) { continue; }
+			Reaches[Start][Next] = true;
+			Pending.Append(Successors[Next]);
+		}
+	}
+	return Reaches;
+}
+
+enum class EShiftConstraintUse : uint8
+{
+	Apply,
+	SkipClosesCycle,
+};
+
+[[nodiscard]]
+EShiftConstraintUse ShiftConstraintUse(const FShiftConstraint& Constraint, const TArray<TBitArray<>>& Reaches)
+{
+	const bool bClosesCycle = Constraint.Source >= Constraint.Target && Reaches[Constraint.Target][Constraint.Source];
+	return bClosesCycle ? EShiftConstraintUse::SkipClosesCycle : EShiftConstraintUse::Apply;
+}
+
+[[nodiscard]]
+EShiftRelax RelaxShiftConstraints(
+	const TConstArrayView<FShiftConstraint> Constraints,
+	const TArray<TBitArray<>>& Reaches,
+	const double Cell,
+	FShiftSolution& Solution
+)
+{
+	EShiftRelax Relax = EShiftRelax::Settled;
+	for (int32 Index = 0; Index < Constraints.Num(); ++Index)
+	{
+		const FShiftConstraint& Constraint = Constraints[Index];
+		if (ShiftConstraintUse(Constraint, Reaches) == EShiftConstraintUse::SkipClosesCycle) { continue; }
+		const double Required = SnapUp(Solution.Shifts[Constraint.Source] + Constraint.Distance, Cell);
+		if (Required > Solution.Shifts[Constraint.Target] + UE_DOUBLE_KINDA_SMALL_NUMBER)
+		{
+			Solution.Shifts[Constraint.Target] = Required;
+			Solution.Binding[Constraint.Target] = Index;
+			Relax = EShiftRelax::Changed;
+		}
+	}
+	return Relax;
+}
+
+using FComponentLinks = TArray<TArray<int32>>;
+
+struct FTarjanState
+{
+	explicit FTarjanState(const int32 NodeCount)
+		: OnStack(false, NodeCount)
+	{
+		Indices.Init(INDEX_NONE, NodeCount);
+		LowLinks.Init(INDEX_NONE, NodeCount);
+	}
+
+	int32 NextIndex = 0;
+	TArray<int32> Indices;
+	TArray<int32> LowLinks;
+	TArray<int32> Stack;
+	TBitArray<> OnStack;
+	TArray<TArray<int32>> FoundSccs;
+};
+
+struct FComponentDataLinks
+{
+	FComponentLinks Providers;
+	FComponentLinks Readers;
 };
 
 class FLayoutBuilder
@@ -265,82 +1473,481 @@ public:
 	FLayoutPlan Build();
 
 private:
+	[[nodiscard]]
+	ELayoutCellCheck CheckLayoutCell();
 	void SanitizeSettings();
 	void BuildNodes();
 	void BuildEdges();
 	void BuildComponents();
 	void BuildExecutionSubsectionComponents();
+	template<typename EdgeType>
+	[[nodiscard]]
+	TArray<TArray<int32>> SortedNeighbours(const TArray<EdgeType>& Edges) const;
+	[[nodiscard]]
+	TArray<int32> NodesInReadingOrder() const;
+	void FloodComponent(int32 StartNode, const TArray<TArray<int32>>& Neighbours);
+	void AttachProvidersToNearestReader(TConstArrayView<int32> ReadingOrder);
+	[[nodiscard]]
+	TArray<int32> PlacedDataTargetsByDistance(int32 NodeIndex) const;
+	[[nodiscard]]
+	bool IsNearerTarget(int32 Source, int32 A, int32 B) const;
+	void FinishComponent(FComponentState& Component);
+	[[nodiscard]]
+	FString SmallestNodeKey(TConstArrayView<int32> ComponentNodes) const;
+	[[nodiscard]]
+	TArray<int32> ComponentLayoutOrder() const;
+	[[nodiscard]]
+	static bool AuthoredComponentLess(const FComponentState& Left, const FComponentState& Right);
+	void ReorderComponents(TConstArrayView<int32> ComponentOrder);
+	void ShareAuthoredAnchorX();
+	[[nodiscard]]
+	bool HasExecutionOutput(int32 NodeIndex) const;
 	void BuildExecutionSccs();
 	void RankExecutionSccs();
+	void LinkSccs();
+	[[nodiscard]]
+	TArray<int32> SccsWithoutInputs() const;
+	[[nodiscard]]
+	bool IsFloatingStartScc(const FSccState& Scc) const;
+	void RankSccsTopologically(TArray<int32> Ready);
+	void PlaceFloatingStartsBesideReaders(TConstArrayView<int32> FloatingStarts);
+	void CopySccRanksToNodes();
 	void RankLoopBodies();
+	[[nodiscard]]
+	TSet<int32> FindLoopBackEdges() const;
+	void AddSelfLoops(int32 NodeIndex, TSet<int32>& BackEdges) const;
+	void AddSccBackEdges(const FSccState& Scc, TSet<int32>& BackEdges) const;
+	[[nodiscard]]
+	TArray<int32> SccEntries(const FSccState& Scc, int32 SccIndex) const;
+	void WalkSccFrom(int32 Entry, int32 SccIndex, TMap<int32, EWalkState>& State, TSet<int32>& BackEdges) const;
+	[[nodiscard]]
+	TArray<int32> ExecutionOutInPortOrder(int32 NodeIndex) const;
+	[[nodiscard]]
+	bool ExecutionOutLess(int32 A, int32 B) const;
+	[[nodiscard]]
+	FForwardExecutionGraph ForwardExecutionGraph(const TSet<int32>& BackEdges) const;
+	[[nodiscard]]
+	TArray<int32> LongestPathRanks(const TArray<TArray<int32>>& Out, TArray<int32> InDegree) const;
+	void PullFloatingStartsBesideReaders(const TArray<TArray<int32>>& Out, TArray<int32>& NodeRanks) const;
+	[[nodiscard]]
+	bool IsFloatingLoopStart(int32 NodeIndex, const TArray<TArray<int32>>& Out) const;
+	[[nodiscard]]
+	bool HasExecutionInput(int32 NodeIndex) const;
 	void BuildExecutionVertices();
+	void AddNodeVertices();
+	void ChainExecutionEdge(int32 EdgeIndex);
+	[[nodiscard]]
+	int32 AddVirtualExecutionVertex(const FExecutionEdgeState& Edge, int32 SourceRank, int32 TargetRank, int32 Rank);
+	void AddExecutionSegments(int32 EdgeIndex);
+	void AssignVerticesToComponents();
+	void BuildDataVirtualChains();
+	void GroupLongDataEdgesBySourcePort();
+	[[nodiscard]]
+	bool NeedsDataVirtualChain(const FDataEdgeState& Edge) const;
+	[[nodiscard]]
+	int32 FindOrAddDataChain(TMap<uint64, int32>& ChainByPort, const FDataEdgeState& Edge);
+	void AddEdgeToDataChain(int32 ChainIndex, int32 EdgeIndex);
+	[[nodiscard]]
+	bool DataChainLess(const FDataChainState& A, const FDataChainState& B) const;
+	void ExpandDataChain(int32 ChainIndex);
+	void AddVirtualVerticesToDataChain(int32 ChainIndex);
+	void AddDataChainHops(int32 ChainIndex);
+	int32 AddDataHop(int32 ChainIndex, int32 SourceVertex, int32 TargetVertex);
+	void AttachDataEdgeToChain(int32 ChainIndex, int32 EdgeIndex);
 	void BuildBranchConstraints();
 	void OrderExecutionLayers();
+	void OrderComponentLayers(FComponentState& Component);
+	void KeepFewestCrossingSweeps(FComponentState& Component);
+	void ApplySweepPair(FComponentState& Component, int32 Sweep);
+	void ImproveBySwapPasses(FComponentState& Component);
 	void BuildInputStacks();
+	class FInputStackBuilder;
 	void PlaceExecutionLayers();
 	void PlacePureDataNodes();
 	void PlaceStackedInputs();
 	void PlaceDataNodesAndSlices();
 	void BuildSliceKeys();
+	void BuildComponentSliceKeys(const FComponentState& Component);
+	[[nodiscard]]
+	TArray<int32> ExecutionNodesByRank(const FComponentState& Component) const;
+	void OfferSliceKey(TSet<int32>& Assigned, int32 NodeIndex, TArray<int32> Key);
+	void AssignChildSliceKeys(int32 NodeIndex, TSet<int32>& Assigned);
+	[[nodiscard]]
+	int32 FindSpineChild(int32 NodeIndex, const TArray<int32>& Children) const;
+	[[nodiscard]]
+	TArray<int32> OrderedSliceChildren(int32 NodeIndex, const TArray<int32>& Key);
 	void SeparateBranchSlices();
+	class FBranchSliceSeparator;
+	[[nodiscard]]
+	FSliceComments CollectSliceComments() const;
 	[[nodiscard]]
 	TMap<int32, int32> BuildSliceJoins(const FComponentState& Component) const;
 	[[nodiscard]]
-	bool IsSliceAbove(const TArray<int32>& Key) const;
+	bool IsSliceAbove(int32 Component, const TArray<int32>& Key) const;
 	[[nodiscard]]
-	int32 OuterSliceSide(const TArray<int32>& Key, int32 FromDepth) const;
+	int32 OuterSliceSide(int32 Component, const TArray<int32>& Key, int32 FromDepth) const;
 	void BuildJoinLaneConstraints();
+	[[nodiscard]]
+	TArray<int32> SortedSliceJoinHeads(const FComponentState& Component) const;
+	[[nodiscard]]
+	FJoinEntryWires JoinEntryWires(const FNodeState& Join) const;
+	[[nodiscard]]
+	FJoinLanePoints CollectJoinLanePoints(const FComponentState& Component) const;
+	[[nodiscard]]
+	TMap<int32, TArray<FOrderConstraint>> JoinLaneConstraintsByRank(
+		const FComponentState& Component, const FJoinLanePoints& Lanes
+	) const;
+	[[nodiscard]]
+	TOptional<FOrderConstraint> JoinLaneConstraint(const FJoinLanePoint& Point, int32 Other, const TSet<int32>& PointVertices) const;
+	[[nodiscard]]
+	FSparseOrderGraph LayerOrderGraph(const TArray<int32>& Layer, const TArray<FOrderConstraint>& Lane) const;
+	void AppendAcyclicJoinLanes(const FComponentState& Component, const TMap<int32, TArray<FOrderConstraint>>& LanesByRank);
 	void TuckCommentDataIslands();
+	void TuckGroupIslands(const FCommentGroupSnapshot& Group);
+	[[nodiscard]]
+	TSet<int32> CommentMemberNodes(const FCommentGroupSnapshot& Group) const;
+	[[nodiscard]]
+	FCommentIslands CommentIslandsOf(const TSet<int32>& Members) const;
+	[[nodiscard]]
+	bool IsTuckableIsland(int32 IslandIndex, const TSet<int32>& Members) const;
+	[[nodiscard]]
+	bool IsLinkedOutsideComponent(int32 ComponentIndex) const;
+	void TuckIsland(int32 IslandIndex, int32 Leader, const TSet<int32>& Members);
+	[[nodiscard]]
+	FRect PlacedNodeRect(int32 NodeIndex) const;
+	[[nodiscard]]
+	TOptional<FRect> HostMemberBounds(const FComponentState& Host, const TSet<int32>& Members) const;
+	[[nodiscard]]
+	TOptional<FVector2D> FirstFreeTuckDelta(
+		const FComponentState& Island, const FComponentState& Host, const FRect& MemberBounds, const TSet<int32>& Members
+	) const;
+	[[nodiscard]]
+	bool IsTuckBlocked(
+		const FComponentState& Host, const TSet<int32>& Members, const FRect& MemberBounds, const FRect& Placed
+	) const;
+	void MergeIslandInto(int32 IslandIndex, int32 Leader, const FVector2D& Delta);
 	void PackComponents();
+	[[nodiscard]]
+	double ComponentBandGap() const;
+	void PackAuthoredComponents();
+	[[nodiscard]]
+	FVector2D AuthoredComponentOffset(
+		const FComponentState& Component, const FRect& Bounds, TOptional<double> PreviousBandBottom, double BandGap
+	) const;
+	[[nodiscard]]
+	bool IsUnwiredComponent(const FComponentState& Component) const;
+	void PackCellAlignedComponents();
+	[[nodiscard]]
+	bool FitsOpenUnwiredRow(const FCellPackState& State, const FRect& Bounds, double RowGap) const;
+	void PlaceInOpenUnwiredRow(FComponentState& Component, const FRect& Bounds, double RowGap, FCellPackState& State);
+	void PlaceNewCellBand(FComponentState& Component, const FRect& Bounds, double BandGap, FCellPackState& State);
+	[[nodiscard]]
+	double CellBandTop(const FCellPackState& State, double BandGap) const;
+	void PackAnchoredComponents();
 	void ShiftSubsectionsForDataFlow();
+	void ApplyDataFlowShifts(TConstArrayView<FDataFlowRequirement> Requirements, const FShiftSolution& Solved);
+	void ReportUnsettledDataFlowShift();
+	void ReportDroppedDataFlowConstraint(const FDataFlowRequirement& Dropped);
+	[[nodiscard]]
+	TArray<FDataFlowRequirement> CollectDataFlowConstraints() const;
+	[[nodiscard]]
+	TArray<TArray<int32>> BoundEventBinders() const;
+	[[nodiscard]]
+	static bool HangsUnderBinder(const TArray<TArray<int32>>& Binders, int32 Event, int32 Binder);
+	[[nodiscard]]
+	FDataFlowRequirement BinderRequirement(const FDataEdgeState& Edge) const;
+	[[nodiscard]]
+	FDataFlowRequirement ForwardRequirement(const FDataEdgeState& Edge) const;
+	void ReportDataFlowShift(int32 ComponentIndex, double Shift, const FDataFlowRequirement& Reason);
+
 	void BuildResult();
+	void AddPlannedNodes();
+	void AddPlannedColumns();
+	[[nodiscard]]
+	TOptional<FPlannedColumn> PlannedColumnOf(int32 ComponentIndex, int32 Rank) const;
+	void AddExecutionRoutes();
+	[[nodiscard]]
+	FPlannedEdgeRoute ExecutionRouteOf(const FExecutionEdgeState& Edge) const;
+	[[nodiscard]]
+	double RealColumnWidth(const FVertexState& Virtual) const;
+	void AddDataRoutes();
+	void RecordPlanCounts();
 
 	void AddDiagnostic(EDiagnosticSeverity Severity, EDiagnosticCode Code, const FString& Subject, FString Message);
 	void BuildPorts(FNodeState& Node, const FNodeSnapshot& SourceNode);
-	void BuildExecutionEdges(const TMap<FEdgeKey, int32>& EdgeKeyCounts);
-	void BuildDataEdges(const TMap<FEdgeKey, int32>& EdgeKeyCounts);
+	void AddPortRun(FNodeState& Node, const FNodeSnapshot& SourceNode, const FPortSnapshot& Port, int32 Copies);
+	void AcceptPort(FNodeState& Node, const FString& NodeKey, const FPortSnapshot& Port);
+	void ClampPortOffset(FPortSnapshot& Port, const FString& NodeKey);
+	void AddNodeRun(const FNodeSnapshot& SourceNode, int32 Copies);
+	void AcceptNode(const FNodeSnapshot& SourceNode);
+	void ClampNodeSize(FNodeSnapshot& Node);
+	void DropNonFiniteOriginalPosition(FNodeSnapshot& Node);
+	struct FResolvedEndpoint
+	{
+		int32 Node = INDEX_NONE;
+		int32 Port = INDEX_NONE;
+	};
 	[[nodiscard]]
-	bool ResolveEndpoint(
-		const FPortReference& Reference, EPortDirection Direction, EPortKind Kind, int32& OutNode, int32& OutPort, const FString& EdgeKey
+	TOptional<FResolvedEndpoint> ResolveEndpoint(
+		const FPortReference& Reference, EPortDirection Direction, EPortKind Kind, const FString& EdgeKey
+	);
+	struct FResolvedEdgeEnds
+	{
+		FResolvedEndpoint Source;
+		FResolvedEndpoint Target;
+	};
+	[[nodiscard]]
+	TOptional<FResolvedEdgeEnds> ResolveEdgeEnds(
+		const FPortReference& Source, const FPortReference& Target, EPortKind Kind, const FString& EdgeKey
+	);
+	enum class EEdgeKeyUse : uint8
+	{
+		Usable,
+		Omitted,
+	};
+	struct FEdgeKeyCheck
+	{
+		const TCHAR* EmptyKeySubject = nullptr;
+		const TCHAR* EmptyKeyMessage = nullptr;
+	};
+	EEdgeKeyUse CheckEdgeKey(const FEdgeKey& Key, const TMap<FEdgeKey, int32>& EdgeKeyCounts, const FEdgeKeyCheck& Check);
+	void AddExecutionEdgeState(const FExecutionEdgeSnapshot& SourceEdge, const FResolvedEdgeEnds& Ends);
+	void AddDataEdgeState(const FDataEdgeSnapshot& SourceEdge, const FResolvedEdgeEnds& Ends);
+	template<typename TEdgeSnapshot>
+	struct TEdgeFamily
+	{
+		EPortKind Kind = EPortKind::Execution;
+		FEdgeKeyCheck KeyCheck;
+		void (FLayoutBuilder::*AddState)(const TEdgeSnapshot&, const FResolvedEdgeEnds&) = nullptr;
+	};
+	template<typename TEdgeSnapshot>
+	void BuildEdges(
+		const TArray<TEdgeSnapshot>& Edges, const TEdgeFamily<TEdgeSnapshot>& Family, const TMap<FEdgeKey, int32>& EdgeKeyCounts
 	);
 	void SortIncidentEdges();
-	void VisitTarjan(
-		int32 NodeIndex,
-		int32& NextIndex,
-		TArray<int32>& Indices,
-		TArray<int32>& LowLinks,
-		TArray<int32>& Stack,
-		TBitArray<>& OnStack,
-		TArray<TArray<int32>>& FoundSccs
-	);
+	void VisitTarjan(int32 NodeIndex, FTarjanState& State);
+	[[nodiscard]]
+	TArray<int32> SortedExecutionSuccessors(int32 NodeIndex) const;
+	[[nodiscard]]
+	bool IsCycleScc(const FSccState& Scc) const;
 	void NormalizeSccs(TArray<TArray<int32>> FoundSccs);
 	void BuildComponentLayers(FComponentState& Component);
-	void ApplyOrderingSweep(FComponentState& Component, bool bDownward, bool bMedianFirst);
-	void SortLayerByNeighbours(TArray<int32>& Layer, bool bUseIncoming, bool bMedianFirst);
+	void ApplyOrderingSweep(FComponentState& Component, ESweepDirection Direction, EOrderingPrimaryMetric PrimaryMetric);
+	void SortLayerByNeighbours(TArray<int32>& Layer, ENeighbourSide NeighbourSide, EOrderingPrimaryMetric PrimaryMetric);
+	[[nodiscard]]
+	FNeighbourMetric MeasureNeighbours(const FVertexState& Vertex, ENeighbourSide NeighbourSide) const;
+	[[nodiscard]]
+	TArray<double> NeighbourOrderValues(const FVertexState& Vertex, ENeighbourSide NeighbourSide) const;
+	[[nodiscard]]
+	TOptional<double> NeighbourOrderValue(
+		const FVertexState& Vertex, const FSegmentState& Segment, ENeighbourSide NeighbourSide
+	) const;
 	void ApplyHardOrder(TArray<int32>& Layer);
-	void ImproveByAdjacentSwaps(FComponentState& Component, bool bReverse, int32& RemainingEvaluationBudget);
+	[[nodiscard]]
+	FLayerOrderGraph BuildLayerOrderGraph(const TArray<int32>& Layer) const;
+	void SortByDesiredOrder(TArray<int32>& Values, const TMap<int32, int32>& DesiredOrder) const;
+	[[nodiscard]]
+	TArray<int32> TopologicalLayerOrder(const TArray<int32>& Layer, FLayerOrderGraph& Graph) const;
+	void AppendUnorderedVertices(const TArray<int32>& Layer, const FLayerOrderGraph& Graph, TArray<int32>& Ordered);
+	void ReportConflictingLayerOrder(int32 FirstUnordered);
+	void ImproveByAdjacentSwaps(FComponentState& Component, ESwapScanOrder ScanOrder, int32& RemainingEvaluationBudget);
+	void ImproveLayerByAdjacentSwaps(
+		FComponentState& Component, int32 Rank, ESwapScanOrder ScanOrder, int32& RemainingEvaluationBudget
+	);
+	void TryAdjacentSwap(FComponentState& Component, int32 Rank, int32 Index);
+	[[nodiscard]]
+	int64 CrossingsAroundRank(const FComponentState& Component, int32 Rank) const;
+	void SwapAdjacent(TArray<int32>& Layer, int32 Index);
 	[[nodiscard]]
 	bool LayerHonorsHardOrder(const TArray<int32>& Layer) const;
 	[[nodiscard]]
 	int64 CountCrossings(const FComponentState& Component) const;
 	[[nodiscard]]
 	int64 CountCrossingsBetweenRanks(const FComponentState& Component, int32 LowerRank) const;
-	void SelectAlignmentBlocks(FComponentState& Component, TArray<FAlignmentBlock>& OutBlocks);
-	void OrderAlignmentBlocks(FComponentState& Component, TArray<FAlignmentBlock>& Blocks);
-	void PositionAlignmentBlocks(FComponentState& Component, TArray<FAlignmentBlock>& Blocks);
-	void PositionRankColumns(FComponentState& Component);
 	[[nodiscard]]
-	double MeasurePureInputCorridor(int32 NodeIndex, TSet<int32>& Visiting) const;
-	void PlacePureWave(FComponentState& Component, TArray<int32>& RemainingPureNodes);
-	void PlaceDataOnlyAnchors(FComponentState& Component, TArray<int32>& RemainingPureNodes);
-	void PlacePureNode(
-		int32 NodeIndex,
-		const TArray<int32>& PlacedTargets,
-		int32 PrimaryTarget,
-		EProviderSide ProviderSide,
-		double ProviderColumnWidth,
-		TArray<FRect>& Obstacles
+	TArray<FLayerSegment> CollectCrossingSegments(const FComponentState& Component, int32 LowerRank) const;
+	[[nodiscard]]
+	bool IsUnchainedSegmentIntoRank(const FSegmentState& Segment, int32 TargetRank) const;
+	[[nodiscard]]
+	FLayerSegment MakeLayerSegment(const FSegmentState& Segment) const;
+	void OrderDataDummies(FComponentState& Component);
+	[[nodiscard]]
+	TArray<TArray<int32>> DataDummiesByRank(const FComponentState& Component) const;
+	[[nodiscard]]
+	TArray<int32> ComponentDataChains(int32 ComponentIndex) const;
+	[[nodiscard]]
+	int32 SpineVertexAt(TConstArrayView<FAlignmentBlock> Blocks, int32 SourceVertex, int32 Rank) const;
+	void MarkUpperReaders(TConstArrayView<int32> ComponentChains, TConstArrayView<FAlignmentBlock> Blocks);
+	void ChooseDataLaneSides(TConstArrayView<int32> ComponentChains);
+	[[nodiscard]]
+	FDisjointSets BundleChainsBySharedReader(TConstArrayView<int32> ComponentChains) const;
+	[[nodiscard]]
+	bool SharesReader(const FDataChainState& A, const FDataChainState& B) const;
+	[[nodiscard]]
+	FBundleTally TallyBundles(TConstArrayView<int32> ComponentChains, FDisjointSets& Bundles) const;
+	[[nodiscard]]
+	EDataLaneSide LoneChainSide(const FDataChainState& Chain) const;
+	[[nodiscard]]
+	FDummyAnchors AnchorDataDummies(
+		FComponentState& Component, const TArray<TArray<int32>>& DummiesByRank, TConstArrayView<FAlignmentBlock> Blocks
 	);
+	[[nodiscard]]
+	FRankAnchors SplitRankDummies(TConstArrayView<int32> Dummies, int32 Rank, TConstArrayView<FAlignmentBlock> Blocks) const;
+	static void SortRankAnchors(FRankAnchors& Anchors);
+	void InsertAnchoredDummies(TArray<int32>& Layer, const FRankAnchors& Anchors, TMap<int32, int32>& LaneLocks);
+	void PlaceFreeDataDummies(FComponentState& Component, const FDummyAnchors& Anchors);
+	void PlaceDataDummy(FComponentState& Component, int32 Dummy, const TMap<int32, int32>& LaneLocks);
+	void RenumberLayer(const TArray<int32>& Layer, int32 FromOrder);
+	[[nodiscard]]
+	int32 FindDataDummySlot(const FComponentState& Component, int32 Dummy, const TMap<int32, int32>& LaneLocks) const;
+	[[nodiscard]]
+	double LayerFraction(const FComponentState& Component, const FVertexState& Neighbour) const;
+	void ScanIncomingHop(const FComponentState& Component, const FVertexState& Vertex, FDummySlotScan& Scan) const;
+	void ScanOutgoingHop(const FComponentState& Component, const FVertexState& Vertex, int32 OutHop, FDummySlotScan& Scan) const;
+	[[nodiscard]]
+	int32 BestDummySlot(const TArray<int32>& Layer, const FDummySlotScan& Scan, const TMap<int32, int32>& LaneLocks) const;
+	void ChooseDataReaders(FComponentState& Component);
+	struct FLayerTrial
+	{
+		TArray<TArray<int32>> Layers;
+		bool bReportedBranchOrder = false;
+		int32 DiagnosticCount = 0;
+	};
+	[[nodiscard]]
+	TArray<int32> ResetChainPreferencesIn(const FComponentState& Component);
+	[[nodiscard]]
+	static bool IsReaderOnChainSide(const FDataChainState& Chain, const FDataEdgeState& Edge);
+	[[nodiscard]]
+	bool IsPreferredEndHop(const FDataChainState& Chain, const FDataEdgeState& Edge, const TArray<FAlignmentBlock>& Blocks) const;
+	void CollectEndHopPreferences(TConstArrayView<int32> Chains, const TArray<FAlignmentBlock>& Blocks);
+	[[nodiscard]]
+	bool AnyChainHasCompetingReaders(TConstArrayView<int32> Chains) const;
+	[[nodiscard]]
+	FLayerTrial SaveLayerTrial(const FComponentState& Component) const;
+	void RestoreLayerTrial(FComponentState& Component, const FLayerTrial& Saved);
+	void SortEndHopsByTrialRows(FComponentState& Component, TArray<FAlignmentBlock>& Blocks, TConstArrayView<int32> Chains);
+	void SortEndHopsByRowDistance(FDataChainState& Chain) const;
+	[[nodiscard]]
+	TArray<FAlignmentBlock> SelectAlignmentBlocks(FComponentState& Component, EBlockClaims Claims);
+	[[nodiscard]]
+	TArray<int32> AlignmentCandidateEdges(const FComponentState& Component) const;
+	[[nodiscard]]
+	bool AlignmentEdgeLess(int32 A, int32 B) const;
+	[[nodiscard]]
+	int32 AlignmentPreference(const FExecutionEdgeState& Edge) const;
+	void ClaimExecutionChains(TConstArrayView<int32> CandidateEdges, FSegmentClaims& Claims) const;
+	[[nodiscard]]
+	bool IsChainFree(const FExecutionEdgeState& Edge, const FSegmentClaims& Claims) const;
+	void ClaimChain(int32 EdgeIndex, FSegmentClaims& Claims) const;
+	void ClaimColumnEdgeHops(TConstArrayView<int32> CandidateEdges, FSegmentClaims& Claims) const;
+	void ClaimDataHops(const FComponentState& Component, EBlockClaims BlockClaims, FSegmentClaims& Claims) const;
+	[[nodiscard]]
+	EHopClaim ClaimDataHop(int32 SegmentIndex, FSegmentClaims& Claims) const;
+	[[nodiscard]]
+	TArray<FAlignmentBlock> ChainAlignmentBlocks(const FComponentState& Component, const FSegmentClaims& Claims);
+	void ScoreAlignmentBlocks(const FComponentState& Component, TArray<FAlignmentBlock>& Blocks);
+	[[nodiscard]]
+	TArray<int32> FindCyclicAlignmentBlocks(const FComponentState& Component, const TArray<FAlignmentBlock>& Blocks) const;
+	void SplitCyclicDataBlocks(FComponentState& Component, TArray<FAlignmentBlock>& Blocks, EBlockClaims Claims);
+	struct FComponentDataHops
+	{
+		TArray<int32> EndHops;
+		TArray<int32> LaneHops;
+	};
+	[[nodiscard]]
+	FComponentDataHops CollectComponentDataHops(const FComponentState& Component) const;
+	void ReleaseHops(TConstArrayView<int32> Hops);
+	void ReleaseHopsUntilAcyclic(
+		FComponentState& Component, TArray<FAlignmentBlock>& Blocks, EBlockClaims Claims, const FComponentDataHops& Hops
+	);
+	[[nodiscard]]
+	TArray<int32> HopsInsideCyclicBlocks(TConstArrayView<int32> Cyclic, const FComponentDataHops& Hops) const;
+	[[nodiscard]]
+	TArray<int32> UnreleasedHopsInsideBlock(TConstArrayView<int32> Hops, int32 BlockIndex) const;
+	[[nodiscard]]
+	bool IsUnreleasedHopInsideBlock(int32 SegmentIndex, int32 BlockIndex) const;
+	void OrderAlignmentBlocks(FComponentState& Component, TArray<FAlignmentBlock>& Blocks);
+	[[nodiscard]]
+	FBlockOrderGraph ChooseBlockOrderGraph(const FComponentState& Component, int32 BlockCount) const;
+	[[nodiscard]]
+	FBlockOrderGraph BuildBlockOrderGraph(
+		const FComponentState& Component, int32 BlockCount, ELayerOrderConstraints LayerOrderConstraints
+	) const;
+	void ReportContradictoryBranchOrder(const FAlignmentBlock& FirstUnordered);
+	void SortLayersByBlockOrder(FComponentState& Component, const TArray<FAlignmentBlock>& Blocks);
+	void PositionAlignmentBlocks(FComponentState& Component, TArray<FAlignmentBlock>& Blocks);
+	void PositionAlignmentBlock(const FBlockStacking& Stacking, int32 BlockIndex);
+	[[nodiscard]]
+	double AuthoredBlockBase(const FComponentState& Component, const FAlignmentBlock& Block) const;
+	void RaiseFloorForVertex(const FBlockStacking& Stacking, int32 VertexIndex, FBlockFloor& Floor) const;
+	[[nodiscard]]
+	double FloorBelowNeighbour(const FBlockStacking& Stacking, int32 VertexIndex, int32 PreviousVertex) const;
+	void RaiseFloorForBranchConstraints(const FBlockStacking& Stacking, int32 VertexIndex, FBlockFloor& Floor) const;
+	[[nodiscard]]
+	double FloorBelowBranch(const FBlockStacking& Stacking, int32 VertexIndex, int32 BeforeVertex) const;
+	[[nodiscard]]
+	double SnapBlockBase(const FAlignmentBlock& Block, double BaseY, double LaneRowSpacing) const;
+	void PlaceBlockVertices(const FAlignmentBlock& Block);
+	void PositionRankColumns(FComponentState& Component);
+	struct FCorridorWalk
+	{
+		TSet<int32> Visiting;
+		TMap<int32, double> Cache;
+	};
+	[[nodiscard]]
+	double MeasurePureInputCorridor(int32 NodeIndex, FCorridorWalk& Walk, bool& bHitCycle) const;
+	void PlacePureWave(FComponentState& Component, TArray<int32>& RemainingPureNodes);
+	[[nodiscard]]
+	TOptional<FPureWaveCandidate> PureWaveCandidate(int32 NodeIndex) const;
+	[[nodiscard]]
+	FPureWaveCandidate PlacedReadersOf(int32 NodeIndex) const;
+	[[nodiscard]]
+	bool IsPreferredPrimaryTarget(const FPureWaveCandidate& Candidate, int32 Target, int32 PortOrder) const;
+	[[nodiscard]]
+	EProviderSide PureProviderSide(const FNodeState& Provider, const FNodeState& PrimaryTarget, int32 TargetPortOrder) const;
+	[[nodiscard]]
+	bool UsesAuthoredPositions(const FNodeState& A, const FNodeState& B) const;
+	[[nodiscard]]
+	bool PureWaveCandidateLess(const FPureWaveCandidate& A, const FPureWaveCandidate& B) const;
+	[[nodiscard]]
+	bool PrimaryTargetLess(int32 A, int32 B) const;
+	[[nodiscard]]
+	FProviderTieKey ProviderTieKeyOf(int32 NodeIndex) const;
+	[[nodiscard]]
+	TMap<int64, double> ProviderColumnWidths(const TArray<FPureWaveCandidate>& Candidates) const;
+	[[nodiscard]]
+	double PureVerticalClearance() const;
+	[[nodiscard]]
+	TArray<FRect> PlacedNodeObstacles(const FComponentState& Component) const;
+	void PlaceDataOnlyAnchors(FComponentState& Component, TArray<int32>& RemainingPureNodes);
+	struct FAnchorStack
+	{
+		TArray<FRect> Obstacles;
+		double VerticalClearance = 0.0;
+		double DesiredY = 0.0;
+	};
+	[[nodiscard]]
+	bool HasRemainingDataTarget(int32 NodeIndex, const TArray<int32>& RemainingPureNodes) const;
+	[[nodiscard]]
+	TArray<int32> DataOnlySinks(const TArray<int32>& RemainingPureNodes);
+	[[nodiscard]]
+	FRect AnchorFootprint(const FNodeState& Node) const;
+	void PlaceDataOnlySinks(const FComponentState& Component, TConstArrayView<int32> Sinks);
+	void PlaceDataOnlySink(const FComponentState& Component, FNodeState& Node, FAnchorStack& Stack);
+	void AddDataLaneObstacles(const FComponentState& Component, TArray<FRect>& Obstacles) const;
+	void PlacePureNode(const FPureWaveCandidate& Candidate, double ProviderColumnWidth, TArray<FRect>& Obstacles);
+	[[nodiscard]]
+	double ProviderX(const FNodeState& Node, const FPureWaveCandidate& Candidate, double ProviderColumnWidth) const;
+	[[nodiscard]]
+	double UnsnappedProviderX(const FNodeState& Node, const FPureWaveCandidate& Candidate, double ProviderColumnWidth) const;
+	[[nodiscard]]
+	TOptional<double> ReaderAlignedProviderX(const FNodeState& Node, const TArray<int32>& PlacedTargets) const;
+	[[nodiscard]]
+	TOptional<double> RightOfPlacedExecutionSources(const FNodeState& Node) const;
+	[[nodiscard]]
+	double ProviderDesiredY(const FNodeState& Node, const FPureWaveCandidate& Candidate) const;
+	[[nodiscard]]
+	TArray<double> ReaderPinAlignedYs(const FNodeState& Node, const TArray<int32>& PlacedTargets) const;
 	[[nodiscard]]
 	double FindCollisionFreeY(const FNodeState& Node, double X, double DesiredY, const TArray<FRect>& Obstacles) const;
 	[[nodiscard]]
@@ -350,6 +1957,8 @@ private:
 		const FNodeState& Node, double X, double DesiredY, EProviderSide ProviderSide, const TArray<FRect>& Obstacles
 	) const;
 	[[nodiscard]]
+	TOptional<double> PlacementSnapGrid() const;
+	[[nodiscard]]
 	FVector2D LayoutStackNaturally(int32 NodeIndex);
 	[[nodiscard]]
 	bool FeedsSelfTarget(int32 Source, int32 Target) const;
@@ -357,17 +1966,16 @@ private:
 	bool StacksAbove(int32 NodeIndex) const;
 	[[nodiscard]]
 	FVector2D PackStackChildren(int32 NodeIndex, double RowWidth);
-	[[nodiscard]]
-	bool GrowsInputsLeft(int32 NodeIndex) const;
-	[[nodiscard]]
-	FVector2D PackStackChildrenLeft(int32 NodeIndex);
 	void PlaceStackChildren(int32 NodeIndex);
 	[[nodiscard]]
 	bool UsesInputStacks() const;
 	[[nodiscard]]
+	bool UsesDataVirtualChains() const;
+	[[nodiscard]]
 	double StackMicrogrid() const;
 	[[nodiscard]]
 	TArray<int32> ForwardExecutionChildren(int32 NodeIndex) const;
+	void OrderChildrenByMajoritySide(int32 NodeIndex, int32 SpineChild, TArray<int32>& Children) const;
 	[[nodiscard]]
 	int32 ResolveSliceOwner(int32 NodeIndex) const;
 	[[nodiscard]]
@@ -383,33 +1991,67 @@ private:
 	[[nodiscard]]
 	bool IsGridEnabled() const;
 	[[nodiscard]]
+	double ColumnSnapGrid() const;
+	[[nodiscard]]
 	bool IsHybridGrid() const;
 	[[nodiscard]]
 	bool IsPreserveMode() const;
 	[[nodiscard]]
-	bool UsesDocumentRule(bool bRule) const;
+	bool IsDocumentRuleEnabled(EDocumentRule Rule) const;
+	[[nodiscard]]
+	bool UsesDocumentRule(EDocumentRule Rule) const;
 	[[nodiscard]]
 	bool UsesBranchSlices() const;
 	[[nodiscard]]
 	bool AuthoredNodeLess(int32 A, int32 B) const;
 	[[nodiscard]]
 	bool AuthoredVertexLess(int32 A, int32 B) const;
-	/** Preserve: authored order. Reflow: stable key only, so authored positions never decide. */
 	[[nodiscard]]
 	bool ReadingNodeLess(int32 A, int32 B) const;
-	/** Subsection roots: lifecycle band, then Preserve authored order or Reflow entry name and key. */
 	[[nodiscard]]
 	bool RootLess(int32 A, int32 B) const;
 	void ResolveComponentRoots(FComponentState& Component);
 	[[nodiscard]]
+	TArray<int32> CollectExecutionRoots(const FComponentState& Component) const;
+	[[nodiscard]]
+	bool HasLinkedExecutionInputInComponent(int32 NodeIndex) const;
+	[[nodiscard]]
+	TMap<int32, int32> RootJoinEntryOrder(const TArray<int32>& Roots) const;
+	[[nodiscard]]
+	TMap<int32, int32> ReachableEntryPorts(int32 Root) const;
+	void VisitEntryEdges(int32 NodeIndex, FEntryPortSearch& Search) const;
+	[[nodiscard]]
+	bool ComponentRootLess(int32 A, int32 B, const TMap<int32, int32>& JoinEntryOrder) const;
+	void AssignComponentAnchor(FComponentState& Component) const;
+	[[nodiscard]]
+	int32 FirstExecutionNodeOrFirstNode(const FComponentState& Component) const;
+	[[nodiscard]]
+	bool HasExecutionParticipant(const FComponentState& Component) const;
+	[[nodiscard]]
 	bool ComponentReadingLess(const FComponentState& Left, const FComponentState& Right) const;
 	[[nodiscard]]
 	TArray<int32> OrderComponentsForReading() const;
-	/** Settings.ReadersFollowProviders applied to a reading order. */
+	[[nodiscard]]
+	TArray<int32> ReadingOrderBeforeComments() const;
+	[[nodiscard]]
+	TArray<int32> KeepCommentBandsTogether(const TArray<int32>& Order) const;
+	[[nodiscard]]
+	bool IsDetachedComponent(const FComponentState& Component) const;
+	[[nodiscard]]
+	TArray<int32> CommentGroupComponents(const FCommentGroupSnapshot& Group, const FCommentBands& Bands) const;
+	void JoinCommentGroup(const FCommentGroupSnapshot& Group, FCommentBands& Bands) const;
 	[[nodiscard]]
 	TArray<int32> OrderReadersAfterProviders(TConstArrayView<int32> Order) const;
 	[[nodiscard]]
 	TArray<int32> OrderBoundEventsAfterBinder(TConstArrayView<int32> Order) const;
+	[[nodiscard]]
+	FComponentDataLinks CollectSameBandDataLinks() const;
+	[[nodiscard]]
+	bool IsSameBandCrossComponentEdge(const FDataEdgeState& Edge) const;
+	[[nodiscard]]
+	int32 OrderBand(int32 ComponentIndex) const;
+	[[nodiscard]]
+	TArray<int32> EarliestBinders(const TArray<int32>& Ranks) const;
 	[[nodiscard]]
 	bool IsBoundEventEdge(const FDataEdgeState& Edge) const;
 	void AttachProvidersToEarliestReader(TConstArrayView<int32> NodeOrder);
@@ -430,11 +2072,10 @@ private:
 	TArray<FVertexState> Vertices;
 	TArray<FSegmentState> Segments;
 	TArray<FOrderConstraint> BranchConstraints;
-	/** Order-only constraints from BuildJoinLaneConstraints: no branch spacing is added for them. */
 	TArray<FOrderConstraint> JoinLaneConstraints;
-	/** Join nodes whose incoming wires are not kept straight (bJoinLanesTowardSpine). */
 	TSet<int32> JoinLaneHeads;
-	/** Per branching slice key: how many child slots (1..N, after the spine's slot 0) draw above the line. */
+	TArray<FDataChainState> DataChains;
+	TSet<int32> ReleasedDataHops;
 	TMap<FString, int32> AboveSliceCounts;
 	TArray<FComponentState> Components;
 	TMap<FNodeKey, int32> NodeByKey;
@@ -467,22 +2108,55 @@ void FLayoutBuilder::SanitizeSettings()
 	Settings.OrderingSweeps = FMath::Clamp(Settings.OrderingSweeps, 0, 64);
 	Settings.AdjacentSwapPasses = FMath::Clamp(Settings.AdjacentSwapPasses, 0, 32);
 	Settings.AdjacentSwapEvaluationBudget = FMath::Clamp(Settings.AdjacentSwapEvaluationBudget, 0, 100000);
-	Settings.BranchSliceGapCells = FMath::Clamp(Settings.BranchSliceGapCells, 0, 64);
+	Settings.BranchPathGapCells = FMath::Clamp(Settings.BranchPathGapCells, 0, 64);
+	Settings.EventGroupMinGapCells = FMath::Clamp(Settings.EventGroupMinGapCells, 0, 64);
 	Settings.CommentPadding = FMath::Clamp(Settings.CommentPadding, 0.0, 4096.0);
+	Settings.DataLaneRowSpacing = NonNegativeFinite(Settings.DataLaneRowSpacing);
 }
 
 bool FLayoutBuilder::IsGridEnabled() const { return Settings.GridPolicy != EGridPolicy::None; }
+
+double FLayoutBuilder::ColumnSnapGrid() const { return IsGridEnabled() ? LayoutCell() : 0.0; }
 
 bool FLayoutBuilder::IsHybridGrid() const { return Settings.GridPolicy == EGridPolicy::HybridExecution; }
 
 bool FLayoutBuilder::IsPreserveMode() const
 { return Settings.LayoutMode == ELayoutMode::PreserveAuthored && bHasAuthoredLayout; }
 
-bool FLayoutBuilder::UsesDocumentRule(const bool bRule) const { return bRule && !IsPreserveMode(); }
+bool FLayoutBuilder::IsDocumentRuleEnabled(const EDocumentRule Rule) const
+{
+	switch (Rule)
+	{
+		case EDocumentRule::BranchSlices:
+			return Settings.BranchPathGapCells > 0;
+		case EDocumentRule::StackInputsFromConsumerTop:
+			return Settings.bStackInputsBelowReader;
+		case EDocumentRule::DataVirtualChains:
+			return Settings.bDataVirtualChains;
+		case EDocumentRule::OrderSubsectionsByLifecycle:
+			return Settings.bOrderSubsectionsByLifecycle;
+		case EDocumentRule::RankLoopBodies:
+			return Settings.bRankLoopBodies;
+		case EDocumentRule::ColumnEdgeRouteWaypoints:
+			return Settings.bColumnEdgeRouteWaypoints;
+		case EDocumentRule::SharedInputsAtFork:
+			return Settings.bSharedInputsAtFork;
+		case EDocumentRule::UnwiredNodesShareRow:
+			return Settings.bUnwiredNodesShareRow;
+		case EDocumentRule::ShiftSubsectionsForDataFlow:
+			return Settings.bEventGroupDataFlowShiftsRight;
+	}
+	return false;
+}
 
-bool FLayoutBuilder::UsesBranchSlices() const { return UsesDocumentRule(Settings.BranchSliceGapCells > 0); }
+bool FLayoutBuilder::UsesDocumentRule(const EDocumentRule Rule) const
+{ return IsDocumentRuleEnabled(Rule) && !IsPreserveMode(); }
 
-bool FLayoutBuilder::UsesInputStacks() const { return UsesDocumentRule(Settings.bStackInputsFromConsumerTop); }
+bool FLayoutBuilder::UsesBranchSlices() const { return UsesDocumentRule(EDocumentRule::BranchSlices); }
+
+bool FLayoutBuilder::UsesInputStacks() const { return UsesDocumentRule(EDocumentRule::StackInputsFromConsumerTop); }
+
+bool FLayoutBuilder::UsesDataVirtualChains() const { return UsesDocumentRule(EDocumentRule::DataVirtualChains); }
 
 double FLayoutBuilder::StackMicrogrid() const { return FMath::Max(1.0, Settings.GridSize.X); }
 
@@ -494,40 +2168,16 @@ double FLayoutBuilder::GridY() const { return IsGridEnabled() ? Settings.GridSiz
 
 bool FLayoutBuilder::AuthoredNodeLess(const int32 A, const int32 B) const
 {
-	const FNodeSnapshot& Left = Nodes[A].Snapshot;
-	const FNodeSnapshot& Right = Nodes[B].Snapshot;
-	if (Left.bHasOriginalPosition != Right.bHasOriginalPosition) { return Left.bHasOriginalPosition; }
-	if (Left.bHasOriginalPosition)
-	{
-		if (Left.OriginalPosition.Y != Right.OriginalPosition.Y)
-		{
-			return Left.OriginalPosition.Y < Right.OriginalPosition.Y;
-		}
-		if (Left.OriginalPosition.X != Right.OriginalPosition.X)
-		{
-			return Left.OriginalPosition.X < Right.OriginalPosition.X;
-		}
-	}
-	return StableLess(Left.Key.Value, Right.Key.Value);
+	return AuthoredPlacementLess(
+		Nodes[A].Snapshot, Nodes[B].Snapshot, [](const FNodeSnapshot& Node) -> const FString& { return Node.Key.Value; }
+	);
 }
 
 bool FLayoutBuilder::AuthoredVertexLess(const int32 A, const int32 B) const
 {
-	const FVertexState& Left = Vertices[A];
-	const FVertexState& Right = Vertices[B];
-	if (Left.bHasOriginalPosition != Right.bHasOriginalPosition) { return Left.bHasOriginalPosition; }
-	if (Left.bHasOriginalPosition)
-	{
-		if (Left.OriginalPosition.Y != Right.OriginalPosition.Y)
-		{
-			return Left.OriginalPosition.Y < Right.OriginalPosition.Y;
-		}
-		if (Left.OriginalPosition.X != Right.OriginalPosition.X)
-		{
-			return Left.OriginalPosition.X < Right.OriginalPosition.X;
-		}
-	}
-	return StableLess(Left.StableKey, Right.StableKey);
+	return AuthoredPlacementLess(
+		Vertices[A], Vertices[B], [](const FVertexState& Vertex) -> const FString& { return Vertex.StableKey; }
+	);
 }
 
 bool FLayoutBuilder::ReadingNodeLess(const int32 A, const int32 B) const
@@ -540,119 +2190,156 @@ bool FLayoutBuilder::RootLess(const int32 A, const int32 B) const
 {
 	const FNodeSnapshot& Left = Nodes[A].Snapshot;
 	const FNodeSnapshot& Right = Nodes[B].Snapshot;
-	if (UsesDocumentRule(Settings.bOrderSubsectionsByLifecycle) && Left.SubsectionPriority != Right.SubsectionPriority)
+	if (UsesDocumentRule(EDocumentRule::OrderSubsectionsByLifecycle) && Left.SubsectionPriority != Right.SubsectionPriority)
 	{
 		return Left.SubsectionPriority < Right.SubsectionPriority;
 	}
-	if (IsPreserveMode()) { return AuthoredNodeLess(A, B); }
+	if (IsPreserveMode() || Settings.bAuthoredRootOrder) { return AuthoredNodeLess(A, B); }
 	const int32 NameOrder = Left.EntryName.Compare(Right.EntryName, ESearchCase::IgnoreCase);
 	if (NameOrder != 0) { return NameOrder < 0; }
 	return StableLess(Left.Key.Value, Right.Key.Value);
 }
 
+[[nodiscard]]
+TMap<int32, TSet<int32>> EntryPortsByNode(const TArray<TMap<int32, int32>>& EntryPortsPerRoot)
+{
+	TMap<int32, TSet<int32>> PortsByNode;
+	for (const TMap<int32, int32>& EntryPorts : EntryPortsPerRoot)
+	{
+		for (const TPair<int32, int32>& Port : EntryPorts)
+		{
+			PortsByNode.FindOrAdd(Port.Key).Add(Port.Value);
+		}
+	}
+	return PortsByNode;
+}
+
+[[nodiscard]]
+int32 LowestJoinEntryPort(const TMap<int32, int32>& EntryPorts, const TMap<int32, TSet<int32>>& PortsByNode)
+{
+	int32 Order = MAX_int32;
+	for (const TPair<int32, int32>& Port : EntryPorts)
+	{
+		const bool bEnteredThroughSeveralPorts = PortsByNode.FindChecked(Port.Key).Num() > 1;
+		if (bEnteredThroughSeveralPorts) { Order = FMath::Min(Order, Port.Value); }
+	}
+	return Order;
+}
+
 void FLayoutBuilder::ResolveComponentRoots(FComponentState& Component)
+{
+	TArray<int32> Roots = CollectExecutionRoots(Component);
+	const bool bOrderByJoinEntry = !IsPreserveMode() && Roots.Num() > 1;
+	const TMap<int32, int32> JoinEntryOrder = bOrderByJoinEntry ? RootJoinEntryOrder(Roots) : TMap<int32, int32>();
+	Roots.Sort([this, &JoinEntryOrder](const int32 A, const int32 B) { return ComponentRootLess(A, B, JoinEntryOrder); });
+	Component.Roots = Roots;
+	AssignComponentAnchor(Component);
+}
+
+TArray<int32> FLayoutBuilder::CollectExecutionRoots(const FComponentState& Component) const
 {
 	TArray<int32> Roots;
 	for (const int32 NodeIndex : Component.Nodes)
 	{
-		if (!IsExecutionParticipant(Nodes[NodeIndex])) { continue; }
-		bool bHasComponentInput = false;
-		for (const int32 EdgeIndex : Nodes[NodeIndex].ExecutionIn)
-		{
-			bHasComponentInput |= Nodes[ExecutionEdges[EdgeIndex].SourceNode].Component == Nodes[NodeIndex].Component;
-		}
-		if (!bHasComponentInput) { Roots.Add(NodeIndex); }
+		const bool bExecutionRoot = IsExecutionParticipant(Nodes[NodeIndex])
+								 && !HasLinkedExecutionInputInComponent(NodeIndex);
+		if (bExecutionRoot) { Roots.Add(NodeIndex); }
 	}
-	// Reflow: where the paths of several roots meet, the root entering the shared node through the
-	// earlier input pin reads first, so the join keeps that wire straight. Authored order is never
-	// consulted, and ordering between subsections (RootLess on anchors) does not use this.
-	TMap<int32, int32> JoinEntryOrder;
-	if (!IsPreserveMode() && Roots.Num() > 1)
-	{
-		TArray<TMap<int32, int32>> EntryPorts;
-		EntryPorts.SetNum(Roots.Num());
-		for (int32 RootIndex = 0; RootIndex < Roots.Num(); ++RootIndex)
-		{
-			TMap<int32, int32>& Entry = EntryPorts[RootIndex];
-			TArray<int32> Queue{ Roots[RootIndex] };
-			TSet<int32> Reached{ Roots[RootIndex] };
-			for (int32 Head = 0; Head < Queue.Num(); ++Head)
-			{
-				for (const int32 EdgeIndex : Nodes[Queue[Head]].ExecutionOut)
-				{
-					const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
-					if (Nodes[Edge.TargetNode].Component != Nodes[Queue[Head]].Component) { continue; }
-					const int32 PortOrder = GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.SemanticOrder;
-					int32& Best = Entry.FindOrAdd(Edge.TargetNode, MAX_int32);
-					Best = FMath::Min(Best, PortOrder);
-					if (!Reached.Contains(Edge.TargetNode))
-					{
-						Reached.Add(Edge.TargetNode);
-						Queue.Add(Edge.TargetNode);
-					}
-				}
-			}
-		}
-		// Only a shared node entered through different pins says which path is primary.
-		TMap<int32, TSet<int32>> PortsByNode;
-		for (const TMap<int32, int32>& Entry : EntryPorts)
-		{
-			for (const TPair<int32, int32>& Port : Entry)
-			{
-				PortsByNode.FindOrAdd(Port.Key).Add(Port.Value);
-			}
-		}
-		for (int32 RootIndex = 0; RootIndex < Roots.Num(); ++RootIndex)
-		{
-			int32 Order = MAX_int32;
-			for (const TPair<int32, int32>& Entry : EntryPorts[RootIndex])
-			{
-				if (PortsByNode.FindChecked(Entry.Key).Num() > 1) { Order = FMath::Min(Order, Entry.Value); }
-			}
-			JoinEntryOrder.Add(Roots[RootIndex], Order);
-		}
-	}
-	Roots.Sort(
-		[this, &JoinEntryOrder](const int32 A, const int32 B)
-		{
-			const FNodeSnapshot& Left = Nodes[A].Snapshot;
-			const FNodeSnapshot& Right = Nodes[B].Snapshot;
-			if (UsesDocumentRule(Settings.bOrderSubsectionsByLifecycle)
-				&& Left.SubsectionPriority != Right.SubsectionPriority)
-			{
-				return Left.SubsectionPriority < Right.SubsectionPriority;
-			}
-			const int32 LeftJoin = JoinEntryOrder.FindRef(A);
-			const int32 RightJoin = JoinEntryOrder.FindRef(B);
-			if (LeftJoin != RightJoin) { return LeftJoin < RightJoin; }
-			return RootLess(A, B);
-		}
+	return Roots;
+}
+
+bool FLayoutBuilder::HasLinkedExecutionInputInComponent(const int32 NodeIndex) const
+{
+	const FNodeState& Node = Nodes[NodeIndex];
+	return Node.ExecutionIn.ContainsByPredicate(
+		[this, &Node](const int32 EdgeIndex)
+		{ return Nodes[ExecutionEdges[EdgeIndex].SourceNode].Component == Node.Component; }
 	);
-	Component.Roots = Roots;
-	if (!Roots.IsEmpty())
+}
+
+TMap<int32, int32> FLayoutBuilder::RootJoinEntryOrder(const TArray<int32>& Roots) const
+{
+	TArray<TMap<int32, int32>> EntryPortsPerRoot;
+	EntryPortsPerRoot.Reserve(Roots.Num());
+	for (const int32 Root : Roots)
 	{
-		Component.AnchorNode = Roots[0];
-		Component.LifecyclePriority = Nodes[Roots[0]].Snapshot.SubsectionPriority;
+		EntryPortsPerRoot.Add(ReachableEntryPorts(Root));
+	}
+	const TMap<int32, TSet<int32>> PortsByNode = EntryPortsByNode(EntryPortsPerRoot);
+	TMap<int32, int32> JoinEntryOrder;
+	for (int32 RootIndex = 0; RootIndex < Roots.Num(); ++RootIndex)
+	{
+		JoinEntryOrder.Add(Roots[RootIndex], LowestJoinEntryPort(EntryPortsPerRoot[RootIndex], PortsByNode));
+	}
+	return JoinEntryOrder;
+}
+
+TMap<int32, int32> FLayoutBuilder::ReachableEntryPorts(const int32 Root) const
+{
+	FEntryPortSearch Search;
+	Search.Queue.Add(Root);
+	Search.Reached.Add(Root);
+	for (int32 Head = 0; Head < Search.Queue.Num(); ++Head)
+	{
+		VisitEntryEdges(Search.Queue[Head], Search);
+	}
+	return MoveTemp(Search.LowestPortByNode);
+}
+
+void FLayoutBuilder::VisitEntryEdges(const int32 NodeIndex, FEntryPortSearch& Search) const
+{
+	for (const int32 EdgeIndex : Nodes[NodeIndex].ExecutionOut)
+	{
+		const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
+		if (Nodes[Edge.TargetNode].Component != Nodes[NodeIndex].Component) { continue; }
+		int32& Lowest = Search.LowestPortByNode.FindOrAdd(Edge.TargetNode, MAX_int32);
+		Lowest = FMath::Min(Lowest, GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.SemanticOrder);
+		if (Search.Reached.Contains(Edge.TargetNode)) { continue; }
+		Search.Reached.Add(Edge.TargetNode);
+		Search.Queue.Add(Edge.TargetNode);
+	}
+}
+
+bool FLayoutBuilder::ComponentRootLess(const int32 A, const int32 B, const TMap<int32, int32>& JoinEntryOrder) const
+{
+	const FNodeSnapshot& Left = Nodes[A].Snapshot;
+	const FNodeSnapshot& Right = Nodes[B].Snapshot;
+	if (UsesDocumentRule(EDocumentRule::OrderSubsectionsByLifecycle) && Left.SubsectionPriority != Right.SubsectionPriority)
+	{
+		return Left.SubsectionPriority < Right.SubsectionPriority;
+	}
+	const int32 LeftJoin = JoinEntryOrder.FindRef(A);
+	const int32 RightJoin = JoinEntryOrder.FindRef(B);
+	if (LeftJoin != RightJoin) { return LeftJoin < RightJoin; }
+	return RootLess(A, B);
+}
+
+void FLayoutBuilder::AssignComponentAnchor(FComponentState& Component) const
+{
+	if (Component.Roots.IsEmpty())
+	{
+		Component.AnchorNode = FirstExecutionNodeOrFirstNode(Component);
 		return;
 	}
-	Component.AnchorNode = Component.Nodes[0];
-	for (const int32 NodeIndex : Component.Nodes)
-	{
-		if (IsExecutionParticipant(Nodes[NodeIndex]))
-		{
-			Component.AnchorNode = NodeIndex;
-			break;
-		}
-	}
+	Component.AnchorNode = Component.Roots[0];
+	Component.LifecyclePriority = Nodes[Component.Roots[0]].Snapshot.SubsectionPriority;
+}
+
+int32 FLayoutBuilder::FirstExecutionNodeOrFirstNode(const FComponentState& Component) const
+{
+	const int32* Found = Component.Nodes.FindByPredicate([this](const int32 NodeIndex)
+														 { return IsExecutionParticipant(Nodes[NodeIndex]); });
+	return Found != nullptr ? *Found : Component.Nodes[0];
+}
+
+bool FLayoutBuilder::HasExecutionParticipant(const FComponentState& Component) const
+{
+	return Component.Nodes.ContainsByPredicate([this](const int32 NodeIndex)
+											   { return IsExecutionParticipant(Nodes[NodeIndex]); });
 }
 
 bool FLayoutBuilder::ComponentReadingLess(const FComponentState& Left, const FComponentState& Right) const
 {
-	const auto HasExecutionParticipant = [this](const FComponentState& Component)
-	{
-		return Component.Nodes.ContainsByPredicate([this](const int32 NodeIndex)
-												   { return IsExecutionParticipant(Nodes[NodeIndex]); });
-	};
 	const bool bLeftHasExecution = HasExecutionParticipant(Left);
 	const bool bRightHasExecution = HasExecutionParticipant(Right);
 	if (bLeftHasExecution != bRightHasExecution) { return bLeftHasExecution; }
@@ -669,198 +2356,259 @@ bool FLayoutBuilder::ComponentReadingLess(const FComponentState& Left, const FCo
 
 TArray<int32> FLayoutBuilder::OrderComponentsForReading() const
 {
+	const TArray<int32> Order = ReadingOrderBeforeComments();
+	if (IsPreserveMode() || Snapshot.CommentGroups.IsEmpty()) { return Order; }
+	return KeepCommentBandsTogether(Order);
+}
+
+TArray<int32> FLayoutBuilder::ReadingOrderBeforeComments() const
+{
 	TArray<int32> Order;
 	for (int32 ComponentIndex = 0; ComponentIndex < Components.Num(); ++ComponentIndex)
 	{
 		Order.Add(ComponentIndex);
 	}
 	Order.Sort([this](const int32 A, const int32 B) { return ComponentReadingLess(Components[A], Components[B]); });
-	if (!IsPreserveMode() && Settings.ReadersFollowProviders > 0) { Order = OrderReadersAfterProviders(Order); }
+	if (!IsPreserveMode() && Settings.OrderGroupsByDataFlow != EOrderGroupsByDataFlow::Off)
+	{
+		Order = OrderReadersAfterProviders(Order);
+	}
 	if (!IsPreserveMode() && Settings.bBoundEventsFollowBinder) { Order = OrderBoundEventsAfterBinder(Order); }
-	if (IsPreserveMode() || Snapshot.CommentGroups.IsEmpty()) { return Order; }
+	return Order;
+}
 
-	// Subsections that share a comment read consecutively, at the place of the earliest one. Lifecycle
-	// bands still come first: only subsections of one band are grouped. A data-only island that shares
-	// a comment follows the earliest execution subsection of that comment.
-	TArray<int32> Position;
-	Position.SetNum(Components.Num());
-	for (int32 Rank = 0; Rank < Order.Num(); ++Rank)
-	{
-		Position[Order[Rank]] = Rank;
-	}
-	TArray<int32> Parent;
-	Parent.SetNum(Components.Num());
-	for (int32 ComponentIndex = 0; ComponentIndex < Components.Num(); ++ComponentIndex)
-	{
-		Parent[ComponentIndex] = ComponentIndex;
-	}
-	const auto Find = [&Parent](int32 ComponentIndex)
-	{
-		while (Parent[ComponentIndex] != ComponentIndex)
-		{
-			Parent[ComponentIndex] = Parent[Parent[ComponentIndex]];
-			ComponentIndex = Parent[ComponentIndex];
-		}
-		return ComponentIndex;
-	};
-	const auto Union = [&Find, &Parent, &Position](const int32 A, const int32 B)
-	{
-		const int32 RootA = Find(A);
-		const int32 RootB = Find(B);
-		if (RootA == RootB) { return; }
-		if (Position[RootA] < Position[RootB]) { Parent[RootB] = RootA; }
-		else
-		{
-			Parent[RootA] = RootB;
-		}
-	};
-	const auto HasExecution = [this](const FComponentState& Component)
-	{
-		return Component.Nodes.ContainsByPredicate([this](const int32 NodeIndex)
-												   { return IsExecutionParticipant(Nodes[NodeIndex]); });
-	};
-	// A subsection whose every root has an execution input is unreachable code, not an entry point, so
-	// it has no lifecycle band of its own and follows its comment like a data-only island.
-	const auto IsDetached = [this](const FComponentState& Component)
-	{
-		if (Component.Roots.IsEmpty()) { return false; }
-		for (const int32 Root : Component.Roots)
-		{
-			const bool bHasExecutionInput = Nodes[Root].Ports.ContainsByPredicate(
-				[](const FPortState& Port)
-				{
-					return Port.Snapshot.Kind == EPortKind::Execution && Port.Snapshot.Direction == EPortDirection::Input;
-				}
-			);
-			if (!bHasExecutionInput) { return false; }
-		}
-		return true;
-	};
-	// A follower joins one execution group at most, so two comments cannot merge two bands.
-	TSet<int32> JoinedDataOnly;
+TArray<int32> FLayoutBuilder::KeepCommentBandsTogether(const TArray<int32>& Order) const
+{
+	FCommentBands Bands(Order, Components.Num());
 	for (const FCommentGroupSnapshot& Group : Snapshot.CommentGroups)
 	{
-		TArray<int32> Grouped;
-		for (const FNodeKey& Member : Group.Members)
+		JoinCommentGroup(Group, Bands);
+	}
+	return Bands.Emit(Order);
+}
+
+bool FLayoutBuilder::IsDetachedComponent(const FComponentState& Component) const
+{
+	if (Component.Roots.IsEmpty()) { return false; }
+	return Algo::AllOf(Component.Roots, [this](const int32 Root) { return HasExecutionInput(Root); });
+}
+
+TArray<int32> FLayoutBuilder::CommentGroupComponents(const FCommentGroupSnapshot& Group, const FCommentBands& Bands) const
+{
+	TArray<int32> Grouped;
+	for (const FNodeKey& Member : Group.Members)
+	{
+		const int32* NodeIndex = NodeByKey.Find(Member);
+		if (NodeIndex != nullptr && Nodes[*NodeIndex].Component != INDEX_NONE)
 		{
-			const int32* NodeIndex = NodeByKey.Find(Member);
-			if (NodeIndex != nullptr && Nodes[*NodeIndex].Component != INDEX_NONE)
-			{
-				Grouped.AddUnique(Nodes[*NodeIndex].Component);
-			}
+			Grouped.AddUnique(Nodes[*NodeIndex].Component);
 		}
-		Grouped.Sort([&Position](const int32 A, const int32 B) { return Position[A] < Position[B]; });
-		int32 FirstExecution = INDEX_NONE;
-		TMap<int32, int32> FirstInBand;
-		TArray<int32> DataOnly;
-		for (const int32 ComponentIndex : Grouped)
+	}
+	return Bands.SortedByPosition(MoveTemp(Grouped));
+}
+
+void FLayoutBuilder::JoinCommentGroup(const FCommentGroupSnapshot& Group, FCommentBands& Bands) const
+{
+	int32 FirstExecution = INDEX_NONE;
+	TMap<int32, int32> FirstInBand;
+	TArray<int32> DataOnly;
+	for (const int32 ComponentIndex : CommentGroupComponents(Group, Bands))
+	{
+		const FComponentState& Component = Components[ComponentIndex];
+		if (!HasExecutionParticipant(Component) || IsDetachedComponent(Component))
 		{
-			const FComponentState& Component = Components[ComponentIndex];
-			if (!HasExecution(Component) || IsDetached(Component))
-			{
-				DataOnly.Add(ComponentIndex);
-				continue;
-			}
-			if (FirstExecution == INDEX_NONE) { FirstExecution = ComponentIndex; }
-			const int32 Band = Settings.bOrderSubsectionsByLifecycle ? Component.LifecyclePriority : 0;
-			if (const int32* First = FirstInBand.Find(Band)) { Union(*First, ComponentIndex); }
-			else
-			{
-				FirstInBand.Add(Band, ComponentIndex);
-			}
+			DataOnly.Add(ComponentIndex);
+			continue;
 		}
-		if (FirstExecution == INDEX_NONE) { continue; }
-		for (const int32 ComponentIndex : DataOnly)
+		if (FirstExecution == INDEX_NONE) { FirstExecution = ComponentIndex; }
+		const int32 Band = Settings.bOrderSubsectionsByLifecycle ? Component.LifecyclePriority : 0;
+		if (const int32* First = FirstInBand.Find(Band)) { Bands.Join(*First, ComponentIndex); }
+		else
 		{
-			if (JoinedDataOnly.Contains(ComponentIndex)) { continue; }
-			JoinedDataOnly.Add(ComponentIndex);
-			Union(FirstExecution, ComponentIndex);
+			FirstInBand.Add(Band, ComponentIndex);
+		}
+	}
+	if (FirstExecution == INDEX_NONE) { return; }
+	for (const int32 ComponentIndex : DataOnly)
+	{
+		Bands.JoinDataOnly(FirstExecution, ComponentIndex);
+	}
+}
+
+namespace
+{
+[[nodiscard]]
+FComponentLinks EmptyLinks(const int32 Count)
+{
+	FComponentLinks Links;
+	Links.SetNum(Count);
+	return Links;
+}
+
+[[nodiscard]]
+TArray<int32> RanksInOrder(const TConstArrayView<int32> Order, const int32 Count)
+{
+	TArray<int32> Ranks;
+	Ranks.Init(MAX_int32, Count);
+	for (int32 Rank = 0; Rank < Order.Num(); ++Rank)
+	{
+		Ranks[Order[Rank]] = Rank;
+	}
+	return Ranks;
+}
+
+void SortLinksByRank(FComponentLinks& Links, const TArray<int32>& Ranks)
+{
+	for (TArray<int32>& Linked : Links)
+	{
+		Linked.Sort([&Ranks](const int32 A, const int32 B) { return Ranks[A] < Ranks[B]; });
+	}
+}
+
+class FLinkedComponentEmitter
+{
+public:
+	FLinkedComponentEmitter(const FComponentLinks& InBefore, const FComponentLinks& InAfter, const int32 Count)
+		: Before(InBefore)
+		, After(InAfter)
+		, Visited(false, Count)
+	{ Reordered.Reserve(Count); }
+
+	void Emit(const int32 ComponentIndex)
+	{
+		if (Visited[ComponentIndex]) { return; }
+		Visited[ComponentIndex] = true;
+		for (const int32 Linked : Before[ComponentIndex])
+		{
+			Emit(Linked);
+		}
+		Reordered.Add(ComponentIndex);
+		for (const int32 Linked : After[ComponentIndex])
+		{
+			Emit(Linked);
 		}
 	}
 
-	// A group is read where its first leading subsection would be; its followers come after it.
-	TMap<int32, TArray<int32>> LeadersByRoot;
-	TMap<int32, TArray<int32>> FollowersByRoot;
+	[[nodiscard]]
+	TArray<int32> TakeOrder()
+	{ return MoveTemp(Reordered); }
+
+private:
+	const FComponentLinks& Before;
+	const FComponentLinks& After;
+	TBitArray<> Visited;
+	TArray<int32> Reordered;
+};
+
+enum class EComponentReady : uint8
+{
+	Ready,
+	Waiting,
+};
+
+class FProviderFirstOrder
+{
+public:
+	FProviderFirstOrder(const FComponentLinks& InProviders, const int32 Count)
+		: Providers(InProviders)
+		, ProviderReaches(GroupReachability(InProviders))
+		, Placed(false, Count)
+	{
+	}
+
+	[[nodiscard]]
+	TArray<int32> Repair(TArray<int32> Pending)
+	{
+		const auto IsReady = [this](const int32 Component) { return Readiness(Component) == EComponentReady::Ready; };
+		TArray<int32> Repaired;
+		Repaired.Reserve(Pending.Num());
+		while (!Pending.IsEmpty())
+		{
+			const int32 ReadyAt = Pending.IndexOfByPredicate(IsReady);
+			const int32 Pick = ReadyAt == INDEX_NONE ? 0 : ReadyAt;
+			Placed[Pending[Pick]] = true;
+			Repaired.Add(Pending[Pick]);
+			Pending.RemoveAt(Pick);
+		}
+		return Repaired;
+	}
+
+private:
+	[[nodiscard]]
+	EComponentReady Readiness(const int32 Component) const
+	{
+		for (const int32 Provider : Providers[Component])
+		{
+			const bool bOnCycle = ProviderReaches[Provider][Component];
+			if (!bOnCycle && !Placed[Provider]) { return EComponentReady::Waiting; }
+		}
+		return EComponentReady::Ready;
+	}
+
+	const FComponentLinks& Providers;
+	const TArray<TBitArray<>> ProviderReaches;
+	TBitArray<> Placed;
+};
+
+[[nodiscard]]
+FComponentLinks GroupByBinder(const TConstArrayView<int32> Order, const TArray<int32>& Binder)
+{
+	FComponentLinks Bound = EmptyLinks(Binder.Num());
 	for (const int32 ComponentIndex : Order)
 	{
-		const int32 Root = Find(ComponentIndex);
-		(JoinedDataOnly.Contains(ComponentIndex) ? FollowersByRoot : LeadersByRoot).FindOrAdd(Root).Add(ComponentIndex);
+		if (Binder[ComponentIndex] != INDEX_NONE) { Bound[Binder[ComponentIndex]].Add(ComponentIndex); }
 	}
-	TArray<int32> Grouped;
-	Grouped.Reserve(Order.Num());
-	TSet<int32> EmittedRoots;
-	for (const int32 ComponentIndex : Order)
-	{
-		const int32 Root = Find(ComponentIndex);
-		if (EmittedRoots.Contains(Root) || JoinedDataOnly.Contains(ComponentIndex)) { continue; }
-		EmittedRoots.Add(Root);
-		Grouped.Append(LeadersByRoot.FindChecked(Root));
-		if (const TArray<int32>* Followers = FollowersByRoot.Find(Root)) { Grouped.Append(*Followers); }
-	}
-	return Grouped;
+	return Bound;
 }
+} // namespace
 
 TArray<int32> FLayoutBuilder::OrderReadersAfterProviders(const TConstArrayView<int32> Order) const
 {
 	const int32 Count = Components.Num();
-	TArray<int32> Position;
-	Position.Init(MAX_int32, Count);
-	for (int32 Rank = 0; Rank < Order.Num(); ++Rank)
+	FComponentDataLinks Links = CollectSameBandDataLinks();
+	const TArray<int32> Ranks = RanksInOrder(Order, Count);
+	SortLinksByRank(Links.Providers, Ranks);
+	if (Settings.OrderGroupsByDataFlow == EOrderGroupsByDataFlow::ReadersFollowProvider)
 	{
-		Position[Order[Rank]] = Rank;
+		SortLinksByRank(Links.Readers, Ranks);
 	}
-	const auto Band = [this](const int32 ComponentIndex)
-	{ return Settings.bOrderSubsectionsByLifecycle ? Components[ComponentIndex].LifecyclePriority : 0; };
-	TArray<TArray<int32>> Providers;
-	TArray<TArray<int32>> Readers;
-	Providers.SetNum(Count);
-	Readers.SetNum(Count);
-	for (const FDataEdgeState& Edge : DataEdges)
+	else
 	{
-		const FNodeState& Source = Nodes[Edge.SourceNode];
-		const FNodeState& Target = Nodes[Edge.TargetNode];
-		// Exec nodes only: their subsections are fixed before inputs join one, so the order read for
-		// input ownership and the final order agree.
-		if (!IsExecutionParticipant(Source) || !IsExecutionParticipant(Target)
-			|| !Components.IsValidIndex(Source.Component) || !Components.IsValidIndex(Target.Component)
-			|| Source.Component == Target.Component || Band(Source.Component) != Band(Target.Component))
-		{
-			continue;
-		}
-		Providers[Target.Component].AddUnique(Source.Component);
-		Readers[Source.Component].AddUnique(Target.Component);
+		Links.Readers = EmptyLinks(Count);
 	}
-	const auto ByPosition = [&Position](const int32 A, const int32 B) { return Position[A] < Position[B]; };
-	for (int32 ComponentIndex = 0; ComponentIndex < Count; ++ComponentIndex)
-	{
-		Providers[ComponentIndex].Sort(ByPosition);
-		Readers[ComponentIndex].Sort(ByPosition);
-	}
-	TArray<int32> Reordered;
-	Reordered.Reserve(Order.Num());
-	TBitArray<> Visited(false, Count);
-	TFunction<void(int32)> Emit;
-	Emit = [&](const int32 ComponentIndex)
-	{
-		if (Visited[ComponentIndex]) { return; }
-		Visited[ComponentIndex] = true;
-		for (const int32 Provider : Providers[ComponentIndex])
-		{
-			Emit(Provider);
-		}
-		Reordered.Add(ComponentIndex);
-		if (Settings.ReadersFollowProviders < 2) { return; }
-		for (const int32 Reader : Readers[ComponentIndex])
-		{
-			Emit(Reader);
-		}
-	};
+	FLinkedComponentEmitter Emitter(Links.Providers, Links.Readers, Count);
 	for (const int32 ComponentIndex : Order)
 	{
-		Emit(ComponentIndex);
+		Emitter.Emit(ComponentIndex);
 	}
-	return Reordered;
+	return FProviderFirstOrder(Links.Providers, Count).Repair(Emitter.TakeOrder());
 }
+
+FComponentDataLinks FLayoutBuilder::CollectSameBandDataLinks() const
+{
+	FComponentDataLinks Links{ EmptyLinks(Components.Num()), EmptyLinks(Components.Num()) };
+	for (const FDataEdgeState& Edge : DataEdges)
+	{
+		if (!IsSameBandCrossComponentEdge(Edge)) { continue; }
+		const int32 SourceComponent = Nodes[Edge.SourceNode].Component;
+		const int32 TargetComponent = Nodes[Edge.TargetNode].Component;
+		Links.Providers[TargetComponent].AddUnique(SourceComponent);
+		Links.Readers[SourceComponent].AddUnique(TargetComponent);
+	}
+	return Links;
+}
+
+bool FLayoutBuilder::IsSameBandCrossComponentEdge(const FDataEdgeState& Edge) const
+{
+	const FNodeState& Source = Nodes[Edge.SourceNode];
+	const FNodeState& Target = Nodes[Edge.TargetNode];
+	return IsExecutionParticipant(Source) && IsExecutionParticipant(Target) && Components.IsValidIndex(Source.Component)
+		&& Components.IsValidIndex(Target.Component) && Source.Component != Target.Component
+		&& OrderBand(Source.Component) == OrderBand(Target.Component);
+}
+
+int32 FLayoutBuilder::OrderBand(const int32 ComponentIndex) const
+{ return Settings.bOrderSubsectionsByLifecycle ? Components[ComponentIndex].LifecyclePriority : 0; }
 
 bool FLayoutBuilder::IsBoundEventEdge(const FDataEdgeState& Edge) const
 {
@@ -874,59 +2622,39 @@ bool FLayoutBuilder::IsBoundEventEdge(const FDataEdgeState& Edge) const
 TArray<int32> FLayoutBuilder::OrderBoundEventsAfterBinder(const TConstArrayView<int32> Order) const
 {
 	const int32 Count = Components.Num();
-	TArray<int32> Position;
-	Position.Init(MAX_int32, Count);
-	for (int32 Rank = 0; Rank < Order.Num(); ++Rank)
-	{
-		Position[Order[Rank]] = Rank;
-	}
-	// Each bound event follows the earliest subsection that binds it.
-	TArray<int32> Binder;
-	Binder.Init(INDEX_NONE, Count);
-	for (const FDataEdgeState& Edge : DataEdges)
-	{
-		if (!IsBoundEventEdge(Edge)) { continue; }
-		int32& Current = Binder[Nodes[Edge.SourceNode].Component];
-		const int32 Candidate = Nodes[Edge.TargetNode].Component;
-		if (Current == INDEX_NONE || Position[Candidate] < Position[Current]) { Current = Candidate; }
-	}
-	TArray<TArray<int32>> Bound;
-	Bound.SetNum(Count);
+	const TArray<int32> Binder = EarliestBinders(RanksInOrder(Order, Count));
+	const FComponentLinks Bound = GroupByBinder(Order, Binder);
+	const FComponentLinks NoLinks = EmptyLinks(Count);
+	FLinkedComponentEmitter Emitter(NoLinks, Bound, Count);
 	for (const int32 ComponentIndex : Order)
 	{
-		if (Binder[ComponentIndex] != INDEX_NONE) { Bound[Binder[ComponentIndex]].Add(ComponentIndex); }
+		if (Binder[ComponentIndex] == INDEX_NONE) { Emitter.Emit(ComponentIndex); }
 	}
-	TArray<int32> Reordered;
-	Reordered.Reserve(Order.Num());
-	TBitArray<> Visited(false, Count);
-	TFunction<void(int32)> Emit;
-	Emit = [&](const int32 ComponentIndex)
+	for (const int32 ComponentIndex : Order)
 	{
-		if (Visited[ComponentIndex]) { return; }
-		Visited[ComponentIndex] = true;
-		Reordered.Add(ComponentIndex);
-		for (const int32 Event : Bound[ComponentIndex])
+		Emitter.Emit(ComponentIndex);
+	}
+	return Emitter.TakeOrder();
+}
+
+TArray<int32> FLayoutBuilder::EarliestBinders(const TArray<int32>& Ranks) const
+{
+	const TArray<TArray<int32>> Binders = BoundEventBinders();
+	TArray<int32> Earliest;
+	Earliest.Init(INDEX_NONE, Binders.Num());
+	for (int32 Event = 0; Event < Binders.Num(); ++Event)
+	{
+		for (const int32 Candidate : Binders[Event])
 		{
-			Emit(Event);
+			int32& Current = Earliest[Event];
+			if (Current == INDEX_NONE || Ranks[Candidate] < Ranks[Current]) { Current = Candidate; }
 		}
-	};
-	for (const int32 ComponentIndex : Order)
-	{
-		if (Binder[ComponentIndex] == INDEX_NONE) { Emit(ComponentIndex); }
 	}
-	// Events that bind each other in a cycle keep the order.
-	for (const int32 ComponentIndex : Order)
-	{
-		Emit(ComponentIndex);
-	}
-	return Reordered;
+	return Earliest;
 }
 
 void FLayoutBuilder::AttachProvidersToEarliestReader(const TConstArrayView<int32> NodeOrder)
 {
-	// Each provider joins the subsection of its earliest reader in reading order, counting readers
-	// reached through other providers. Execution-only components are ranked first, so ownership
-	// cannot feed back into the order that decided it.
 	for (FComponentState& Component : Components)
 	{
 		Component.Nodes.Sort([this](const int32 A, const int32 B) { return ReadingNodeLess(A, B); });
@@ -943,7 +2671,6 @@ void FLayoutBuilder::AttachProvidersToEarliestReader(const TConstArrayView<int32
 			EarliestRank[NodeIndex] = Rank;
 		}
 	}
-	// Ranks only decrease and are bounded, so this terminates, also on provider cycles.
 	for (bool bChanged = true; bChanged;)
 	{
 		bChanged = false;
@@ -976,169 +2703,181 @@ const FPortState& FLayoutBuilder::GetPort(const int32 NodeIndex, const int32 Por
 bool FLayoutBuilder::IsExecutionParticipant(const FNodeState& Node) const
 { return !Node.Snapshot.bIsPure || !Node.ExecutionIn.IsEmpty() || !Node.ExecutionOut.IsEmpty(); }
 
-void FLayoutBuilder::BuildPorts(FNodeState& Node, const FNodeSnapshot& SourceNode)
+template<typename FItem>
+[[nodiscard]]
+TArray<int32> IndicesByStableKey(const TArray<FItem>& Items)
 {
-	TArray<int32> PortIndices;
-	PortIndices.Reserve(SourceNode.Ports.Num());
-	for (int32 Index = 0; Index < SourceNode.Ports.Num(); ++Index)
+	TArray<int32> Indices;
+	Indices.Reserve(Items.Num());
+	for (int32 Index = 0; Index < Items.Num(); ++Index)
 	{
-		PortIndices.Add(Index);
+		Indices.Add(Index);
 	}
-	PortIndices.Sort(
-		[&SourceNode](const int32 A, const int32 B)
+	Indices.Sort(
+		[&Items](const int32 A, const int32 B)
 		{
-			const FPortSnapshot& Left = SourceNode.Ports[A];
-			const FPortSnapshot& Right = SourceNode.Ports[B];
-			if (!StableEqual(Left.Key.Value, Right.Key.Value)) { return StableLess(Left.Key.Value, Right.Key.Value); }
-			return A < B;
+			const FString& Left = Items[A].Key.Value;
+			const FString& Right = Items[B].Key.Value;
+			return StableEqual(Left, Right) ? A < B : StableLess(Left, Right);
 		}
 	);
+	return Indices;
+}
 
-	for (int32 Cursor = 0; Cursor < PortIndices.Num();)
+template<typename FItem, typename FVisitRun>
+void ForEachStableKeyRun(const TArray<FItem>& Items, FVisitRun&& VisitRun)
+{
+	const TArray<int32> Indices = IndicesByStableKey(Items);
+	for (int32 Cursor = 0; Cursor < Indices.Num();)
 	{
-		const FPortSnapshot& Port = SourceNode.Ports[PortIndices[Cursor]];
+		const FItem& First = Items[Indices[Cursor]];
 		int32 End = Cursor + 1;
-		while (End < PortIndices.Num() && StableEqual(Port.Key.Value, SourceNode.Ports[PortIndices[End]].Key.Value))
+		while (End < Indices.Num() && StableEqual(First.Key.Value, Items[Indices[End]].Key.Value))
 		{
 			++End;
 		}
-		if (!Port.Key.IsValid())
-		{
-			AddDiagnostic(
-				EDiagnosticSeverity::Error,
-				EDiagnosticCode::EmptyStableKey,
-				SourceNode.Key.Value,
-				TEXT("A port has an empty stable key and was omitted.")
-			);
-		}
-		else if (End - Cursor > 1)
-		{
-			AddDiagnostic(
-				EDiagnosticSeverity::Error,
-				EDiagnosticCode::DuplicateStableKey,
-				Port.Key.Value,
-				FString::Printf(
-					TEXT("Node '%s' contains duplicate port keys; all duplicates were omitted."), *SourceNode.Key.Value
-				)
-			);
-		}
-		else
-		{
-			FPortSnapshot AcceptedPort = Port;
-			const bool bInvalidX = !FMath::IsFinite(AcceptedPort.Offset.X);
-			const bool bInvalidY = !FMath::IsFinite(AcceptedPort.Offset.Y);
-			if (bInvalidX || bInvalidY)
-			{
-				AcceptedPort.Offset.X = bInvalidX ? 0.0 : AcceptedPort.Offset.X;
-				AcceptedPort.Offset.Y = bInvalidY ? 0.0 : AcceptedPort.Offset.Y;
-				AddDiagnostic(
-					EDiagnosticSeverity::Warning,
-					EDiagnosticCode::InvalidNodeGeometry,
-					Port.Key.Value,
-					FString::Printf(
-						TEXT("Port '%s/%s' has a non-finite offset; invalid axes were clamped to zero."),
-						*SourceNode.Key.Value,
-						*Port.Key.Value
-					)
-				);
-			}
-			const int32 PortIndex = Node.Ports.Add(FPortState{ MoveTemp(AcceptedPort) });
-			Node.PortByKey.Add(Port.Key, PortIndex);
-		}
+		VisitRun(First, End - Cursor);
 		Cursor = End;
 	}
+}
+
+void FLayoutBuilder::BuildPorts(FNodeState& Node, const FNodeSnapshot& SourceNode)
+{
+	ForEachStableKeyRun(
+		SourceNode.Ports,
+		[this, &Node, &SourceNode](const FPortSnapshot& Port, const int32 Copies)
+		{ AddPortRun(Node, SourceNode, Port, Copies); }
+	);
+}
+
+void FLayoutBuilder::AddPortRun(FNodeState& Node, const FNodeSnapshot& SourceNode, const FPortSnapshot& Port, const int32 Copies)
+{
+	if (!Port.Key.IsValid())
+	{
+		AddDiagnostic(
+			EDiagnosticSeverity::Error,
+			EDiagnosticCode::EmptyStableKey,
+			SourceNode.Key.Value,
+			TEXT("A port has an empty stable key and was omitted.")
+		);
+		return;
+	}
+	if (Copies > 1)
+	{
+		AddDiagnostic(
+			EDiagnosticSeverity::Error,
+			EDiagnosticCode::DuplicateStableKey,
+			Port.Key.Value,
+			FString::Printf(
+				TEXT("Node '%s' contains duplicate port keys; all duplicates were omitted."), *SourceNode.Key.Value
+			)
+		);
+		return;
+	}
+	AcceptPort(Node, SourceNode.Key.Value, Port);
+}
+
+void FLayoutBuilder::AcceptPort(FNodeState& Node, const FString& NodeKey, const FPortSnapshot& Port)
+{
+	FPortSnapshot AcceptedPort = Port;
+	ClampPortOffset(AcceptedPort, NodeKey);
+	const int32 PortIndex = Node.Ports.Add(FPortState{ MoveTemp(AcceptedPort) });
+	Node.PortByKey.Add(Port.Key, PortIndex);
+}
+
+void FLayoutBuilder::ClampPortOffset(FPortSnapshot& Port, const FString& NodeKey)
+{
+	const bool bInvalidX = !FMath::IsFinite(Port.Offset.X);
+	const bool bInvalidY = !FMath::IsFinite(Port.Offset.Y);
+	if (!bInvalidX && !bInvalidY) { return; }
+	Port.Offset.X = bInvalidX ? 0.0 : Port.Offset.X;
+	Port.Offset.Y = bInvalidY ? 0.0 : Port.Offset.Y;
+	AddDiagnostic(
+		EDiagnosticSeverity::Warning,
+		EDiagnosticCode::InvalidNodeGeometry,
+		Port.Key.Value,
+		FString::Printf(
+			TEXT("Port '%s/%s' has a non-finite offset; invalid axes were clamped to zero."), *NodeKey, *Port.Key.Value
+		)
+	);
 }
 
 void FLayoutBuilder::BuildNodes()
 {
-	TArray<int32> NodeIndices;
-	NodeIndices.Reserve(Snapshot.Nodes.Num());
-	for (int32 Index = 0; Index < Snapshot.Nodes.Num(); ++Index)
-	{
-		NodeIndices.Add(Index);
-	}
-	NodeIndices.Sort(
-		[this](const int32 A, const int32 B)
-		{
-			const FString& Left = Snapshot.Nodes[A].Key.Value;
-			const FString& Right = Snapshot.Nodes[B].Key.Value;
-			return StableEqual(Left, Right) ? A < B : StableLess(Left, Right);
-		}
+	ForEachStableKeyRun(
+		Snapshot.Nodes, [this](const FNodeSnapshot& SourceNode, const int32 Copies) { AddNodeRun(SourceNode, Copies); }
 	);
-
-	for (int32 Cursor = 0; Cursor < NodeIndices.Num();)
-	{
-		const FNodeSnapshot& SourceNode = Snapshot.Nodes[NodeIndices[Cursor]];
-		int32 End = Cursor + 1;
-		while (End < NodeIndices.Num() && StableEqual(SourceNode.Key.Value, Snapshot.Nodes[NodeIndices[End]].Key.Value))
-		{
-			++End;
-		}
-		if (!SourceNode.Key.IsValid())
-		{
-			AddDiagnostic(
-				EDiagnosticSeverity::Error,
-				EDiagnosticCode::EmptyStableKey,
-				TEXT("<node>"),
-				TEXT("A node has an empty stable key and was omitted.")
-			);
-		}
-		else if (End - Cursor > 1)
-		{
-			AddDiagnostic(
-				EDiagnosticSeverity::Error,
-				EDiagnosticCode::DuplicateStableKey,
-				SourceNode.Key.Value,
-				TEXT("Duplicate node keys are ambiguous; all nodes with this key were omitted.")
-			);
-		}
-		else
-		{
-			FNodeState Node;
-			Node.Snapshot = SourceNode;
-			Node.Snapshot.Ports.Reset();
-			const bool bInvalidWidth = !FMath::IsFinite(SourceNode.Size.X) || SourceNode.Size.X <= 0.0;
-			const bool bInvalidHeight = !FMath::IsFinite(SourceNode.Size.Y) || SourceNode.Size.Y <= 0.0;
-			if (bInvalidWidth || bInvalidHeight)
-			{
-				Node.Snapshot.Size.X = bInvalidWidth ? 1.0 : SourceNode.Size.X;
-				Node.Snapshot.Size.Y = bInvalidHeight ? 1.0 : SourceNode.Size.Y;
-				AddDiagnostic(
-					EDiagnosticSeverity::Warning,
-					EDiagnosticCode::InvalidNodeGeometry,
-					SourceNode.Key.Value,
-					TEXT("Non-finite or non-positive node dimensions were clamped to one layout unit.")
-				);
-			}
-			if (Node.Snapshot.bHasOriginalPosition
-				&& (!FMath::IsFinite(Node.Snapshot.OriginalPosition.X)
-					|| !FMath::IsFinite(Node.Snapshot.OriginalPosition.Y)))
-			{
-				Node.Snapshot.OriginalPosition = FVector2D::ZeroVector;
-				Node.Snapshot.bHasOriginalPosition = false;
-				AddDiagnostic(
-					EDiagnosticSeverity::Warning,
-					EDiagnosticCode::InvalidNodeGeometry,
-					SourceNode.Key.Value,
-					TEXT("A non-finite authored position was ignored.")
-				);
-			}
-			BuildPorts(Node, SourceNode);
-			const int32 NodeIndex = Nodes.Add(MoveTemp(Node));
-			NodeByKey.Add(SourceNode.Key, NodeIndex);
-			bHasAuthoredLayout |= Nodes[NodeIndex].Snapshot.bHasOriginalPosition;
-		}
-		Cursor = End;
-	}
 }
 
-bool FLayoutBuilder::ResolveEndpoint(
-	const FPortReference& Reference,
-	const EPortDirection Direction,
-	const EPortKind Kind,
-	int32& OutNode,
-	int32& OutPort,
-	const FString& EdgeKey
+void FLayoutBuilder::AddNodeRun(const FNodeSnapshot& SourceNode, const int32 Copies)
+{
+	if (!SourceNode.Key.IsValid())
+	{
+		AddDiagnostic(
+			EDiagnosticSeverity::Error,
+			EDiagnosticCode::EmptyStableKey,
+			TEXT("<node>"),
+			TEXT("A node has an empty stable key and was omitted.")
+		);
+		return;
+	}
+	if (Copies > 1)
+	{
+		AddDiagnostic(
+			EDiagnosticSeverity::Error,
+			EDiagnosticCode::DuplicateStableKey,
+			SourceNode.Key.Value,
+			TEXT("Duplicate node keys are ambiguous; all nodes with this key were omitted.")
+		);
+		return;
+	}
+	AcceptNode(SourceNode);
+}
+
+void FLayoutBuilder::AcceptNode(const FNodeSnapshot& SourceNode)
+{
+	FNodeState Node;
+	Node.Snapshot = SourceNode;
+	Node.Snapshot.Ports.Reset();
+	ClampNodeSize(Node.Snapshot);
+	DropNonFiniteOriginalPosition(Node.Snapshot);
+	BuildPorts(Node, SourceNode);
+	const int32 NodeIndex = Nodes.Add(MoveTemp(Node));
+	NodeByKey.Add(SourceNode.Key, NodeIndex);
+	bHasAuthoredLayout |= Nodes[NodeIndex].Snapshot.bHasOriginalPosition;
+}
+
+void FLayoutBuilder::ClampNodeSize(FNodeSnapshot& Node)
+{
+	const bool bInvalidWidth = !FMath::IsFinite(Node.Size.X) || Node.Size.X <= 0.0;
+	const bool bInvalidHeight = !FMath::IsFinite(Node.Size.Y) || Node.Size.Y <= 0.0;
+	if (!bInvalidWidth && !bInvalidHeight) { return; }
+	Node.Size.X = bInvalidWidth ? 1.0 : Node.Size.X;
+	Node.Size.Y = bInvalidHeight ? 1.0 : Node.Size.Y;
+	AddDiagnostic(
+		EDiagnosticSeverity::Warning,
+		EDiagnosticCode::InvalidNodeGeometry,
+		Node.Key.Value,
+		TEXT("Non-finite or non-positive node dimensions were clamped to one layout unit.")
+	);
+}
+
+void FLayoutBuilder::DropNonFiniteOriginalPosition(FNodeSnapshot& Node)
+{
+	const bool bFinite = FMath::IsFinite(Node.OriginalPosition.X) && FMath::IsFinite(Node.OriginalPosition.Y);
+	if (!Node.bHasOriginalPosition || bFinite) { return; }
+	Node.OriginalPosition = FVector2D::ZeroVector;
+	Node.bHasOriginalPosition = false;
+	AddDiagnostic(
+		EDiagnosticSeverity::Warning,
+		EDiagnosticCode::InvalidNodeGeometry,
+		Node.Key.Value,
+		TEXT("A non-finite authored position was ignored.")
+	);
+}
+
+TOptional<FLayoutBuilder::FResolvedEndpoint> FLayoutBuilder::ResolveEndpoint(
+	const FPortReference& Reference, const EPortDirection Direction, const EPortKind Kind, const FString& EdgeKey
 )
 {
 	const int32* FoundNode = NodeByKey.Find(Reference.Node);
@@ -1150,7 +2889,7 @@ bool FLayoutBuilder::ResolveEndpoint(
 			EdgeKey,
 			FString::Printf(TEXT("Edge endpoint node '%s' is absent or invalid."), *Reference.Node.Value)
 		);
-		return false;
+		return {};
 	}
 	const int32* FoundPort = Nodes[*FoundNode].PortByKey.Find(Reference.Port);
 	if (FoundPort == nullptr)
@@ -1163,7 +2902,7 @@ bool FLayoutBuilder::ResolveEndpoint(
 				TEXT("Edge endpoint port '%s/%s' is absent or invalid."), *Reference.Node.Value, *Reference.Port.Value
 			)
 		);
-		return false;
+		return {};
 	}
 	const FPortSnapshot& Port = Nodes[*FoundNode].Ports[*FoundPort].Snapshot;
 	if (Port.Direction != Direction || Port.Kind != Kind)
@@ -1176,143 +2915,111 @@ bool FLayoutBuilder::ResolveEndpoint(
 				TEXT("Edge endpoint '%s/%s' has the wrong direction or kind."), *Reference.Node.Value, *Reference.Port.Value
 			)
 		);
-		return false;
+		return {};
 	}
-	OutNode = *FoundNode;
-	OutPort = *FoundPort;
-	return true;
+	return FResolvedEndpoint{ *FoundNode, *FoundPort };
 }
 
-void FLayoutBuilder::BuildExecutionEdges(const TMap<FEdgeKey, int32>& EdgeKeyCounts)
+namespace
+{
+template<typename TEdgeSnapshot>
+[[nodiscard]]
+TArray<int32> EdgeIndicesByStableKey(const TArray<TEdgeSnapshot>& Edges)
 {
 	TArray<int32> EdgeIndices;
-	for (int32 Index = 0; Index < Snapshot.ExecutionEdges.Num(); ++Index)
+	for (int32 Index = 0; Index < Edges.Num(); ++Index)
 	{
 		EdgeIndices.Add(Index);
 	}
 	EdgeIndices.Sort(
-		[this](const int32 A, const int32 B)
+		[&Edges](const int32 A, const int32 B)
 		{
-			const FString& Left = Snapshot.ExecutionEdges[A].Key.Value;
-			const FString& Right = Snapshot.ExecutionEdges[B].Key.Value;
+			const FString& Left = Edges[A].Key.Value;
+			const FString& Right = Edges[B].Key.Value;
 			return StableEqual(Left, Right) ? A < B : StableLess(Left, Right);
 		}
 	);
+	return EdgeIndices;
+}
+} // namespace
 
-	for (const int32 SourceIndex : EdgeIndices)
+template<typename TEdgeSnapshot>
+void FLayoutBuilder::BuildEdges(
+	const TArray<TEdgeSnapshot>& Edges, const TEdgeFamily<TEdgeSnapshot>& Family, const TMap<FEdgeKey, int32>& EdgeKeyCounts
+)
+{
+	for (const int32 SourceIndex : EdgeIndicesByStableKey(Edges))
 	{
-		const FExecutionEdgeSnapshot& SourceEdge = Snapshot.ExecutionEdges[SourceIndex];
-		const int32* Count = EdgeKeyCounts.Find(SourceEdge.Key);
-		if (!SourceEdge.Key.IsValid())
-		{
-			AddDiagnostic(
-				EDiagnosticSeverity::Error,
-				EDiagnosticCode::EmptyStableKey,
-				TEXT("<execution-edge>"),
-				TEXT("An execution edge has an empty stable key and was omitted.")
-			);
-			continue;
-		}
-		if (Count != nullptr && *Count > 1)
-		{
-			if (!ReportedDuplicateEdgeKeys.Contains(SourceEdge.Key))
-			{
-				ReportedDuplicateEdgeKeys.Add(SourceEdge.Key);
-				AddDiagnostic(
-					EDiagnosticSeverity::Error,
-					EDiagnosticCode::DuplicateStableKey,
-					SourceEdge.Key.Value,
-					TEXT("Duplicate edge keys are ambiguous; all edges with this key were omitted.")
-				);
-			}
-			continue;
-		}
-
-		FExecutionEdgeState Edge;
-		Edge.Snapshot = SourceEdge;
-		const bool bSourceValid = ResolveEndpoint(
-			SourceEdge.Source,
-			EPortDirection::Output,
-			EPortKind::Execution,
-			Edge.SourceNode,
-			Edge.SourcePort,
-			SourceEdge.Key.Value
-		);
-		const bool bTargetValid = ResolveEndpoint(
-			SourceEdge.Target,
-			EPortDirection::Input,
-			EPortKind::Execution,
-			Edge.TargetNode,
-			Edge.TargetPort,
-			SourceEdge.Key.Value
-		);
-		if (!bSourceValid || !bTargetValid) { continue; }
-		const int32 PortOrder = GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot.SemanticOrder;
-		Edge.EffectiveBranchOrder = SourceEdge.BranchOrder == INDEX_NONE ? PortOrder : SourceEdge.BranchOrder;
-		const int32 EdgeIndex = ExecutionEdges.Add(MoveTemp(Edge));
-		Nodes[ExecutionEdges[EdgeIndex].SourceNode].ExecutionOut.Add(EdgeIndex);
-		Nodes[ExecutionEdges[EdgeIndex].TargetNode].ExecutionIn.Add(EdgeIndex);
+		const TEdgeSnapshot& SourceEdge = Edges[SourceIndex];
+		if (CheckEdgeKey(SourceEdge.Key, EdgeKeyCounts, Family.KeyCheck) == EEdgeKeyUse::Omitted) { continue; }
+		const TOptional<FResolvedEdgeEnds> Ends =
+			ResolveEdgeEnds(SourceEdge.Source, SourceEdge.Target, Family.Kind, SourceEdge.Key.Value);
+		if (Ends.IsSet()) { (this->*Family.AddState)(SourceEdge, *Ends); }
 	}
 }
 
-void FLayoutBuilder::BuildDataEdges(const TMap<FEdgeKey, int32>& EdgeKeyCounts)
+FLayoutBuilder::EEdgeKeyUse FLayoutBuilder::CheckEdgeKey(
+	const FEdgeKey& Key, const TMap<FEdgeKey, int32>& EdgeKeyCounts, const FEdgeKeyCheck& Check
+)
 {
-	TArray<int32> EdgeIndices;
-	for (int32 Index = 0; Index < Snapshot.DataEdges.Num(); ++Index)
+	if (!Key.IsValid())
 	{
-		EdgeIndices.Add(Index);
+		AddDiagnostic(
+			EDiagnosticSeverity::Error, EDiagnosticCode::EmptyStableKey, Check.EmptyKeySubject, Check.EmptyKeyMessage
+		);
+		return EEdgeKeyUse::Omitted;
 	}
-	EdgeIndices.Sort(
-		[this](const int32 A, const int32 B)
-		{
-			const FString& Left = Snapshot.DataEdges[A].Key.Value;
-			const FString& Right = Snapshot.DataEdges[B].Key.Value;
-			return StableEqual(Left, Right) ? A < B : StableLess(Left, Right);
-		}
-	);
-
-	for (const int32 SourceIndex : EdgeIndices)
+	const int32* Count = EdgeKeyCounts.Find(Key);
+	if (Count == nullptr || *Count <= 1) { return EEdgeKeyUse::Usable; }
+	if (!ReportedDuplicateEdgeKeys.Contains(Key))
 	{
-		const FDataEdgeSnapshot& SourceEdge = Snapshot.DataEdges[SourceIndex];
-		const int32* Count = EdgeKeyCounts.Find(SourceEdge.Key);
-		if (!SourceEdge.Key.IsValid())
-		{
-			AddDiagnostic(
-				EDiagnosticSeverity::Error,
-				EDiagnosticCode::EmptyStableKey,
-				TEXT("<data-edge>"),
-				TEXT("A data edge has an empty stable key and was omitted.")
-			);
-			continue;
-		}
-		if (Count != nullptr && *Count > 1)
-		{
-			if (!ReportedDuplicateEdgeKeys.Contains(SourceEdge.Key))
-			{
-				ReportedDuplicateEdgeKeys.Add(SourceEdge.Key);
-				AddDiagnostic(
-					EDiagnosticSeverity::Error,
-					EDiagnosticCode::DuplicateStableKey,
-					SourceEdge.Key.Value,
-					TEXT("Duplicate edge keys are ambiguous; all edges with this key were omitted.")
-				);
-			}
-			continue;
-		}
-
-		FDataEdgeState Edge;
-		Edge.Snapshot = SourceEdge;
-		const bool bSourceValid = ResolveEndpoint(
-			SourceEdge.Source, EPortDirection::Output, EPortKind::Data, Edge.SourceNode, Edge.SourcePort, SourceEdge.Key.Value
+		ReportedDuplicateEdgeKeys.Add(Key);
+		AddDiagnostic(
+			EDiagnosticSeverity::Error,
+			EDiagnosticCode::DuplicateStableKey,
+			Key.Value,
+			TEXT("Duplicate edge keys are ambiguous; all edges with this key were omitted.")
 		);
-		const bool bTargetValid = ResolveEndpoint(
-			SourceEdge.Target, EPortDirection::Input, EPortKind::Data, Edge.TargetNode, Edge.TargetPort, SourceEdge.Key.Value
-		);
-		if (!bSourceValid || !bTargetValid) { continue; }
-		const int32 EdgeIndex = DataEdges.Add(MoveTemp(Edge));
-		Nodes[DataEdges[EdgeIndex].SourceNode].DataOut.Add(EdgeIndex);
-		Nodes[DataEdges[EdgeIndex].TargetNode].DataIn.Add(EdgeIndex);
 	}
+	return EEdgeKeyUse::Omitted;
+}
+
+TOptional<FLayoutBuilder::FResolvedEdgeEnds> FLayoutBuilder::ResolveEdgeEnds(
+	const FPortReference& Source, const FPortReference& Target, const EPortKind Kind, const FString& EdgeKey
+)
+{
+	const TOptional<FResolvedEndpoint> SourceEnd = ResolveEndpoint(Source, EPortDirection::Output, Kind, EdgeKey);
+	const TOptional<FResolvedEndpoint> TargetEnd = ResolveEndpoint(Target, EPortDirection::Input, Kind, EdgeKey);
+	if (!SourceEnd.IsSet() || !TargetEnd.IsSet()) { return {}; }
+	return FResolvedEdgeEnds{ *SourceEnd, *TargetEnd };
+}
+
+void FLayoutBuilder::AddExecutionEdgeState(const FExecutionEdgeSnapshot& SourceEdge, const FResolvedEdgeEnds& Ends)
+{
+	FExecutionEdgeState Edge;
+	Edge.Snapshot = SourceEdge;
+	Edge.SourceNode = Ends.Source.Node;
+	Edge.SourcePort = Ends.Source.Port;
+	Edge.TargetNode = Ends.Target.Node;
+	Edge.TargetPort = Ends.Target.Port;
+	const int32 PortOrder = GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot.SemanticOrder;
+	Edge.EffectiveBranchOrder = SourceEdge.BranchOrder == INDEX_NONE ? PortOrder : SourceEdge.BranchOrder;
+	const int32 EdgeIndex = ExecutionEdges.Add(MoveTemp(Edge));
+	Nodes[Ends.Source.Node].ExecutionOut.Add(EdgeIndex);
+	Nodes[Ends.Target.Node].ExecutionIn.Add(EdgeIndex);
+}
+
+void FLayoutBuilder::AddDataEdgeState(const FDataEdgeSnapshot& SourceEdge, const FResolvedEdgeEnds& Ends)
+{
+	FDataEdgeState Edge;
+	Edge.Snapshot = SourceEdge;
+	Edge.SourceNode = Ends.Source.Node;
+	Edge.SourcePort = Ends.Source.Port;
+	Edge.TargetNode = Ends.Target.Node;
+	Edge.TargetPort = Ends.Target.Port;
+	const int32 EdgeIndex = DataEdges.Add(MoveTemp(Edge));
+	Nodes[Ends.Source.Node].DataOut.Add(EdgeIndex);
+	Nodes[Ends.Target.Node].DataIn.Add(EdgeIndex);
 }
 
 void FLayoutBuilder::SortIncidentEdges()
@@ -1369,8 +3076,24 @@ void FLayoutBuilder::BuildEdges()
 	{
 		if (Edge.Key.IsValid()) { ++EdgeKeyCounts.FindOrAdd(Edge.Key); }
 	}
-	BuildExecutionEdges(EdgeKeyCounts);
-	BuildDataEdges(EdgeKeyCounts);
+	BuildEdges(
+		Snapshot.ExecutionEdges,
+		TEdgeFamily<FExecutionEdgeSnapshot>{
+			EPortKind::Execution,
+			{ TEXT("<execution-edge>"), TEXT("An execution edge has an empty stable key and was omitted.") },
+			&FLayoutBuilder::AddExecutionEdgeState
+    },
+		EdgeKeyCounts
+	);
+	BuildEdges(
+		Snapshot.DataEdges,
+		TEdgeFamily<FDataEdgeSnapshot>{
+			EPortKind::Data,
+			{ TEXT("<data-edge>"), TEXT("A data edge has an empty stable key and was omitted.") },
+			&FLayoutBuilder::AddDataEdgeState
+    },
+		EdgeKeyCounts
+	);
 	SortIncidentEdges();
 
 	for (const FNodeState& Node : Nodes)
@@ -1391,220 +3114,251 @@ void FLayoutBuilder::BuildComponents() { BuildExecutionSubsectionComponents(); }
 
 void FLayoutBuilder::BuildExecutionSubsectionComponents()
 {
-	TArray<TArray<int32>> ExecutionNeighbours;
-	TArray<TArray<int32>> DataNeighbours;
-	ExecutionNeighbours.SetNum(Nodes.Num());
-	DataNeighbours.SetNum(Nodes.Num());
-	const auto Connect = [](TArray<TArray<int32>>& Neighbours, const int32 A, const int32 B)
+	const TArray<TArray<int32>> ExecutionNeighbours = SortedNeighbours(ExecutionEdges);
+	const TArray<TArray<int32>> DataNeighbours = SortedNeighbours(DataEdges);
+	const TArray<int32> ReadingOrder = NodesInReadingOrder();
+	for (const int32 StartNode : ReadingOrder)
 	{
-		Neighbours[A].AddUnique(B);
-		Neighbours[B].AddUnique(A);
-	};
-	for (const FExecutionEdgeState& Edge : ExecutionEdges)
-	{
-		Connect(ExecutionNeighbours, Edge.SourceNode, Edge.TargetNode);
+		if (!IsExecutionParticipant(Nodes[StartNode]) || Nodes[StartNode].Component != INDEX_NONE) { continue; }
+		FloodComponent(StartNode, ExecutionNeighbours);
 	}
-	for (const FDataEdgeState& Edge : DataEdges)
+	if (IsPreserveMode()) { AttachProvidersToNearestReader(ReadingOrder); }
+	else
 	{
-		Connect(DataNeighbours, Edge.SourceNode, Edge.TargetNode);
+		AttachProvidersToEarliestReader(ReadingOrder);
 	}
-	for (TArray<int32>& Neighbours : ExecutionNeighbours)
+	for (const int32 StartNode : ReadingOrder)
 	{
-		Neighbours.Sort([this](const int32 A, const int32 B) { return ReadingNodeLess(A, B); });
+		if (Nodes[StartNode].Component == INDEX_NONE) { FloodComponent(StartNode, DataNeighbours); }
 	}
-	for (TArray<int32>& Neighbours : DataNeighbours)
+	for (FComponentState& Component : Components)
 	{
-		Neighbours.Sort([this](const int32 A, const int32 B) { return ReadingNodeLess(A, B); });
+		FinishComponent(Component);
 	}
+	ReorderComponents(ComponentLayoutOrder());
+	ShareAuthoredAnchorX();
+}
 
+template<typename EdgeType>
+TArray<TArray<int32>> FLayoutBuilder::SortedNeighbours(const TArray<EdgeType>& Edges) const
+{
+	TArray<TArray<int32>> Neighbours;
+	Neighbours.SetNum(Nodes.Num());
+	for (const EdgeType& Edge : Edges)
+	{
+		Neighbours[Edge.SourceNode].AddUnique(Edge.TargetNode);
+		Neighbours[Edge.TargetNode].AddUnique(Edge.SourceNode);
+	}
+	for (TArray<int32>& NodeNeighbours : Neighbours)
+	{
+		NodeNeighbours.Sort([this](const int32 A, const int32 B) { return ReadingNodeLess(A, B); });
+	}
+	return Neighbours;
+}
+
+TArray<int32> FLayoutBuilder::NodesInReadingOrder() const
+{
 	TArray<int32> ReadingOrder;
 	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
 	{
 		ReadingOrder.Add(NodeIndex);
 	}
 	ReadingOrder.Sort([this](const int32 A, const int32 B) { return ReadingNodeLess(A, B); });
+	return ReadingOrder;
+}
 
-	for (const int32 StartNode : ReadingOrder)
+void FLayoutBuilder::FloodComponent(const int32 StartNode, const TArray<TArray<int32>>& Neighbours)
+{
+	const int32 ComponentIndex = Components.AddDefaulted();
+	TArray<int32> Queue{ StartNode };
+	Nodes[StartNode].Component = ComponentIndex;
+	for (int32 Head = 0; Head < Queue.Num(); ++Head)
 	{
-		if (!IsExecutionParticipant(Nodes[StartNode]) || Nodes[StartNode].Component != INDEX_NONE) { continue; }
-		const int32 ComponentIndex = Components.AddDefaulted();
-		TArray<int32> Queue{ StartNode };
-		Nodes[StartNode].Component = ComponentIndex;
-		for (int32 Head = 0; Head < Queue.Num(); ++Head)
+		const int32 NodeIndex = Queue[Head];
+		Components[ComponentIndex].Nodes.Add(NodeIndex);
+		for (const int32 Neighbour : Neighbours[NodeIndex])
 		{
-			const int32 NodeIndex = Queue[Head];
-			Components[ComponentIndex].Nodes.Add(NodeIndex);
-			for (const int32 Neighbour : ExecutionNeighbours[NodeIndex])
-			{
-				if (Nodes[Neighbour].Component == INDEX_NONE)
-				{
-					Nodes[Neighbour].Component = ComponentIndex;
-					Queue.Add(Neighbour);
-				}
-			}
+			if (Nodes[Neighbour].Component != INDEX_NONE) { continue; }
+			Nodes[Neighbour].Component = ComponentIndex;
+			Queue.Add(Neighbour);
 		}
 	}
+}
 
-	if (!IsPreserveMode()) { AttachProvidersToEarliestReader(ReadingOrder); }
-	bool bAttachedProvider = IsPreserveMode();
+void FLayoutBuilder::AttachProvidersToNearestReader(const TConstArrayView<int32> ReadingOrder)
+{
+	bool bAttachedProvider = true;
 	while (bAttachedProvider)
 	{
 		bAttachedProvider = false;
 		for (const int32 NodeIndex : ReadingOrder)
 		{
 			if (Nodes[NodeIndex].Component != INDEX_NONE) { continue; }
-			TArray<int32> PlacedTargets;
-			for (const int32 EdgeIndex : Nodes[NodeIndex].DataOut)
-			{
-				const int32 TargetNode = DataEdges[EdgeIndex].TargetNode;
-				if (Nodes[TargetNode].Component != INDEX_NONE) { PlacedTargets.AddUnique(TargetNode); }
-			}
+			const TArray<int32> PlacedTargets = PlacedDataTargetsByDistance(NodeIndex);
 			if (PlacedTargets.IsEmpty()) { continue; }
-			PlacedTargets.Sort(
-				[this, NodeIndex](const int32 A, const int32 B)
-				{
-					const FNodeSnapshot& Source = Nodes[NodeIndex].Snapshot;
-					const FNodeSnapshot& Left = Nodes[A].Snapshot;
-					const FNodeSnapshot& Right = Nodes[B].Snapshot;
-					if (Source.bHasOriginalPosition && Left.bHasOriginalPosition && Right.bHasOriginalPosition)
-					{
-						const double LeftDistance = FVector2D::DistSquared(Source.OriginalPosition, Left.OriginalPosition);
-						const double RightDistance =
-							FVector2D::DistSquared(Source.OriginalPosition, Right.OriginalPosition);
-						if (LeftDistance != RightDistance) { return LeftDistance < RightDistance; }
-					}
-					return AuthoredNodeLess(A, B);
-				}
-			);
 			const int32 ComponentIndex = Nodes[PlacedTargets[0]].Component;
 			Nodes[NodeIndex].Component = ComponentIndex;
 			Components[ComponentIndex].Nodes.Add(NodeIndex);
 			bAttachedProvider = true;
 		}
 	}
+}
 
-	for (const int32 StartNode : ReadingOrder)
+TArray<int32> FLayoutBuilder::PlacedDataTargetsByDistance(const int32 NodeIndex) const
+{
+	TArray<int32> PlacedTargets;
+	for (const int32 EdgeIndex : Nodes[NodeIndex].DataOut)
 	{
-		if (Nodes[StartNode].Component != INDEX_NONE) { continue; }
-		const int32 ComponentIndex = Components.AddDefaulted();
-		TArray<int32> Queue{ StartNode };
-		Nodes[StartNode].Component = ComponentIndex;
-		for (int32 Head = 0; Head < Queue.Num(); ++Head)
-		{
-			const int32 NodeIndex = Queue[Head];
-			Components[ComponentIndex].Nodes.Add(NodeIndex);
-			for (const int32 Neighbour : DataNeighbours[NodeIndex])
-			{
-				if (Nodes[Neighbour].Component == INDEX_NONE)
-				{
-					Nodes[Neighbour].Component = ComponentIndex;
-					Queue.Add(Neighbour);
-				}
-			}
-		}
+		const int32 TargetNode = DataEdges[EdgeIndex].TargetNode;
+		if (Nodes[TargetNode].Component != INDEX_NONE) { PlacedTargets.AddUnique(TargetNode); }
 	}
+	PlacedTargets.Sort([this, NodeIndex](const int32 A, const int32 B) { return IsNearerTarget(NodeIndex, A, B); });
+	return PlacedTargets;
+}
 
-	for (FComponentState& Component : Components)
+bool FLayoutBuilder::IsNearerTarget(const int32 Source, const int32 A, const int32 B) const
+{
+	const FNodeSnapshot& From = Nodes[Source].Snapshot;
+	const FNodeSnapshot& Left = Nodes[A].Snapshot;
+	const FNodeSnapshot& Right = Nodes[B].Snapshot;
+	if (From.bHasOriginalPosition && Left.bHasOriginalPosition && Right.bHasOriginalPosition)
 	{
-		Component.Nodes.Sort([this](const int32 A, const int32 B) { return ReadingNodeLess(A, B); });
-		Component.StableKey = Nodes[Component.Nodes[0]].Snapshot.Key.Value;
-		for (const int32 NodeIndex : Component.Nodes)
-		{
-			const FString& NodeKey = Nodes[NodeIndex].Snapshot.Key.Value;
-			if (StableLess(NodeKey, Component.StableKey)) { Component.StableKey = NodeKey; }
-		}
-		ResolveComponentRoots(Component);
-		const FNodeSnapshot& Anchor = Nodes[Component.AnchorNode].Snapshot;
-		Component.bHasAuthoredAnchor = Anchor.bHasOriginalPosition;
-		Component.AuthoredAnchor = Anchor.OriginalPosition;
+		const double LeftDistance = FVector2D::DistSquared(From.OriginalPosition, Left.OriginalPosition);
+		const double RightDistance = FVector2D::DistSquared(From.OriginalPosition, Right.OriginalPosition);
+		if (LeftDistance != RightDistance) { return LeftDistance < RightDistance; }
 	}
+	return AuthoredNodeLess(A, B);
+}
 
-	// Reflow reads subsections in an order decided without authored positions.
+void FLayoutBuilder::FinishComponent(FComponentState& Component)
+{
+	Component.Nodes.Sort([this](const int32 A, const int32 B) { return ReadingNodeLess(A, B); });
+	Component.StableKey = SmallestNodeKey(Component.Nodes);
+	ResolveComponentRoots(Component);
+	const FNodeSnapshot& Anchor = Nodes[Component.AnchorNode].Snapshot;
+	Component.bHasAuthoredAnchor = Anchor.bHasOriginalPosition;
+	Component.AuthoredAnchor = Anchor.OriginalPosition;
+}
+
+FString FLayoutBuilder::SmallestNodeKey(const TConstArrayView<int32> ComponentNodes) const
+{
+	FString Smallest = Nodes[ComponentNodes[0]].Snapshot.Key.Value;
+	for (const int32 NodeIndex : ComponentNodes)
+	{
+		const FString& NodeKey = Nodes[NodeIndex].Snapshot.Key.Value;
+		if (StableLess(NodeKey, Smallest)) { Smallest = NodeKey; }
+	}
+	return Smallest;
+}
+
+TArray<int32> FLayoutBuilder::ComponentLayoutOrder() const
+{
 	TArray<int32> ComponentOrder = OrderComponentsForReading();
 	if (IsPreserveMode())
 	{
-		ComponentOrder.Sort(
-			[this](const int32 A, const int32 B)
-			{
-				const FComponentState& Left = Components[A];
-				const FComponentState& Right = Components[B];
-				if (Left.bHasAuthoredAnchor != Right.bHasAuthoredAnchor) { return Left.bHasAuthoredAnchor; }
-				if (Left.bHasAuthoredAnchor)
-				{
-					if (Left.AuthoredAnchor.Y != Right.AuthoredAnchor.Y)
-					{
-						return Left.AuthoredAnchor.Y < Right.AuthoredAnchor.Y;
-					}
-					if (Left.AuthoredAnchor.X != Right.AuthoredAnchor.X)
-					{
-						return Left.AuthoredAnchor.X < Right.AuthoredAnchor.X;
-					}
-				}
-				return StableLess(Left.StableKey, Right.StableKey);
-			}
-		);
+		ComponentOrder.Sort([this](const int32 A, const int32 B)
+							{ return AuthoredComponentLess(Components[A], Components[B]); });
 	}
-	TArray<FComponentState> AuthoredComponents;
-	AuthoredComponents.Reserve(Components.Num());
+	return ComponentOrder;
+}
+
+bool FLayoutBuilder::AuthoredComponentLess(const FComponentState& Left, const FComponentState& Right)
+{
+	if (Left.bHasAuthoredAnchor != Right.bHasAuthoredAnchor) { return Left.bHasAuthoredAnchor; }
+	if (Left.bHasAuthoredAnchor)
+	{
+		if (Left.AuthoredAnchor.Y != Right.AuthoredAnchor.Y) { return Left.AuthoredAnchor.Y < Right.AuthoredAnchor.Y; }
+		if (Left.AuthoredAnchor.X != Right.AuthoredAnchor.X) { return Left.AuthoredAnchor.X < Right.AuthoredAnchor.X; }
+	}
+	return StableLess(Left.StableKey, Right.StableKey);
+}
+
+void FLayoutBuilder::ReorderComponents(const TConstArrayView<int32> ComponentOrder)
+{
+	TArray<FComponentState> Reordered;
+	Reordered.Reserve(Components.Num());
 	for (const int32 OldComponentIndex : ComponentOrder)
 	{
-		const int32 NewComponentIndex = AuthoredComponents.Num();
-		AuthoredComponents.Add(MoveTemp(Components[OldComponentIndex]));
-		for (const int32 NodeIndex : AuthoredComponents.Last().Nodes)
+		const int32 NewComponentIndex = Reordered.Num();
+		Reordered.Add(MoveTemp(Components[OldComponentIndex]));
+		for (const int32 NodeIndex : Reordered.Last().Nodes)
 		{
 			Nodes[NodeIndex].Component = NewComponentIndex;
 		}
 	}
-	Components = MoveTemp(AuthoredComponents);
+	Components = MoveTemp(Reordered);
+}
 
-	// A Blueprint reads as one document when every independent execution island begins on the
-	// same major-grid column. Use the scope-wide authored median so the shared column minimizes
-	// total horizontal movement. Data-only islands remain independent.
+void FLayoutBuilder::ShareAuthoredAnchorX()
+{
 	TArray<int32> ComponentsByAnchorX;
+	TArray<double> AuthoredRootXs;
 	for (int32 ComponentIndex = 0; ComponentIndex < Components.Num(); ++ComponentIndex)
 	{
 		const FComponentState& Component = Components[ComponentIndex];
 		if (!Component.bHasAuthoredAnchor || Component.AnchorNode == INDEX_NONE) { continue; }
-		bool bHasExecutionOutput = false;
-		for (const FPortState& Port : Nodes[Component.AnchorNode].Ports)
-		{
-			bHasExecutionOutput |= Port.Snapshot.Kind == EPortKind::Execution
-								&& Port.Snapshot.Direction == EPortDirection::Output;
-		}
-		if (bHasExecutionOutput) { ComponentsByAnchorX.Add(ComponentIndex); }
+		if (!HasExecutionOutput(Component.AnchorNode)) { continue; }
+		ComponentsByAnchorX.Add(ComponentIndex);
+		AuthoredRootXs.Add(Component.AuthoredAnchor.X);
 	}
-	if (!ComponentsByAnchorX.IsEmpty())
+	if (ComponentsByAnchorX.IsEmpty()) { return; }
+	const double SharedAnchorX = SnapNearest(Median(MoveTemp(AuthoredRootXs)), LayoutCell());
+	for (const int32 ComponentIndex : ComponentsByAnchorX)
 	{
-		TArray<double> AuthoredRootXs;
-		AuthoredRootXs.Reserve(ComponentsByAnchorX.Num());
-		for (const int32 ComponentIndex : ComponentsByAnchorX)
-		{
-			AuthoredRootXs.Add(Components[ComponentIndex].AuthoredAnchor.X);
-		}
-		const double SharedAnchorX = SnapNearest(Median(MoveTemp(AuthoredRootXs)), LayoutCell());
-		for (const int32 ComponentIndex : ComponentsByAnchorX)
-		{
-			Components[ComponentIndex].AuthoredAnchor.X = SharedAnchorX;
-		}
+		Components[ComponentIndex].AuthoredAnchor.X = SharedAnchorX;
 	}
 }
 
-void FLayoutBuilder::VisitTarjan(
-	const int32 NodeIndex,
-	int32& NextIndex,
-	TArray<int32>& Indices,
-	TArray<int32>& LowLinks,
-	TArray<int32>& Stack,
-	TBitArray<>& OnStack,
-	TArray<TArray<int32>>& FoundSccs
-)
+bool FLayoutBuilder::HasExecutionOutput(const int32 NodeIndex) const
 {
-	Indices[NodeIndex] = NextIndex;
-	LowLinks[NodeIndex] = NextIndex;
-	++NextIndex;
-	Stack.Add(NodeIndex);
-	OnStack[NodeIndex] = true;
+	return Nodes[NodeIndex].Ports.ContainsByPredicate(
+		[](const FPortState& Port)
+		{ return Port.Snapshot.Kind == EPortKind::Execution && Port.Snapshot.Direction == EPortDirection::Output; }
+	);
+}
 
+namespace
+{
+void PopScc(const int32 NodeIndex, FTarjanState& State)
+{
+	TArray<int32>& SccNodes = State.FoundSccs.AddDefaulted_GetRef();
+	while (!State.Stack.IsEmpty())
+	{
+		const int32 Popped = State.Stack.Pop(EAllowShrinking::No);
+		State.OnStack[Popped] = false;
+		SccNodes.Add(Popped);
+		if (Popped == NodeIndex) { break; }
+	}
+}
+} // namespace
+
+void FLayoutBuilder::VisitTarjan(const int32 NodeIndex, FTarjanState& State)
+{
+	State.Indices[NodeIndex] = State.NextIndex;
+	State.LowLinks[NodeIndex] = State.NextIndex;
+	++State.NextIndex;
+	State.Stack.Add(NodeIndex);
+	State.OnStack[NodeIndex] = true;
+	int32 Previous = INDEX_NONE;
+	for (const int32 Successor : SortedExecutionSuccessors(NodeIndex))
+	{
+		if (Successor == Previous) { continue; }
+		Previous = Successor;
+		if (State.Indices[Successor] == INDEX_NONE)
+		{
+			VisitTarjan(Successor, State);
+			State.LowLinks[NodeIndex] = FMath::Min(State.LowLinks[NodeIndex], State.LowLinks[Successor]);
+		}
+		else if (State.OnStack[Successor])
+		{
+			State.LowLinks[NodeIndex] = FMath::Min(State.LowLinks[NodeIndex], State.Indices[Successor]);
+		}
+	}
+	if (State.LowLinks[NodeIndex] == State.Indices[NodeIndex]) { PopScc(NodeIndex, State); }
+}
+
+TArray<int32> FLayoutBuilder::SortedExecutionSuccessors(const int32 NodeIndex) const
+{
 	TArray<int32> Successors;
 	for (const int32 EdgeIndex : Nodes[NodeIndex].ExecutionOut)
 	{
@@ -1612,28 +3366,7 @@ void FLayoutBuilder::VisitTarjan(
 	}
 	Successors.Sort([this](const int32 A, const int32 B)
 					{ return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value); });
-	int32 Previous = INDEX_NONE;
-	for (const int32 Successor : Successors)
-	{
-		if (Successor == Previous) { continue; }
-		Previous = Successor;
-		if (Indices[Successor] == INDEX_NONE)
-		{
-			VisitTarjan(Successor, NextIndex, Indices, LowLinks, Stack, OnStack, FoundSccs);
-			LowLinks[NodeIndex] = FMath::Min(LowLinks[NodeIndex], LowLinks[Successor]);
-		}
-		else if (OnStack[Successor]) { LowLinks[NodeIndex] = FMath::Min(LowLinks[NodeIndex], Indices[Successor]); }
-	}
-
-	if (LowLinks[NodeIndex] != Indices[NodeIndex]) { return; }
-	TArray<int32>& SccNodes = FoundSccs.AddDefaulted_GetRef();
-	while (!Stack.IsEmpty())
-	{
-		const int32 Popped = Stack.Pop(EAllowShrinking::No);
-		OnStack[Popped] = false;
-		SccNodes.Add(Popped);
-		if (Popped == NodeIndex) { break; }
-	}
+	return Successors;
 }
 
 void FLayoutBuilder::NormalizeSccs(TArray<TArray<int32>> FoundSccs)
@@ -1662,48 +3395,49 @@ void FLayoutBuilder::NormalizeSccs(TArray<TArray<int32>> FoundSccs)
 
 void FLayoutBuilder::BuildExecutionSccs()
 {
-	TArray<int32> Indices;
-	TArray<int32> LowLinks;
-	Indices.Init(INDEX_NONE, Nodes.Num());
-	LowLinks.Init(INDEX_NONE, Nodes.Num());
-	TArray<int32> Stack;
-	TBitArray<> OnStack(false, Nodes.Num());
-	TArray<TArray<int32>> FoundSccs;
-	int32 NextIndex = 0;
+	FTarjanState State(Nodes.Num());
 	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
 	{
-		if (IsExecutionParticipant(Nodes[NodeIndex]) && Indices[NodeIndex] == INDEX_NONE)
+		if (IsExecutionParticipant(Nodes[NodeIndex]) && State.Indices[NodeIndex] == INDEX_NONE)
 		{
-			VisitTarjan(NodeIndex, NextIndex, Indices, LowLinks, Stack, OnStack, FoundSccs);
+			VisitTarjan(NodeIndex, State);
 		}
 	}
-	NormalizeSccs(MoveTemp(FoundSccs));
-
+	NormalizeSccs(MoveTemp(State.FoundSccs));
 	for (const FSccState& Scc : Sccs)
 	{
-		bool bCycle = Scc.Nodes.Num() > 1;
-		if (!bCycle)
-		{
-			const int32 NodeIndex = Scc.Nodes[0];
-			for (const int32 EdgeIndex : Nodes[NodeIndex].ExecutionOut)
-			{
-				bCycle |= ExecutionEdges[EdgeIndex].TargetNode == NodeIndex;
-			}
-		}
-		if (bCycle)
-		{
-			++Plan.Statistics.CondensedExecutionCycleCount;
-			AddDiagnostic(
-				EDiagnosticSeverity::Information,
-				EDiagnosticCode::ExecutionCycleCondensed,
-				Scc.StableKey,
-				FString::Printf(TEXT("Condensed an execution cycle containing %d node(s)."), Scc.Nodes.Num())
-			);
-		}
+		if (!IsCycleScc(Scc)) { continue; }
+		++Plan.Statistics.CondensedExecutionCycleCount;
+		AddDiagnostic(
+			EDiagnosticSeverity::Information,
+			EDiagnosticCode::ExecutionCycleCondensed,
+			Scc.StableKey,
+			FString::Printf(TEXT("Condensed an execution cycle containing %d node(s)."), Scc.Nodes.Num())
+		);
 	}
 }
 
+bool FLayoutBuilder::IsCycleScc(const FSccState& Scc) const
+{
+	if (Scc.Nodes.Num() > 1) { return true; }
+	const int32 NodeIndex = Scc.Nodes[0];
+	return Nodes[NodeIndex].ExecutionOut.ContainsByPredicate(
+		[this, NodeIndex](const int32 EdgeIndex) { return ExecutionEdges[EdgeIndex].TargetNode == NodeIndex; }
+	);
+}
+
 void FLayoutBuilder::RankExecutionSccs()
+{
+	LinkSccs();
+	TArray<int32> Ready = SccsWithoutInputs();
+	const TArray<int32> FloatingStarts =
+		Ready.FilterByPredicate([this](const int32 SccIndex) { return IsFloatingStartScc(Sccs[SccIndex]); });
+	RankSccsTopologically(MoveTemp(Ready));
+	if (Settings.bFloatingStartsBesideReader) { PlaceFloatingStartsBesideReaders(FloatingStarts); }
+	CopySccRanksToNodes();
+}
+
+void FLayoutBuilder::LinkSccs()
 {
 	for (const FExecutionEdgeState& Edge : ExecutionEdges)
 	{
@@ -1725,24 +3459,29 @@ void FLayoutBuilder::RankExecutionSccs()
 			++Sccs[Target].InDegree;
 		}
 	}
+}
 
-	TArray<int32> FloatingStarts;
-	TArray<int32> Ready;
+TArray<int32> FLayoutBuilder::SccsWithoutInputs() const
+{
+	TArray<int32> Sources;
 	for (int32 SccIndex = 0; SccIndex < Sccs.Num(); ++SccIndex)
 	{
-		const FSccState& Scc = Sccs[SccIndex];
-		if (Scc.InDegree != 0) { continue; }
-		Ready.Add(SccIndex);
-		const bool bFloating = Scc.Nodes.Num() == 1 && !Scc.Out.IsEmpty()
-							&& Nodes[Scc.Nodes[0]].Ports.ContainsByPredicate(
-								[](const FPortState& Port)
-								{
-									return Port.Snapshot.Kind == EPortKind::Execution
-										&& Port.Snapshot.Direction == EPortDirection::Input;
-								}
-							);
-		if (bFloating) { FloatingStarts.Add(SccIndex); }
+		if (Sccs[SccIndex].InDegree == 0) { Sources.Add(SccIndex); }
 	}
+	return Sources;
+}
+
+bool FLayoutBuilder::IsFloatingStartScc(const FSccState& Scc) const
+{
+	return Scc.Nodes.Num() == 1 && !Scc.Out.IsEmpty()
+		&& Nodes[Scc.Nodes[0]].Ports.ContainsByPredicate(
+			[](const FPortState& Port)
+			{ return Port.Snapshot.Kind == EPortKind::Execution && Port.Snapshot.Direction == EPortDirection::Input; }
+		);
+}
+
+void FLayoutBuilder::RankSccsTopologically(TArray<int32> Ready)
+{
 	while (!Ready.IsEmpty())
 	{
 		Ready.Sort([this](const int32 A, const int32 B) { return StableLess(Sccs[A].StableKey, Sccs[B].StableKey); });
@@ -1755,19 +3494,23 @@ void FLayoutBuilder::RankExecutionSccs()
 			if (Sccs[Target].InDegree == 0) { Ready.Add(Target); }
 		}
 	}
-	if (Settings.bFloatingStartsBesideReader)
-	{
-		for (const int32 SccIndex : FloatingStarts)
-		{
-			int32 Reader = TNumericLimits<int32>::Max();
-			for (const int32 Target : Sccs[SccIndex].Out)
-			{
-				Reader = FMath::Min(Reader, Sccs[Target].Rank);
-			}
-			Sccs[SccIndex].Rank = FMath::Max(Sccs[SccIndex].Rank, Reader - 1);
-		}
-	}
+}
 
+void FLayoutBuilder::PlaceFloatingStartsBesideReaders(const TConstArrayView<int32> FloatingStarts)
+{
+	for (const int32 SccIndex : FloatingStarts)
+	{
+		int32 Reader = TNumericLimits<int32>::Max();
+		for (const int32 Target : Sccs[SccIndex].Out)
+		{
+			Reader = FMath::Min(Reader, Sccs[Target].Rank);
+		}
+		Sccs[SccIndex].Rank = FMath::Max(Sccs[SccIndex].Rank, Reader - 1);
+	}
+}
+
+void FLayoutBuilder::CopySccRanksToNodes()
+{
 	for (const FSccState& Scc : Sccs)
 	{
 		for (const int32 NodeIndex : Scc.Nodes)
@@ -1779,99 +3522,132 @@ void FLayoutBuilder::RankExecutionSccs()
 
 void FLayoutBuilder::RankLoopBodies()
 {
-	if (!UsesDocumentRule(Settings.bRankLoopBodies)
+	if (!UsesDocumentRule(EDocumentRule::RankLoopBodies)
 		|| !Sccs.ContainsByPredicate([](const FSccState& Scc) { return Scc.Nodes.Num() > 1; }))
 	{
 		return;
 	}
-	// In each cycle a depth-first walk from its entries, in stable order and exec pin order, marks the
-	// edges that reach a node still on the walk: they close the cycle and are the only backward ones.
-	TSet<int32> BackEdges;
-	const auto OutEdgesInOrder = [this](const int32 NodeIndex)
+	const FForwardExecutionGraph Forward = ForwardExecutionGraph(FindLoopBackEdges());
+	TArray<int32> NodeRanks = LongestPathRanks(Forward.Out, Forward.InDegree);
+	if (Settings.bFloatingStartsBesideReader) { PullFloatingStartsBesideReaders(Forward.Out, NodeRanks); }
+	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
 	{
-		TArray<int32> Edges = Nodes[NodeIndex].ExecutionOut;
-		Edges.Sort(
-			[this](const int32 A, const int32 B)
-			{
-				const FExecutionEdgeState& Left = ExecutionEdges[A];
-				const FExecutionEdgeState& Right = ExecutionEdges[B];
-				const int32 LeftOrder = GetPort(Left.SourceNode, Left.SourcePort).Snapshot.SemanticOrder;
-				const int32 RightOrder = GetPort(Right.SourceNode, Right.SourcePort).Snapshot.SemanticOrder;
-				if (LeftOrder != RightOrder) { return LeftOrder < RightOrder; }
-				return StableLess(Nodes[Left.TargetNode].Snapshot.Key.Value, Nodes[Right.TargetNode].Snapshot.Key.Value);
-			}
-		);
-		return Edges;
-	};
+		if (IsExecutionParticipant(Nodes[NodeIndex])) { Nodes[NodeIndex].Rank = NodeRanks[NodeIndex]; }
+	}
+}
+
+TSet<int32> FLayoutBuilder::FindLoopBackEdges() const
+{
+	TSet<int32> BackEdges;
 	for (const FSccState& Scc : Sccs)
 	{
-		if (Scc.Nodes.Num() == 1)
+		if (Scc.Nodes.Num() == 1) { AddSelfLoops(Scc.Nodes[0], BackEdges); }
+		else
 		{
-			for (const int32 EdgeIndex : Nodes[Scc.Nodes[0]].ExecutionOut)
-			{
-				if (ExecutionEdges[EdgeIndex].TargetNode == Scc.Nodes[0]) { BackEdges.Add(EdgeIndex); }
-			}
-			continue;
-		}
-		const int32 SccIndex = Nodes[Scc.Nodes[0]].Scc;
-		TArray<int32> Entries;
-		for (const int32 NodeIndex : Scc.Nodes)
-		{
-			const bool bEntered = Nodes[NodeIndex].ExecutionIn.ContainsByPredicate(
-				[this, SccIndex](const int32 EdgeIndex)
-				{ return Nodes[ExecutionEdges[EdgeIndex].SourceNode].Scc != SccIndex; }
-			);
-			if (bEntered) { Entries.Add(NodeIndex); }
-		}
-		if (Entries.IsEmpty()) { Entries.Add(Scc.Nodes[0]); }
-		TMap<int32, uint8> State;
-		for (const int32 Entry : Entries)
-		{
-			if (State.Contains(Entry)) { continue; }
-			TArray<TPair<int32, TArray<int32>>> Walk;
-			State.Add(Entry, 1);
-			Walk.Emplace(Entry, OutEdgesInOrder(Entry));
-			while (!Walk.IsEmpty())
-			{
-				TPair<int32, TArray<int32>>& Top = Walk.Last();
-				if (Top.Value.IsEmpty())
-				{
-					State.Add(Top.Key, 2);
-					Walk.Pop(EAllowShrinking::No);
-					continue;
-				}
-				const int32 EdgeIndex = Top.Value[0];
-				Top.Value.RemoveAt(0, 1, EAllowShrinking::No);
-				const int32 Target = ExecutionEdges[EdgeIndex].TargetNode;
-				if (Nodes[Target].Scc != SccIndex) { continue; }
-				const uint8* TargetState = State.Find(Target);
-				if (TargetState == nullptr)
-				{
-					State.Add(Target, 1);
-					Walk.Emplace(Target, OutEdgesInOrder(Target));
-				}
-				else if (*TargetState == 1) { BackEdges.Add(EdgeIndex); }
-			}
+			AddSccBackEdges(Scc, BackEdges);
 		}
 	}
+	return BackEdges;
+}
 
-	// Longest-path columns over the remaining edges, as RankExecutionSccs does for the condensation.
-	TArray<TArray<int32>> Out;
-	Out.SetNum(Nodes.Num());
-	TArray<int32> InDegree;
-	InDegree.Init(0, Nodes.Num());
-	TArray<int32> NodeRanks;
-	NodeRanks.Init(0, Nodes.Num());
+void FLayoutBuilder::AddSelfLoops(const int32 NodeIndex, TSet<int32>& BackEdges) const
+{
+	for (const int32 EdgeIndex : Nodes[NodeIndex].ExecutionOut)
+	{
+		if (ExecutionEdges[EdgeIndex].TargetNode == NodeIndex) { BackEdges.Add(EdgeIndex); }
+	}
+}
+
+void FLayoutBuilder::AddSccBackEdges(const FSccState& Scc, TSet<int32>& BackEdges) const
+{
+	const int32 SccIndex = Nodes[Scc.Nodes[0]].Scc;
+	TMap<int32, EWalkState> State;
+	for (const int32 Entry : SccEntries(Scc, SccIndex))
+	{
+		if (!State.Contains(Entry)) { WalkSccFrom(Entry, SccIndex, State, BackEdges); }
+	}
+}
+
+TArray<int32> FLayoutBuilder::SccEntries(const FSccState& Scc, const int32 SccIndex) const
+{
+	TArray<int32> Entries;
+	for (const int32 NodeIndex : Scc.Nodes)
+	{
+		const bool bEntered = Nodes[NodeIndex].ExecutionIn.ContainsByPredicate(
+			[this, SccIndex](const int32 EdgeIndex)
+			{ return Nodes[ExecutionEdges[EdgeIndex].SourceNode].Scc != SccIndex; }
+		);
+		if (bEntered) { Entries.Add(NodeIndex); }
+	}
+	if (Entries.IsEmpty()) { Entries.Add(Scc.Nodes[0]); }
+	return Entries;
+}
+
+void FLayoutBuilder::WalkSccFrom(const int32 Entry, const int32 SccIndex, TMap<int32, EWalkState>& State, TSet<int32>& BackEdges) const
+{
+	TArray<TPair<int32, TArray<int32>>> Walk;
+	State.Add(Entry, EWalkState::Open);
+	Walk.Emplace(Entry, ExecutionOutInPortOrder(Entry));
+	while (!Walk.IsEmpty())
+	{
+		TPair<int32, TArray<int32>>& Top = Walk.Last();
+		if (Top.Value.IsEmpty())
+		{
+			State.Add(Top.Key, EWalkState::Closed);
+			Walk.Pop(EAllowShrinking::No);
+			continue;
+		}
+		const int32 EdgeIndex = Top.Value[0];
+		Top.Value.RemoveAt(0, 1, EAllowShrinking::No);
+		const int32 Target = ExecutionEdges[EdgeIndex].TargetNode;
+		if (Nodes[Target].Scc != SccIndex) { continue; }
+		const EWalkState* TargetState = State.Find(Target);
+		if (TargetState == nullptr)
+		{
+			State.Add(Target, EWalkState::Open);
+			Walk.Emplace(Target, ExecutionOutInPortOrder(Target));
+		}
+		else if (*TargetState == EWalkState::Open) { BackEdges.Add(EdgeIndex); }
+	}
+}
+
+TArray<int32> FLayoutBuilder::ExecutionOutInPortOrder(const int32 NodeIndex) const
+{
+	TArray<int32> Edges = Nodes[NodeIndex].ExecutionOut;
+	Edges.Sort([this](const int32 A, const int32 B) { return ExecutionOutLess(A, B); });
+	return Edges;
+}
+
+bool FLayoutBuilder::ExecutionOutLess(const int32 A, const int32 B) const
+{
+	const FExecutionEdgeState& Left = ExecutionEdges[A];
+	const FExecutionEdgeState& Right = ExecutionEdges[B];
+	const int32 LeftOrder = GetPort(Left.SourceNode, Left.SourcePort).Snapshot.SemanticOrder;
+	const int32 RightOrder = GetPort(Right.SourceNode, Right.SourcePort).Snapshot.SemanticOrder;
+	if (LeftOrder != RightOrder) { return LeftOrder < RightOrder; }
+	return StableLess(Nodes[Left.TargetNode].Snapshot.Key.Value, Nodes[Right.TargetNode].Snapshot.Key.Value);
+}
+
+FForwardExecutionGraph FLayoutBuilder::ForwardExecutionGraph(const TSet<int32>& BackEdges) const
+{
+	FForwardExecutionGraph Forward;
+	Forward.Out.SetNum(Nodes.Num());
+	Forward.InDegree.Init(0, Nodes.Num());
 	for (int32 EdgeIndex = 0; EdgeIndex < ExecutionEdges.Num(); ++EdgeIndex)
 	{
 		const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
 		if (BackEdges.Contains(EdgeIndex) || Edge.SourceNode == Edge.TargetNode) { continue; }
-		if (!Out[Edge.SourceNode].Contains(Edge.TargetNode))
-		{
-			Out[Edge.SourceNode].Add(Edge.TargetNode);
-			++InDegree[Edge.TargetNode];
-		}
+		if (Forward.Out[Edge.SourceNode].Contains(Edge.TargetNode)) { continue; }
+		Forward.Out[Edge.SourceNode].Add(Edge.TargetNode);
+		++Forward.InDegree[Edge.TargetNode];
 	}
+	return Forward;
+}
+
+TArray<int32> FLayoutBuilder::LongestPathRanks(const TArray<TArray<int32>>& Out, TArray<int32> InDegree) const
+{
+	TArray<int32> NodeRanks;
+	NodeRanks.Init(0, Nodes.Num());
 	TArray<int32> Ready;
 	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
 	{
@@ -1889,41 +3665,57 @@ void FLayoutBuilder::RankLoopBodies()
 			if (--InDegree[Target] == 0) { Ready.Add(Target); }
 		}
 	}
-	if (Settings.bFloatingStartsBesideReader)
-	{
-		for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
-		{
-			const FNodeState& Node = Nodes[NodeIndex];
-			const bool bEnteredFromOtherNode =
-				Node.ExecutionIn.ContainsByPredicate([this, NodeIndex](const int32 EdgeIndex)
-													 { return ExecutionEdges[EdgeIndex].SourceNode != NodeIndex; });
-			if (!IsExecutionParticipant(Node) || Node.Scc == INDEX_NONE || Sccs[Node.Scc].Nodes.Num() != 1
-				|| bEnteredFromOtherNode || Out[NodeIndex].IsEmpty())
-			{
-				continue;
-			}
-			const bool bHasExecInput = Node.Ports.ContainsByPredicate(
-				[](const FPortState& Port)
-				{
-					return Port.Snapshot.Kind == EPortKind::Execution && Port.Snapshot.Direction == EPortDirection::Input;
-				}
-			);
-			if (!bHasExecInput) { continue; }
-			int32 Reader = TNumericLimits<int32>::Max();
-			for (const int32 Target : Out[NodeIndex])
-			{
-				Reader = FMath::Min(Reader, NodeRanks[Target]);
-			}
-			NodeRanks[NodeIndex] = FMath::Max(NodeRanks[NodeIndex], Reader - 1);
-		}
-	}
+	return NodeRanks;
+}
+
+void FLayoutBuilder::PullFloatingStartsBesideReaders(const TArray<TArray<int32>>& Out, TArray<int32>& NodeRanks) const
+{
 	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
 	{
-		if (IsExecutionParticipant(Nodes[NodeIndex])) { Nodes[NodeIndex].Rank = NodeRanks[NodeIndex]; }
+		if (!IsFloatingLoopStart(NodeIndex, Out)) { continue; }
+		int32 Reader = TNumericLimits<int32>::Max();
+		for (const int32 Target : Out[NodeIndex])
+		{
+			Reader = FMath::Min(Reader, NodeRanks[Target]);
+		}
+		NodeRanks[NodeIndex] = FMath::Max(NodeRanks[NodeIndex], Reader - 1);
 	}
 }
 
+bool FLayoutBuilder::IsFloatingLoopStart(const int32 NodeIndex, const TArray<TArray<int32>>& Out) const
+{
+	const FNodeState& Node = Nodes[NodeIndex];
+	const bool bEnteredFromOtherNode =
+		Node.ExecutionIn.ContainsByPredicate([this, NodeIndex](const int32 EdgeIndex)
+											 { return ExecutionEdges[EdgeIndex].SourceNode != NodeIndex; });
+	if (!IsExecutionParticipant(Node) || Node.Scc == INDEX_NONE || Sccs[Node.Scc].Nodes.Num() != 1
+		|| bEnteredFromOtherNode || Out[NodeIndex].IsEmpty())
+	{
+		return false;
+	}
+	return HasExecutionInput(NodeIndex);
+}
+
+bool FLayoutBuilder::HasExecutionInput(const int32 NodeIndex) const
+{
+	return Nodes[NodeIndex].Ports.ContainsByPredicate(
+		[](const FPortState& Port)
+		{ return Port.Snapshot.Kind == EPortKind::Execution && Port.Snapshot.Direction == EPortDirection::Input; }
+	);
+}
+
 void FLayoutBuilder::BuildExecutionVertices()
+{
+	AddNodeVertices();
+	for (int32 EdgeIndex = 0; EdgeIndex < ExecutionEdges.Num(); ++EdgeIndex)
+	{
+		ChainExecutionEdge(EdgeIndex);
+	}
+	if (UsesDataVirtualChains()) { BuildDataVirtualChains(); }
+	AssignVerticesToComponents();
+}
+
+void FLayoutBuilder::AddNodeVertices()
 {
 	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
 	{
@@ -1939,54 +3731,71 @@ void FLayoutBuilder::BuildExecutionVertices()
 		Vertex.bHasOriginalPosition = Node.Snapshot.bHasOriginalPosition;
 		Node.Vertex = Vertices.Add(MoveTemp(Vertex));
 	}
+}
 
-	for (int32 EdgeIndex = 0; EdgeIndex < ExecutionEdges.Num(); ++EdgeIndex)
+void FLayoutBuilder::ChainExecutionEdge(const int32 EdgeIndex)
+{
+	FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
+	const int32 SourceVertex = Nodes[Edge.SourceNode].Vertex;
+	const int32 TargetVertex = Nodes[Edge.TargetNode].Vertex;
+	Edge.Chain.Add(SourceVertex);
+	const int32 SourceRank = Vertices[SourceVertex].Rank;
+	const int32 TargetRank = Vertices[TargetVertex].Rank;
+	for (int32 Rank = SourceRank + 1; Rank < TargetRank; ++Rank)
 	{
-		FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
-		const int32 SourceVertex = Nodes[Edge.SourceNode].Vertex;
-		const int32 TargetVertex = Nodes[Edge.TargetNode].Vertex;
-		Edge.Chain.Add(SourceVertex);
-		const int32 SourceRank = Vertices[SourceVertex].Rank;
-		const int32 TargetRank = Vertices[TargetVertex].Rank;
-		for (int32 Rank = SourceRank + 1; Rank < TargetRank; ++Rank)
-		{
-			FVertexState Virtual;
-			Virtual.StableKey = FString::Printf(TEXT("V|%s|%08d"), *Edge.Snapshot.Key.Value, Rank);
-			Virtual.bVirtual = true;
-			Virtual.Component = Nodes[Edge.SourceNode].Component;
-			Virtual.Rank = Rank;
-			const FNodeSnapshot& SourceNode = Nodes[Edge.SourceNode].Snapshot;
-			const FNodeSnapshot& TargetNode = Nodes[Edge.TargetNode].Snapshot;
-			Virtual.bHasOriginalPosition = SourceNode.bHasOriginalPosition && TargetNode.bHasOriginalPosition;
-			if (Virtual.bHasOriginalPosition)
-			{
-				const double Alpha = static_cast<double>(Rank - SourceRank)
-								   / static_cast<double>(FMath::Max(1, TargetRank - SourceRank));
-				Virtual.OriginalPosition = FMath::Lerp(SourceNode.OriginalPosition, TargetNode.OriginalPosition, Alpha);
-			}
-			Edge.Chain.Add(Vertices.Add(MoveTemp(Virtual)));
-			++Plan.Statistics.VirtualNodeCount;
-		}
-		Edge.Chain.Add(TargetVertex);
-
-		const FPortSnapshot& SourcePort = GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot;
-		const FPortSnapshot& TargetPort = GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot;
-		for (int32 ChainIndex = 0; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
-		{
-			FSegmentState Segment;
-			Segment.ExecutionEdge = EdgeIndex;
-			Segment.SourceVertex = Edge.Chain[ChainIndex];
-			Segment.TargetVertex = Edge.Chain[ChainIndex + 1];
-			Segment.SourcePortY = ChainIndex == 0 ? SourcePort.Offset.Y : 0.0;
-			Segment.TargetPortY = ChainIndex + 2 == Edge.Chain.Num() ? TargetPort.Offset.Y : 0.0;
-			Segment.SourcePortOrder = ChainIndex == 0 ? SourcePort.SemanticOrder : 0;
-			Segment.TargetPortOrder = ChainIndex + 2 == Edge.Chain.Num() ? TargetPort.SemanticOrder : 0;
-			const int32 SegmentIndex = Segments.Add(MoveTemp(Segment));
-			Vertices[Segments[SegmentIndex].SourceVertex].OutSegments.Add(SegmentIndex);
-			Vertices[Segments[SegmentIndex].TargetVertex].InSegments.Add(SegmentIndex);
-		}
+		Edge.Chain.Add(AddVirtualExecutionVertex(Edge, SourceRank, TargetRank, Rank));
 	}
+	Edge.Chain.Add(TargetVertex);
+	AddExecutionSegments(EdgeIndex);
+}
 
+int32 FLayoutBuilder::AddVirtualExecutionVertex(
+	const FExecutionEdgeState& Edge, const int32 SourceRank, const int32 TargetRank, const int32 Rank
+)
+{
+	FVertexState Virtual;
+	Virtual.StableKey = FString::Printf(TEXT("V|%s|%08d"), *Edge.Snapshot.Key.Value, Rank);
+	Virtual.bVirtual = true;
+	Virtual.Component = Nodes[Edge.SourceNode].Component;
+	Virtual.Rank = Rank;
+	const FNodeSnapshot& SourceNode = Nodes[Edge.SourceNode].Snapshot;
+	const FNodeSnapshot& TargetNode = Nodes[Edge.TargetNode].Snapshot;
+	Virtual.bHasOriginalPosition = SourceNode.bHasOriginalPosition && TargetNode.bHasOriginalPosition;
+	if (Virtual.bHasOriginalPosition)
+	{
+		const double Alpha = static_cast<double>(Rank - SourceRank)
+						   / static_cast<double>(FMath::Max(1, TargetRank - SourceRank));
+		Virtual.OriginalPosition = FMath::Lerp(SourceNode.OriginalPosition, TargetNode.OriginalPosition, Alpha);
+	}
+	++Plan.Statistics.VirtualNodeCount;
+	return Vertices.Add(MoveTemp(Virtual));
+}
+
+void FLayoutBuilder::AddExecutionSegments(const int32 EdgeIndex)
+{
+	const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
+	const FPortSnapshot& SourcePort = GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot;
+	const FPortSnapshot& TargetPort = GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot;
+	for (int32 ChainIndex = 0; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
+	{
+		const bool bFirst = ChainIndex == 0;
+		const bool bLast = ChainIndex + 2 == Edge.Chain.Num();
+		FSegmentState Segment;
+		Segment.ExecutionEdge = EdgeIndex;
+		Segment.SourceVertex = Edge.Chain[ChainIndex];
+		Segment.TargetVertex = Edge.Chain[ChainIndex + 1];
+		Segment.SourcePortY = bFirst ? SourcePort.Offset.Y : 0.0;
+		Segment.TargetPortY = bLast ? TargetPort.Offset.Y : 0.0;
+		Segment.SourcePortOrder = bFirst ? SourcePort.SemanticOrder : 0;
+		Segment.TargetPortOrder = bLast ? TargetPort.SemanticOrder : 0;
+		const int32 SegmentIndex = Segments.Add(MoveTemp(Segment));
+		Vertices[Segments[SegmentIndex].SourceVertex].OutSegments.Add(SegmentIndex);
+		Vertices[Segments[SegmentIndex].TargetVertex].InSegments.Add(SegmentIndex);
+	}
+}
+
+void FLayoutBuilder::AssignVerticesToComponents()
+{
 	for (int32 VertexIndex = 0; VertexIndex < Vertices.Num(); ++VertexIndex)
 	{
 		Components[Vertices[VertexIndex].Component].Vertices.Add(VertexIndex);
@@ -2009,6 +3818,7 @@ void FLayoutBuilder::BuildComponentLayers(FComponentState& Component)
 	Component.Layers.SetNum(MaximumRank + 1);
 	for (const int32 VertexIndex : Component.Vertices)
 	{
+		if (Vertices[VertexIndex].bData) { continue; }
 		Component.Layers[Vertices[VertexIndex].Rank].Add(VertexIndex);
 	}
 	for (TArray<int32>& Layer : Component.Layers)
@@ -2020,11 +3830,146 @@ void FLayoutBuilder::BuildComponentLayers(FComponentState& Component)
 										: StableLess(Vertices[A].StableKey, Vertices[B].StableKey);
 			}
 		);
-		for (int32 Order = 0; Order < Layer.Num(); ++Order)
-		{
-			Vertices[Layer[Order]].Order = Order;
-		}
+		RenumberLayer(Layer, 0);
 	}
+}
+
+[[nodiscard]]
+FVertexState MakeDataVirtualVertex(const FNodeState& Source, const FPortSnapshot& SourcePort, const int32 Rank)
+{
+	FVertexState Virtual;
+	Virtual.StableKey = FString::Printf(TEXT("D|%s|%s|%08d"), *Source.Snapshot.Key.Value, *SourcePort.Key.Value, Rank);
+	Virtual.bVirtual = true;
+	Virtual.bData = true;
+	Virtual.Component = Source.Component;
+	Virtual.Rank = Rank;
+	return Virtual;
+}
+
+void FLayoutBuilder::BuildDataVirtualChains()
+{
+	GroupLongDataEdgesBySourcePort();
+	DataChains.Sort([this](const FDataChainState& A, const FDataChainState& B) { return DataChainLess(A, B); });
+	for (int32 ChainIndex = 0; ChainIndex < DataChains.Num(); ++ChainIndex)
+	{
+		ExpandDataChain(ChainIndex);
+	}
+}
+
+void FLayoutBuilder::GroupLongDataEdgesBySourcePort()
+{
+	TMap<uint64, int32> ChainByPort;
+	for (int32 EdgeIndex = 0; EdgeIndex < DataEdges.Num(); ++EdgeIndex)
+	{
+		if (!NeedsDataVirtualChain(DataEdges[EdgeIndex])) { continue; }
+		AddEdgeToDataChain(FindOrAddDataChain(ChainByPort, DataEdges[EdgeIndex]), EdgeIndex);
+	}
+}
+
+bool FLayoutBuilder::NeedsDataVirtualChain(const FDataEdgeState& Edge) const
+{
+	const FNodeState& Source = Nodes[Edge.SourceNode];
+	const FNodeState& Target = Nodes[Edge.TargetNode];
+	const bool bBothRanked = Source.Vertex != INDEX_NONE && Target.Vertex != INDEX_NONE;
+	if (!bBothRanked || Source.Component != Target.Component) { return false; }
+	return Vertices[Target.Vertex].Rank - Vertices[Source.Vertex].Rank >= 2;
+}
+
+int32 FLayoutBuilder::FindOrAddDataChain(TMap<uint64, int32>& ChainByPort, const FDataEdgeState& Edge)
+{
+	const uint64 PortKey = static_cast<uint64>(static_cast<uint32>(Edge.SourceNode)) << 32
+						 | static_cast<uint32>(Edge.SourcePort);
+	if (const int32* Found = ChainByPort.Find(PortKey)) { return *Found; }
+	const int32 ChainIndex = DataChains.AddDefaulted();
+	ChainByPort.Add(PortKey, ChainIndex);
+	DataChains[ChainIndex].SourceNode = Edge.SourceNode;
+	DataChains[ChainIndex].SourcePort = Edge.SourcePort;
+	return ChainIndex;
+}
+
+void FLayoutBuilder::AddEdgeToDataChain(const int32 ChainIndex, const int32 EdgeIndex)
+{
+	FDataChainState& Chain = DataChains[ChainIndex];
+	const int32 TargetRank = Vertices[Nodes[DataEdges[EdgeIndex].TargetNode].Vertex].Rank;
+	Chain.Edges.Add(EdgeIndex);
+	Chain.LastRank = FMath::Max(Chain.LastRank, TargetRank - 1);
+}
+
+bool FLayoutBuilder::DataChainLess(const FDataChainState& A, const FDataChainState& B) const
+{
+	if (A.SourceNode != B.SourceNode)
+	{
+		return StableLess(Nodes[A.SourceNode].Snapshot.Key.Value, Nodes[B.SourceNode].Snapshot.Key.Value);
+	}
+	const FPortSnapshot& Left = GetPort(A.SourceNode, A.SourcePort).Snapshot;
+	const FPortSnapshot& Right = GetPort(B.SourceNode, B.SourcePort).Snapshot;
+	if (Left.Offset.Y != Right.Offset.Y) { return Left.Offset.Y < Right.Offset.Y; }
+	if (Left.SemanticOrder != Right.SemanticOrder) { return Left.SemanticOrder < Right.SemanticOrder; }
+	return StableLess(Left.Key.Value, Right.Key.Value);
+}
+
+void FLayoutBuilder::ExpandDataChain(const int32 ChainIndex)
+{
+	AddVirtualVerticesToDataChain(ChainIndex);
+	AddDataChainHops(ChainIndex);
+	for (const int32 EdgeIndex : DataChains[ChainIndex].Edges)
+	{
+		AttachDataEdgeToChain(ChainIndex, EdgeIndex);
+	}
+}
+
+void FLayoutBuilder::AddVirtualVerticesToDataChain(const int32 ChainIndex)
+{
+	FDataChainState& Chain = DataChains[ChainIndex];
+	const FNodeState& Source = Nodes[Chain.SourceNode];
+	const FPortSnapshot& SourcePort = GetPort(Chain.SourceNode, Chain.SourcePort).Snapshot;
+	const int32 SourceRank = Vertices[Source.Vertex].Rank;
+	Chain.Vertices.Add(Source.Vertex);
+	for (int32 Rank = SourceRank + 1; Rank <= Chain.LastRank; ++Rank)
+	{
+		Chain.Vertices.Add(Vertices.Add(MakeDataVirtualVertex(Source, SourcePort, Rank)));
+		++Plan.Statistics.DataVirtualNodeCount;
+	}
+}
+
+void FLayoutBuilder::AddDataChainHops(const int32 ChainIndex)
+{
+	FDataChainState& Chain = DataChains[ChainIndex];
+	for (int32 Index = 0; Index + 1 < Chain.Vertices.Num(); ++Index)
+	{
+		Chain.Hops.Add(AddDataHop(ChainIndex, Chain.Vertices[Index], Chain.Vertices[Index + 1]));
+	}
+	if (Chain.Hops.IsEmpty()) { return; }
+	const FPortSnapshot& SourcePort = GetPort(Chain.SourceNode, Chain.SourcePort).Snapshot;
+	Segments[Chain.Hops[0]].SourcePortY = SourcePort.Offset.Y;
+	Segments[Chain.Hops[0]].SourcePortOrder = SourcePort.SemanticOrder;
+}
+
+int32 FLayoutBuilder::AddDataHop(const int32 ChainIndex, const int32 SourceVertex, const int32 TargetVertex)
+{
+	FSegmentState Segment;
+	Segment.DataChain = ChainIndex;
+	Segment.SourceVertex = SourceVertex;
+	Segment.TargetVertex = TargetVertex;
+	const int32 SegmentIndex = Segments.Add(MoveTemp(Segment));
+	Vertices[SourceVertex].OutSegments.Add(SegmentIndex);
+	Vertices[TargetVertex].InSegments.Add(SegmentIndex);
+	return SegmentIndex;
+}
+
+void FLayoutBuilder::AttachDataEdgeToChain(const int32 ChainIndex, const int32 EdgeIndex)
+{
+	const FDataChainState& Chain = DataChains[ChainIndex];
+	FDataEdgeState& Edge = DataEdges[EdgeIndex];
+	const int32 SourceRank = Vertices[Nodes[Chain.SourceNode].Vertex].Rank;
+	const int32 TargetVertex = Nodes[Edge.TargetNode].Vertex;
+	const int32 Last = Vertices[TargetVertex].Rank - 1 - SourceRank;
+	Edge.Chain = TArray<int32>(Chain.Vertices.GetData(), Last + 1);
+	Edge.Chain.Add(TargetVertex);
+	Edge.EndHop = AddDataHop(ChainIndex, Chain.Vertices[Last], TargetVertex);
+	const FPortSnapshot& TargetPort = GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot;
+	Segments[Edge.EndHop].TargetPortY = TargetPort.Offset.Y;
+	Segments[Edge.EndHop].TargetPortOrder = TargetPort.SemanticOrder;
 }
 
 int32 FLayoutBuilder::FirstDownstreamVertex(const FExecutionEdgeState& Edge) const
@@ -2058,256 +4003,264 @@ void FLayoutBuilder::BuildBranchConstraints()
 	}
 }
 
-void FLayoutBuilder::SortLayerByNeighbours(TArray<int32>& Layer, const bool bUseIncoming, const bool bMedianFirst)
+namespace
+{
+enum class EMetricOrder : uint8
+{
+	Before,
+	After,
+	Tied,
+};
+
+template<typename TValue>
+[[nodiscard]]
+EMetricOrder CompareValues(const TValue& Left, const TValue& Right)
+{
+	if (Left != Right) { return Left < Right ? EMetricOrder::Before : EMetricOrder::After; }
+	return EMetricOrder::Tied;
+}
+
+[[nodiscard]]
+EMetricOrder CompareNeighbourMetrics(
+	const FNeighbourMetric& Left, const FNeighbourMetric& Right, const EOrderingPrimaryMetric PrimaryMetric
+)
+{
+	if (Left.bConnected != Right.bConnected) { return Left.bConnected ? EMetricOrder::Before : EMetricOrder::After; }
+	const bool bMedianFirst = PrimaryMetric == EOrderingPrimaryMetric::Median;
+	const EMetricOrder Primary =
+		CompareValues(bMedianFirst ? Left.Median : Left.Barycenter, bMedianFirst ? Right.Median : Right.Barycenter);
+	if (Primary != EMetricOrder::Tied) { return Primary; }
+	const EMetricOrder Secondary =
+		CompareValues(bMedianFirst ? Left.Barycenter : Left.Median, bMedianFirst ? Right.Barycenter : Right.Median);
+	if (Secondary != EMetricOrder::Tied) { return Secondary; }
+	return CompareValues(Left.PreviousOrder, Right.PreviousOrder);
+}
+
+[[nodiscard]]
+double MeanOf(const TArray<double>& Values)
+{
+	double Sum = 0.0;
+	for (const double Value : Values)
+	{
+		Sum += Value;
+	}
+	return Sum / static_cast<double>(Values.Num());
+}
+} // namespace
+
+void FLayoutBuilder::SortLayerByNeighbours(
+	TArray<int32>& Layer, const ENeighbourSide NeighbourSide, const EOrderingPrimaryMetric PrimaryMetric
+)
 {
 	TMap<int32, FNeighbourMetric> Metrics;
 	for (const int32 VertexIndex : Layer)
 	{
-		const FVertexState& Vertex = Vertices[VertexIndex];
-		const TArray<int32>& SegmentIndices = bUseIncoming ? Vertex.InSegments : Vertex.OutSegments;
-		TArray<double> Values;
-		for (const int32 SegmentIndex : SegmentIndices)
-		{
-			const FSegmentState& Segment = Segments[SegmentIndex];
-			const int32 Neighbour = bUseIncoming ? Segment.SourceVertex : Segment.TargetVertex;
-			const int32 ExpectedRank = bUseIncoming ? Vertex.Rank - 1 : Vertex.Rank + 1;
-			if (Vertices[Neighbour].Rank != ExpectedRank) { continue; }
-			const int32 PortOrder = bUseIncoming ? Segment.TargetPortOrder : Segment.SourcePortOrder;
-			Values.Add(static_cast<double>(Vertices[Neighbour].Order) + static_cast<double>(PortOrder) * 0.000001);
-		}
-		FNeighbourMetric Metric;
-		Metric.PreviousOrder = Vertex.Order;
-		Metric.bConnected = !Values.IsEmpty();
-		if (Metric.bConnected)
-		{
-			double Sum = 0.0;
-			for (const double Value : Values)
-			{
-				Sum += Value;
-			}
-			Metric.Barycenter = Sum / static_cast<double>(Values.Num());
-			Metric.Median = Private::Median(MoveTemp(Values));
-		}
-		Metrics.Add(VertexIndex, Metric);
+		Metrics.Add(VertexIndex, MeasureNeighbours(Vertices[VertexIndex], NeighbourSide));
 	}
-
 	Layer.Sort(
-		[this, &Metrics, bMedianFirst](const int32 A, const int32 B)
+		[this, &Metrics, PrimaryMetric](const int32 A, const int32 B)
 		{
-			const FNeighbourMetric& Left = Metrics.FindChecked(A);
-			const FNeighbourMetric& Right = Metrics.FindChecked(B);
-			if (Left.bConnected != Right.bConnected) { return Left.bConnected; }
-			const double LeftPrimary = bMedianFirst ? Left.Median : Left.Barycenter;
-			const double RightPrimary = bMedianFirst ? Right.Median : Right.Barycenter;
-			if (LeftPrimary != RightPrimary) { return LeftPrimary < RightPrimary; }
-			const double LeftSecondary = bMedianFirst ? Left.Barycenter : Left.Median;
-			const double RightSecondary = bMedianFirst ? Right.Barycenter : Right.Median;
-			if (LeftSecondary != RightSecondary) { return LeftSecondary < RightSecondary; }
-			if (Left.PreviousOrder != Right.PreviousOrder) { return Left.PreviousOrder < Right.PreviousOrder; }
-			return StableLess(Vertices[A].StableKey, Vertices[B].StableKey);
+			const EMetricOrder Order =
+				CompareNeighbourMetrics(Metrics.FindChecked(A), Metrics.FindChecked(B), PrimaryMetric);
+			if (Order == EMetricOrder::Tied) { return StableLess(Vertices[A].StableKey, Vertices[B].StableKey); }
+			return Order == EMetricOrder::Before;
 		}
 	);
 	ApplyHardOrder(Layer);
 }
 
+FNeighbourMetric FLayoutBuilder::MeasureNeighbours(const FVertexState& Vertex, const ENeighbourSide NeighbourSide) const
+{
+	const TArray<double> Values = NeighbourOrderValues(Vertex, NeighbourSide);
+	FNeighbourMetric Metric;
+	Metric.PreviousOrder = Vertex.Order;
+	Metric.bConnected = !Values.IsEmpty();
+	if (Metric.bConnected)
+	{
+		Metric.Barycenter = MeanOf(Values);
+		Metric.Median = Private::Median(Values);
+	}
+	return Metric;
+}
+
+TArray<double> FLayoutBuilder::NeighbourOrderValues(const FVertexState& Vertex, const ENeighbourSide NeighbourSide) const
+{
+	const TArray<int32>& SegmentIndices = NeighbourSide == ENeighbourSide::Incoming ? Vertex.InSegments
+																					: Vertex.OutSegments;
+	TArray<double> Values;
+	for (const int32 SegmentIndex : SegmentIndices)
+	{
+		if (const TOptional<double> Value = NeighbourOrderValue(Vertex, Segments[SegmentIndex], NeighbourSide))
+		{
+			Values.Add(*Value);
+		}
+	}
+	return Values;
+}
+
+TOptional<double> FLayoutBuilder::NeighbourOrderValue(
+	const FVertexState& Vertex, const FSegmentState& Segment, const ENeighbourSide NeighbourSide
+) const
+{
+	if (Segment.DataChain != INDEX_NONE) { return {}; }
+	const bool bIncoming = NeighbourSide == ENeighbourSide::Incoming;
+	const int32 Neighbour = bIncoming ? Segment.SourceVertex : Segment.TargetVertex;
+	const int32 ExpectedRank = bIncoming ? Vertex.Rank - 1 : Vertex.Rank + 1;
+	if (Vertices[Neighbour].Rank != ExpectedRank) { return {}; }
+	const int32 PortOrder = bIncoming ? Segment.TargetPortOrder : Segment.SourcePortOrder;
+	return static_cast<double>(Vertices[Neighbour].Order) + static_cast<double>(PortOrder) * 0.000001;
+}
+
+void AddLayerOrderConstraint(const FOrderConstraint& Constraint, FLayerOrderGraph& Graph)
+{
+	if (!Graph.DesiredOrder.Contains(Constraint.Before) || !Graph.DesiredOrder.Contains(Constraint.After)) { return; }
+	Graph.Out.FindOrAdd(Constraint.Before).Add(Constraint.After);
+	++Graph.InDegree.FindChecked(Constraint.After);
+}
+
+void ReleaseLayerSuccessors(const int32 VertexIndex, FLayerOrderGraph& Graph, TArray<int32>& Ready)
+{
+	const TArray<int32>* Targets = Graph.Out.Find(VertexIndex);
+	if (Targets == nullptr) { return; }
+	for (const int32 Target : *Targets)
+	{
+		int32& TargetDegree = Graph.InDegree.FindChecked(Target);
+		--TargetDegree;
+		if (TargetDegree == 0) { Ready.Add(Target); }
+	}
+}
+
 void FLayoutBuilder::ApplyHardOrder(TArray<int32>& Layer)
 {
-	TMap<int32, int32> DesiredOrder;
-	TMap<int32, int32> InDegree;
-	TMap<int32, TArray<int32>> Out;
+	FLayerOrderGraph Graph = BuildLayerOrderGraph(Layer);
+	TArray<int32> Ordered = TopologicalLayerOrder(Layer, Graph);
+	if (Ordered.Num() != Layer.Num()) { AppendUnorderedVertices(Layer, Graph, Ordered); }
+	Layer = MoveTemp(Ordered);
+	RenumberLayer(Layer, 0);
+}
+
+FLayerOrderGraph FLayoutBuilder::BuildLayerOrderGraph(const TArray<int32>& Layer) const
+{
+	FLayerOrderGraph Graph;
 	for (int32 Index = 0; Index < Layer.Num(); ++Index)
 	{
-		DesiredOrder.Add(Layer[Index], Index);
-		InDegree.Add(Layer[Index], 0);
+		Graph.DesiredOrder.Add(Layer[Index], Index);
+		Graph.InDegree.Add(Layer[Index], 0);
 	}
 	for (const TArray<FOrderConstraint>* Set : { &BranchConstraints, &JoinLaneConstraints })
 	{
 		for (const FOrderConstraint& Constraint : *Set)
 		{
-			if (DesiredOrder.Contains(Constraint.Before) && DesiredOrder.Contains(Constraint.After))
-			{
-				Out.FindOrAdd(Constraint.Before).Add(Constraint.After);
-				++InDegree.FindChecked(Constraint.After);
-			}
+			AddLayerOrderConstraint(Constraint, Graph);
 		}
 	}
+	return Graph;
+}
 
+void FLayoutBuilder::SortByDesiredOrder(TArray<int32>& Values, const TMap<int32, int32>& DesiredOrder) const
+{
+	Values.Sort(
+		[this, &DesiredOrder](const int32 A, const int32 B)
+		{
+			const int32 Left = DesiredOrder.FindChecked(A);
+			const int32 Right = DesiredOrder.FindChecked(B);
+			return Left == Right ? StableLess(Vertices[A].StableKey, Vertices[B].StableKey) : Left < Right;
+		}
+	);
+}
+
+TArray<int32> FLayoutBuilder::TopologicalLayerOrder(const TArray<int32>& Layer, FLayerOrderGraph& Graph) const
+{
 	TArray<int32> Ready;
 	for (const int32 VertexIndex : Layer)
 	{
-		if (InDegree.FindChecked(VertexIndex) == 0) { Ready.Add(VertexIndex); }
+		if (Graph.InDegree.FindChecked(VertexIndex) == 0) { Ready.Add(VertexIndex); }
 	}
-	const auto SortReady = [this, &DesiredOrder](TArray<int32>& Values)
-	{
-		Values.Sort(
-			[this, &DesiredOrder](const int32 A, const int32 B)
-			{
-				const int32 Left = DesiredOrder.FindChecked(A);
-				const int32 Right = DesiredOrder.FindChecked(B);
-				return Left == Right ? StableLess(Vertices[A].StableKey, Vertices[B].StableKey) : Left < Right;
-			}
-		);
-	};
-
 	TArray<int32> Ordered;
 	while (!Ready.IsEmpty())
 	{
-		SortReady(Ready);
+		SortByDesiredOrder(Ready, Graph.DesiredOrder);
 		const int32 VertexIndex = Ready[0];
 		Ready.RemoveAt(0, 1, EAllowShrinking::No);
 		Ordered.Add(VertexIndex);
-		if (const TArray<int32>* Targets = Out.Find(VertexIndex))
-		{
-			for (const int32 Target : *Targets)
-			{
-				int32& TargetDegree = InDegree.FindChecked(Target);
-				--TargetDegree;
-				if (TargetDegree == 0) { Ready.Add(Target); }
-			}
-		}
+		ReleaseLayerSuccessors(VertexIndex, Graph, Ready);
 	}
-
-	if (Ordered.Num() != Layer.Num())
-	{
-		TArray<int32> Remaining;
-		for (const int32 VertexIndex : Layer)
-		{
-			if (!Ordered.Contains(VertexIndex)) { Remaining.Add(VertexIndex); }
-		}
-		SortReady(Remaining);
-		Ordered.Append(Remaining);
-		if (!bReportedContradictoryBranchOrder)
-		{
-			bReportedContradictoryBranchOrder = true;
-			AddDiagnostic(
-				EDiagnosticSeverity::Warning,
-				EDiagnosticCode::ContradictoryBranchOrder,
-				Vertices[Remaining[0]].StableKey,
-				TEXT("Branch-output order constraints conflict; the stable desired order broke the cycle.")
-			);
-		}
-	}
-	Layer = MoveTemp(Ordered);
-	for (int32 Order = 0; Order < Layer.Num(); ++Order)
-	{
-		Vertices[Layer[Order]].Order = Order;
-	}
+	return Ordered;
 }
 
-void FLayoutBuilder::ApplyOrderingSweep(FComponentState& Component, const bool bDownward, const bool bMedianFirst)
+void FLayoutBuilder::AppendUnorderedVertices(const TArray<int32>& Layer, const FLayerOrderGraph& Graph, TArray<int32>& Ordered)
 {
-	if (bDownward)
+	TArray<int32> Remaining;
+	for (const int32 VertexIndex : Layer)
+	{
+		if (!Ordered.Contains(VertexIndex)) { Remaining.Add(VertexIndex); }
+	}
+	SortByDesiredOrder(Remaining, Graph.DesiredOrder);
+	Ordered.Append(Remaining);
+	ReportConflictingLayerOrder(Remaining[0]);
+}
+
+void FLayoutBuilder::ReportConflictingLayerOrder(const int32 FirstUnordered)
+{
+	if (bReportedContradictoryBranchOrder) { return; }
+	bReportedContradictoryBranchOrder = true;
+	AddDiagnostic(
+		EDiagnosticSeverity::Warning,
+		EDiagnosticCode::ContradictoryBranchOrder,
+		Vertices[FirstUnordered].StableKey,
+		TEXT("Branch-output order constraints conflict; the stable desired order broke the cycle.")
+	);
+}
+
+void FLayoutBuilder::ApplyOrderingSweep(
+	FComponentState& Component, const ESweepDirection Direction, const EOrderingPrimaryMetric PrimaryMetric
+)
+{
+	if (Direction == ESweepDirection::Downward)
 	{
 		for (int32 Rank = 1; Rank < Component.Layers.Num(); ++Rank)
 		{
-			SortLayerByNeighbours(Component.Layers[Rank], true, bMedianFirst);
+			SortLayerByNeighbours(Component.Layers[Rank], ENeighbourSide::Incoming, PrimaryMetric);
 		}
 		return;
 	}
 	for (int32 Rank = Component.Layers.Num() - 2; Rank >= 0; --Rank)
 	{
-		SortLayerByNeighbours(Component.Layers[Rank], false, bMedianFirst);
+		SortLayerByNeighbours(Component.Layers[Rank], ENeighbourSide::Outgoing, PrimaryMetric);
 	}
 }
 
 int64 FLayoutBuilder::CountCrossingsBetweenRanks(const FComponentState& Component, const int32 LowerRank) const
-{
-	struct FCrossingSegment
-	{
-		uint64 SourceKey = 0;
-		uint64 TargetKey = 0;
-		int32 SegmentIndex = INDEX_NONE;
-	};
-	const auto EndpointKey = [](const int32 Order, const int32 PortOrder)
-	{
-		const uint32 BiasedOrder = static_cast<uint32>(Order) ^ 0x80000000U;
-		const uint32 BiasedPort = static_cast<uint32>(PortOrder) ^ 0x80000000U;
-		return static_cast<uint64>(BiasedOrder) << 32 | static_cast<uint64>(BiasedPort);
-	};
+{ return CountLayerCrossings(CollectCrossingSegments(Component, LowerRank)); }
 
-	TArray<FCrossingSegment> RankSegments;
+TArray<FLayerSegment> FLayoutBuilder::CollectCrossingSegments(const FComponentState& Component, const int32 LowerRank) const
+{
+	TArray<FLayerSegment> RankSegments;
 	for (const int32 VertexIndex : Component.Layers[LowerRank])
 	{
 		for (const int32 SegmentIndex : Vertices[VertexIndex].OutSegments)
 		{
-			const FSegmentState& Segment = Segments[SegmentIndex];
-			if (Vertices[Segment.TargetVertex].Rank == LowerRank + 1)
-			{
-				RankSegments.Add(
-					FCrossingSegment{
-						EndpointKey(Vertices[Segment.SourceVertex].Order, Segment.SourcePortOrder),
-						EndpointKey(Vertices[Segment.TargetVertex].Order, Segment.TargetPortOrder),
-						SegmentIndex,
-					}
-				);
-			}
+			if (!IsUnchainedSegmentIntoRank(Segments[SegmentIndex], LowerRank + 1)) { continue; }
+			RankSegments.Add(MakeLayerSegment(Segments[SegmentIndex]));
 		}
 	}
-	RankSegments.Sort(
-		[](const FCrossingSegment& Left, const FCrossingSegment& Right)
-		{
-			if (Left.SourceKey != Right.SourceKey) { return Left.SourceKey < Right.SourceKey; }
-			if (Left.TargetKey != Right.TargetKey) { return Left.TargetKey < Right.TargetKey; }
-			return Left.SegmentIndex < Right.SegmentIndex;
-		}
-	);
-	TArray<uint64> TargetKeys;
-	TargetKeys.Reserve(RankSegments.Num());
-	for (const FCrossingSegment& Segment : RankSegments)
-	{
-		TargetKeys.Add(Segment.TargetKey);
-	}
-	TargetKeys.Sort();
-	for (int32 Index = TargetKeys.Num() - 1; Index > 0; --Index)
-	{
-		if (TargetKeys[Index] == TargetKeys[Index - 1]) { TargetKeys.RemoveAt(Index, 1, EAllowShrinking::No); }
-	}
-	TMap<uint64, int32> TargetIndices;
-	for (int32 Index = 0; Index < TargetKeys.Num(); ++Index)
-	{
-		TargetIndices.Add(TargetKeys[Index], Index);
-	}
-	TArray<int64> FenwickTree;
-	FenwickTree.Init(0, TargetKeys.Num() + 1);
-	const auto PrefixCount = [&FenwickTree](const int32 TargetIndex)
-	{
-		int64 Count = 0;
-		for (int32 TreeIndex = TargetIndex + 1; TreeIndex > 0; TreeIndex -= TreeIndex & -TreeIndex)
-		{
-			Count += FenwickTree[TreeIndex];
-		}
-		return Count;
-	};
-	const auto AddTarget = [&FenwickTree](const int32 TargetIndex)
-	{
-		for (int32 TreeIndex = TargetIndex + 1; TreeIndex < FenwickTree.Num(); TreeIndex += TreeIndex & -TreeIndex)
-		{
-			++FenwickTree[TreeIndex];
-		}
-	};
+	return RankSegments;
+}
 
-	int64 Crossings = 0;
-	int64 PreviousSegmentCount = 0;
-	for (int32 GroupBegin = 0; GroupBegin < RankSegments.Num();)
-	{
-		int32 GroupEnd = GroupBegin + 1;
-		while (GroupEnd < RankSegments.Num() && RankSegments[GroupEnd].SourceKey == RankSegments[GroupBegin].SourceKey)
-		{
-			++GroupEnd;
-		}
-		for (int32 Index = GroupBegin; Index < GroupEnd; ++Index)
-		{
-			const int32 TargetIndex = TargetIndices.FindChecked(RankSegments[Index].TargetKey);
-			Crossings += PreviousSegmentCount - PrefixCount(TargetIndex);
-		}
-		for (int32 Index = GroupBegin; Index < GroupEnd; ++Index)
-		{
-			AddTarget(TargetIndices.FindChecked(RankSegments[Index].TargetKey));
-			++PreviousSegmentCount;
-		}
-		GroupBegin = GroupEnd;
-	}
-	return Crossings;
+bool FLayoutBuilder::IsUnchainedSegmentIntoRank(const FSegmentState& Segment, const int32 TargetRank) const
+{
+	const bool bPartOfDataChain = Segment.DataChain != INDEX_NONE;
+	return !bPartOfDataChain && Vertices[Segment.TargetVertex].Rank == TargetRank;
+}
+
+FLayerSegment FLayoutBuilder::MakeLayerSegment(const FSegmentState& Segment) const
+{
+	return FLayerSegment{
+		Vertices[Segment.SourceVertex].Order,
+		Segment.SourcePortOrder,
+		Vertices[Segment.TargetVertex].Order,
+		Segment.TargetPortOrder,
+	};
 }
 
 int64 FLayoutBuilder::CountCrossings(const FComponentState& Component) const
@@ -2339,40 +4292,51 @@ bool FLayoutBuilder::LayerHonorsHardOrder(const TArray<int32>& Layer) const
 	return true;
 }
 
-void FLayoutBuilder::ImproveByAdjacentSwaps(FComponentState& Component, const bool bReverse, int32& RemainingEvaluationBudget)
+void FLayoutBuilder::ImproveByAdjacentSwaps(FComponentState& Component, const ESwapScanOrder ScanOrder, int32& RemainingEvaluationBudget)
 {
-	for (int32 LayerOffset = 0; LayerOffset < Component.Layers.Num(); ++LayerOffset)
+	const int32 LayerCount = Component.Layers.Num();
+	for (int32 LayerOffset = 0; LayerOffset < LayerCount && RemainingEvaluationBudget > 0; ++LayerOffset)
 	{
-		const int32 Rank = bReverse ? Component.Layers.Num() - 1 - LayerOffset : LayerOffset;
-		TArray<int32>& Layer = Component.Layers[Rank];
-		if (Layer.Num() < 2) { continue; }
-		for (int32 Offset = 0; Offset + 1 < Layer.Num(); ++Offset)
-		{
-			if (RemainingEvaluationBudget <= 0) { return; }
-			--RemainingEvaluationBudget;
-			const int32 Index = bReverse ? Layer.Num() - 2 - Offset : Offset;
-			int64 Before = 0;
-			if (Rank > 0) { Before += CountCrossingsBetweenRanks(Component, Rank - 1); }
-			if (Rank + 1 < Component.Layers.Num()) { Before += CountCrossingsBetweenRanks(Component, Rank); }
-
-			Swap(Layer[Index], Layer[Index + 1]);
-			Vertices[Layer[Index]].Order = Index;
-			Vertices[Layer[Index + 1]].Order = Index + 1;
-			int64 After = Before;
-			if (LayerHonorsHardOrder(Layer))
-			{
-				After = 0;
-				if (Rank > 0) { After += CountCrossingsBetweenRanks(Component, Rank - 1); }
-				if (Rank + 1 < Component.Layers.Num()) { After += CountCrossingsBetweenRanks(Component, Rank); }
-			}
-			if (After >= Before)
-			{
-				Swap(Layer[Index], Layer[Index + 1]);
-				Vertices[Layer[Index]].Order = Index;
-				Vertices[Layer[Index + 1]].Order = Index + 1;
-			}
-		}
+		const int32 Rank = ScanOrder == ESwapScanOrder::Reverse ? LayerCount - 1 - LayerOffset : LayerOffset;
+		ImproveLayerByAdjacentSwaps(Component, Rank, ScanOrder, RemainingEvaluationBudget);
 	}
+}
+
+void FLayoutBuilder::ImproveLayerByAdjacentSwaps(
+	FComponentState& Component, const int32 Rank, const ESwapScanOrder ScanOrder, int32& RemainingEvaluationBudget
+)
+{
+	const int32 PairCount = Component.Layers[Rank].Num() - 1;
+	for (int32 Offset = 0; Offset < PairCount && RemainingEvaluationBudget > 0; ++Offset)
+	{
+		--RemainingEvaluationBudget;
+		const int32 Index = ScanOrder == ESwapScanOrder::Reverse ? PairCount - 1 - Offset : Offset;
+		TryAdjacentSwap(Component, Rank, Index);
+	}
+}
+
+void FLayoutBuilder::TryAdjacentSwap(FComponentState& Component, const int32 Rank, const int32 Index)
+{
+	TArray<int32>& Layer = Component.Layers[Rank];
+	const int64 Before = CrossingsAroundRank(Component, Rank);
+	SwapAdjacent(Layer, Index);
+	const int64 After = LayerHonorsHardOrder(Layer) ? CrossingsAroundRank(Component, Rank) : Before;
+	if (After >= Before) { SwapAdjacent(Layer, Index); }
+}
+
+int64 FLayoutBuilder::CrossingsAroundRank(const FComponentState& Component, const int32 Rank) const
+{
+	int64 Crossings = 0;
+	if (Rank > 0) { Crossings += CountCrossingsBetweenRanks(Component, Rank - 1); }
+	if (Rank + 1 < Component.Layers.Num()) { Crossings += CountCrossingsBetweenRanks(Component, Rank); }
+	return Crossings;
+}
+
+void FLayoutBuilder::SwapAdjacent(TArray<int32>& Layer, const int32 Index)
+{
+	Swap(Layer[Index], Layer[Index + 1]);
+	Vertices[Layer[Index]].Order = Index;
+	Vertices[Layer[Index + 1]].Order = Index + 1;
 }
 
 void FLayoutBuilder::OrderExecutionLayers()
@@ -2380,53 +4344,436 @@ void FLayoutBuilder::OrderExecutionLayers()
 	for (FComponentState& Component : Components)
 	{
 		if (Component.Layers.IsEmpty()) { continue; }
-		for (TArray<int32>& Layer : Component.Layers)
-		{
-			ApplyHardOrder(Layer);
-		}
-		const int64 InitialCrossings = CountCrossings(Component);
-		Plan.Statistics.InitialExecutionCrossings += InitialCrossings;
-		int64 BestCrossings = InitialCrossings;
-		TArray<TArray<int32>> BestLayers = Component.Layers;
+		OrderComponentLayers(Component);
+	}
+}
 
-		for (int32 Sweep = 0; Sweep < Settings.OrderingSweeps; ++Sweep)
+void FLayoutBuilder::OrderComponentLayers(FComponentState& Component)
+{
+	for (TArray<int32>& Layer : Component.Layers)
+	{
+		ApplyHardOrder(Layer);
+	}
+	KeepFewestCrossingSweeps(Component);
+	for (const TArray<int32>& Layer : Component.Layers)
+	{
+		RenumberLayer(Layer, 0);
+	}
+	ImproveBySwapPasses(Component);
+}
+
+void FLayoutBuilder::KeepFewestCrossingSweeps(FComponentState& Component)
+{
+	const int64 InitialCrossings = CountCrossings(Component);
+	Plan.Statistics.InitialExecutionCrossings += InitialCrossings;
+	int64 BestCrossings = InitialCrossings;
+	TArray<TArray<int32>> BestLayers = Component.Layers;
+	for (int32 Sweep = 0; Sweep < Settings.OrderingSweeps; ++Sweep)
+	{
+		ApplySweepPair(Component, Sweep);
+		const int64 Crossings = CountCrossings(Component);
+		if (Crossings < BestCrossings)
 		{
-			const bool bMedianFirst = Sweep % 2 != 0;
-			ApplyOrderingSweep(Component, true, bMedianFirst);
-			ApplyOrderingSweep(Component, false, !bMedianFirst);
-			const int64 Crossings = CountCrossings(Component);
-			if (Crossings < BestCrossings)
-			{
-				BestCrossings = Crossings;
-				BestLayers = Component.Layers;
-			}
+			BestCrossings = Crossings;
+			BestLayers = Component.Layers;
 		}
-		Component.Layers = MoveTemp(BestLayers);
-		for (int32 Rank = 0; Rank < Component.Layers.Num(); ++Rank)
+	}
+	Component.Layers = MoveTemp(BestLayers);
+}
+
+void FLayoutBuilder::ApplySweepPair(FComponentState& Component, const int32 Sweep)
+{
+	const bool bMedianFirst = Sweep % 2 != 0;
+	ApplyOrderingSweep(
+		Component, ESweepDirection::Downward, bMedianFirst ? EOrderingPrimaryMetric::Median : EOrderingPrimaryMetric::Barycenter
+	);
+	ApplyOrderingSweep(
+		Component, ESweepDirection::Upward, bMedianFirst ? EOrderingPrimaryMetric::Barycenter : EOrderingPrimaryMetric::Median
+	);
+}
+
+void FLayoutBuilder::ImproveBySwapPasses(FComponentState& Component)
+{
+	int32 RemainingEvaluationBudget = Settings.AdjacentSwapEvaluationBudget;
+	for (int32 Pass = 0; Pass < Settings.AdjacentSwapPasses && RemainingEvaluationBudget > 0; ++Pass)
+	{
+		ImproveByAdjacentSwaps(
+			Component, Pass % 2 != 0 ? ESwapScanOrder::Reverse : ESwapScanOrder::Forward, RemainingEvaluationBudget
+		);
+	}
+	if (Settings.AdjacentSwapPasses > 0 && RemainingEvaluationBudget == 0)
+	{
+		AddDiagnostic(
+			EDiagnosticSeverity::Information,
+			EDiagnosticCode::OrderingBudgetExhausted,
+			Vertices[Component.Layers[0][0]].StableKey,
+			TEXT("The deterministic adjacent-swap work budget was exhausted; the best completed ordering was retained.")
+		);
+	}
+}
+
+void FLayoutBuilder::OrderDataDummies(FComponentState& Component)
+{
+	const TArray<TArray<int32>> DummiesByRank = DataDummiesByRank(Component);
+	if (Algo::AllOf(DummiesByRank, [](const TArray<int32>& Dummies) { return Dummies.IsEmpty(); })) { return; }
+	const TArray<FAlignmentBlock> Blocks = SelectAlignmentBlocks(Component, EBlockClaims::ExecutionOnly);
+	const TArray<int32> ComponentChains = ComponentDataChains(Nodes[Component.Nodes[0]].Component);
+	MarkUpperReaders(ComponentChains, Blocks);
+	ChooseDataLaneSides(ComponentChains);
+	const FDummyAnchors Anchors = AnchorDataDummies(Component, DummiesByRank, Blocks);
+	PlaceFreeDataDummies(Component, Anchors);
+}
+
+TArray<TArray<int32>> FLayoutBuilder::DataDummiesByRank(const FComponentState& Component) const
+{
+	TArray<TArray<int32>> DummiesByRank;
+	DummiesByRank.SetNum(Component.Layers.Num());
+	for (const int32 VertexIndex : Component.Vertices)
+	{
+		if (Vertices[VertexIndex].bData) { DummiesByRank[Vertices[VertexIndex].Rank].Add(VertexIndex); }
+	}
+	return DummiesByRank;
+}
+
+TArray<int32> FLayoutBuilder::ComponentDataChains(const int32 ComponentIndex) const
+{
+	TArray<int32> ComponentChains;
+	for (int32 ChainIndex = 0; ChainIndex < DataChains.Num(); ++ChainIndex)
+	{
+		if (Nodes[DataChains[ChainIndex].SourceNode].Component == ComponentIndex) { ComponentChains.Add(ChainIndex); }
+	}
+	return ComponentChains;
+}
+
+int32 FLayoutBuilder::SpineVertexAt(const TConstArrayView<FAlignmentBlock> Blocks, const int32 SourceVertex, const int32 Rank) const
+{
+	const FAlignmentBlock& Block = Blocks[Vertices[SourceVertex].AlignmentBlock];
+	const int32 Index = Rank - Vertices[Block.Vertices[0]].Rank;
+	if (Index < 0 || Index >= Block.Vertices.Num() || Vertices[Block.Vertices[Index]].Rank != Rank)
+	{
+		return INDEX_NONE;
+	}
+	return Block.Vertices[Index];
+}
+
+void FLayoutBuilder::MarkUpperReaders(const TConstArrayView<int32> ComponentChains, const TConstArrayView<FAlignmentBlock> Blocks)
+{
+	for (const int32 ChainIndex : ComponentChains)
+	{
+		for (const int32 EdgeIndex : DataChains[ChainIndex].Edges)
 		{
-			for (int32 Order = 0; Order < Component.Layers[Rank].Num(); ++Order)
-			{
-				Vertices[Component.Layers[Rank][Order]].Order = Order;
-			}
-		}
-		int32 RemainingEvaluationBudget = Settings.AdjacentSwapEvaluationBudget;
-		for (int32 Pass = 0; Pass < Settings.AdjacentSwapPasses && RemainingEvaluationBudget > 0; ++Pass)
-		{
-			ImproveByAdjacentSwaps(Component, Pass % 2 != 0, RemainingEvaluationBudget);
-		}
-		if (Settings.AdjacentSwapPasses > 0 && RemainingEvaluationBudget == 0)
-		{
-			AddDiagnostic(
-				EDiagnosticSeverity::Information,
-				EDiagnosticCode::OrderingBudgetExhausted,
-				Vertices[Component.Layers[0][0]].StableKey,
-				TEXT("The deterministic adjacent-swap work budget was exhausted; the best completed ordering was retained.")
-			);
+			FDataEdgeState& Edge = DataEdges[EdgeIndex];
+			const int32 Reader = Nodes[Edge.TargetNode].Vertex;
+			const int32 Spine = SpineVertexAt(Blocks, DataChains[ChainIndex].Vertices[0], Vertices[Reader].Rank);
+			Edge.bUpperReader = Spine != INDEX_NONE && Spine != Reader && Vertices[Reader].Order < Vertices[Spine].Order;
 		}
 	}
 }
 
-void FLayoutBuilder::SelectAlignmentBlocks(FComponentState& Component, TArray<FAlignmentBlock>& OutBlocks)
+void FLayoutBuilder::ChooseDataLaneSides(const TConstArrayView<int32> ComponentChains)
+{
+	FDisjointSets Bundles = BundleChainsBySharedReader(ComponentChains);
+	const FBundleTally Tally = TallyBundles(ComponentChains, Bundles);
+	for (int32 Index = 0; Index < ComponentChains.Num(); ++Index)
+	{
+		FDataChainState& Chain = DataChains[ComponentChains[Index]];
+		const int32 Root = Bundles.Find(Index);
+		if (Tally.Size[Root] > 1) { Chain.Side = Tally.AllUpper[Root] ? EDataLaneSide::Up : EDataLaneSide::Down; }
+		else
+		{
+			Chain.Side = LoneChainSide(Chain);
+		}
+	}
+}
+
+FDisjointSets FLayoutBuilder::BundleChainsBySharedReader(const TConstArrayView<int32> ComponentChains) const
+{
+	FDisjointSets Bundles(ComponentChains.Num());
+	for (int32 Left = 0; Left < ComponentChains.Num(); ++Left)
+	{
+		const FDataChainState& A = DataChains[ComponentChains[Left]];
+		for (int32 Right = Left + 1; Right < ComponentChains.Num(); ++Right)
+		{
+			const FDataChainState& B = DataChains[ComponentChains[Right]];
+			if (A.SourceNode != B.SourceNode || !SharesReader(A, B)) { continue; }
+			const int32 LeftRoot = Bundles.Find(Left);
+			const int32 RightRoot = Bundles.Find(Right);
+			Bundles.Attach(RightRoot, LeftRoot);
+		}
+	}
+	return Bundles;
+}
+
+bool FLayoutBuilder::SharesReader(const FDataChainState& A, const FDataChainState& B) const
+{
+	return A.Edges.ContainsByPredicate(
+		[this, &B](const int32 EdgeA)
+		{
+			return B.Edges.ContainsByPredicate([this, EdgeA](const int32 EdgeB)
+											   { return DataEdges[EdgeA].TargetNode == DataEdges[EdgeB].TargetNode; });
+		}
+	);
+}
+
+FBundleTally FLayoutBuilder::TallyBundles(const TConstArrayView<int32> ComponentChains, FDisjointSets& Bundles) const
+{
+	FBundleTally Tally;
+	Tally.Size.Init(0, ComponentChains.Num());
+	Tally.AllUpper.Init(true, ComponentChains.Num());
+	for (int32 Index = 0; Index < ComponentChains.Num(); ++Index)
+	{
+		const FDataChainState& Chain = DataChains[ComponentChains[Index]];
+		const bool bHasUpper = Chain.Edges.ContainsByPredicate([this](const int32 EdgeIndex)
+															   { return DataEdges[EdgeIndex].bUpperReader; });
+		const int32 Root = Bundles.Find(Index);
+		++Tally.Size[Root];
+		Tally.AllUpper[Root] = Tally.AllUpper[Root] && bHasUpper;
+	}
+	return Tally;
+}
+
+EDataLaneSide FLayoutBuilder::LoneChainSide(const FDataChainState& Chain) const
+{
+	const bool bAllUpper =
+		!Chain.Edges.ContainsByPredicate([this](const int32 EdgeIndex) { return !DataEdges[EdgeIndex].bUpperReader; });
+	return bAllUpper ? EDataLaneSide::Up : EDataLaneSide::Free;
+}
+
+FDummyAnchors FLayoutBuilder::AnchorDataDummies(
+	FComponentState& Component, const TArray<TArray<int32>>& DummiesByRank, const TConstArrayView<FAlignmentBlock> Blocks
+)
+{
+	FDummyAnchors Anchors;
+	Anchors.FreeByRank.SetNum(DummiesByRank.Num());
+	for (int32 Rank = 0; Rank < DummiesByRank.Num(); ++Rank)
+	{
+		FRankAnchors RankAnchors = SplitRankDummies(DummiesByRank[Rank], Rank, Blocks);
+		Anchors.FreeByRank[Rank] = MoveTemp(RankAnchors.Free);
+		if (RankAnchors.Up.IsEmpty() && RankAnchors.Down.IsEmpty()) { continue; }
+		SortRankAnchors(RankAnchors);
+		InsertAnchoredDummies(Component.Layers[Rank], RankAnchors, Anchors.LaneLocks);
+	}
+	return Anchors;
+}
+
+FRankAnchors FLayoutBuilder::SplitRankDummies(
+	const TConstArrayView<int32> Dummies, const int32 Rank, const TConstArrayView<FAlignmentBlock> Blocks
+) const
+{
+	FRankAnchors Anchors;
+	for (const int32 Dummy : Dummies)
+	{
+		const int32 ChainIndex = Segments[Vertices[Dummy].InSegments[0]].DataChain;
+		const FDataChainState& Chain = DataChains[ChainIndex];
+		const int32 Spine = Chain.Side != EDataLaneSide::Free ? SpineVertexAt(Blocks, Chain.Vertices[0], Rank) : INDEX_NONE;
+		if (Spine == INDEX_NONE)
+		{
+			Anchors.Free.Add(Dummy);
+			continue;
+		}
+		const FAnchoredDummy Anchored{ Dummy, Spine, Vertices[Chain.Vertices[0]].Rank, ChainIndex };
+		(Chain.Side == EDataLaneSide::Up ? Anchors.Up : Anchors.Down).Add(Anchored);
+	}
+	return Anchors;
+}
+
+void FLayoutBuilder::SortRankAnchors(FRankAnchors& Anchors)
+{
+	Anchors.Up.Sort(
+		[](const FAnchoredDummy& A, const FAnchoredDummy& B)
+		{
+			if (A.Spine != B.Spine) { return A.Spine < B.Spine; }
+			return A.SourceRank != B.SourceRank ? A.SourceRank < B.SourceRank : A.Chain < B.Chain;
+		}
+	);
+	Anchors.Down.Sort(
+		[](const FAnchoredDummy& A, const FAnchoredDummy& B)
+		{
+			if (A.Spine != B.Spine) { return A.Spine < B.Spine; }
+			return A.SourceRank != B.SourceRank ? A.SourceRank > B.SourceRank : A.Chain < B.Chain;
+		}
+	);
+}
+
+void FLayoutBuilder::InsertAnchoredDummies(TArray<int32>& Layer, const FRankAnchors& Anchors, TMap<int32, int32>& LaneLocks)
+{
+	for (const FAnchoredDummy& Anchored : Anchors.Up)
+	{
+		Layer.Insert(Anchored.Dummy, Layer.Find(Anchored.Spine));
+		LaneLocks.Add(Anchored.Dummy, Anchored.Spine);
+		LaneLocks.Add(Anchored.Spine, Anchored.Spine);
+	}
+	for (int32 Index = Anchors.Down.Num() - 1; Index >= 0; --Index)
+	{
+		const FAnchoredDummy& Anchored = Anchors.Down[Index];
+		Layer.Insert(Anchored.Dummy, Layer.Find(Anchored.Spine) + 1);
+		LaneLocks.Add(Anchored.Dummy, Anchored.Spine);
+		LaneLocks.Add(Anchored.Spine, Anchored.Spine);
+	}
+	RenumberLayer(Layer, 0);
+}
+
+void FLayoutBuilder::PlaceFreeDataDummies(FComponentState& Component, const FDummyAnchors& Anchors)
+{
+	for (const TArray<int32>& Dummies : Anchors.FreeByRank)
+	{
+		for (const int32 Dummy : Dummies)
+		{
+			PlaceDataDummy(Component, Dummy, Anchors.LaneLocks);
+		}
+	}
+	const int32 RankCount = Anchors.FreeByRank.Num();
+	for (int32 Pass = 0; Pass < 2; ++Pass)
+	{
+		for (int32 Offset = 0; Offset < RankCount; ++Offset)
+		{
+			const int32 Rank = Pass == 0 ? RankCount - 1 - Offset : Offset;
+			for (const int32 Dummy : Anchors.FreeByRank[Rank])
+			{
+				PlaceDataDummy(Component, Dummy, Anchors.LaneLocks);
+			}
+		}
+	}
+}
+
+void FLayoutBuilder::PlaceDataDummy(FComponentState& Component, const int32 Dummy, const TMap<int32, int32>& LaneLocks)
+{
+	TArray<int32>& Layer = Component.Layers[Vertices[Dummy].Rank];
+	const int32 Previous = Layer.Find(Dummy);
+	if (Previous != INDEX_NONE)
+	{
+		Layer.RemoveAt(Previous, 1, EAllowShrinking::No);
+		Vertices[Dummy].Order = INDEX_NONE;
+		RenumberLayer(Layer, Previous);
+	}
+	const int32 Slot = FindDataDummySlot(Component, Dummy, LaneLocks);
+	Layer.Insert(Dummy, Slot);
+	RenumberLayer(Layer, Slot);
+}
+
+void FLayoutBuilder::RenumberLayer(const TArray<int32>& Layer, const int32 FromOrder)
+{
+	for (int32 Order = FromOrder; Order < Layer.Num(); ++Order)
+	{
+		Vertices[Layer[Order]].Order = Order;
+	}
+}
+
+int32 FLayoutBuilder::FindDataDummySlot(const FComponentState& Component, const int32 Dummy, const TMap<int32, int32>& LaneLocks) const
+{
+	const FVertexState& Vertex = Vertices[Dummy];
+	const TArray<int32>& Layer = Component.Layers[Vertex.Rank];
+	FDummySlotScan Scan(Layer.Num() + 1);
+	ScanIncomingHop(Component, Vertex, Scan);
+	for (const int32 OutHop : Vertex.OutSegments)
+	{
+		ScanOutgoingHop(Component, Vertex, OutHop, Scan);
+	}
+	return BestDummySlot(Layer, Scan, LaneLocks);
+}
+
+double FLayoutBuilder::LayerFraction(const FComponentState& Component, const FVertexState& Neighbour) const
+{
+	const int32 Denominator = FMath::Max(1, Component.Layers[Neighbour.Rank].Num() - 1);
+	return static_cast<double>(Neighbour.Order) / static_cast<double>(Denominator);
+}
+
+void FLayoutBuilder::ScanIncomingHop(const FComponentState& Component, const FVertexState& Vertex, FDummySlotScan& Scan) const
+{
+	const int32 InHop = Vertex.InSegments[0];
+	const FSegmentState& In = Segments[InHop];
+	const FVertexState& Source = Vertices[In.SourceVertex];
+	if (Source.Order == INDEX_NONE) { return; }
+	Scan.AddDesired(LayerFraction(Component, Source));
+	for (const int32 OtherIndex : Component.Layers[Vertex.Rank - 1])
+	{
+		const FVertexState& Other = Vertices[OtherIndex];
+		for (const int32 SegmentIndex : Other.OutSegments)
+		{
+			const FSegmentState& Segment = Segments[SegmentIndex];
+			const FVertexState& Target = Vertices[Segment.TargetVertex];
+			if (SegmentIndex == InHop || Target.Rank != Vertex.Rank || Target.Order == INDEX_NONE) { continue; }
+			if (PortEndpointLess(Other.Order, Segment.SourcePortOrder, Source.Order, In.SourcePortOrder))
+			{
+				Scan.Crossings.AddBefore(Target.Order);
+			}
+			else if (PortEndpointLess(Source.Order, In.SourcePortOrder, Other.Order, Segment.SourcePortOrder))
+			{
+				Scan.Crossings.AddAfter(Target.Order);
+			}
+		}
+	}
+}
+
+void FLayoutBuilder::ScanOutgoingHop(
+	const FComponentState& Component, const FVertexState& Vertex, const int32 OutHop, FDummySlotScan& Scan
+) const
+{
+	const FSegmentState& Out = Segments[OutHop];
+	const FVertexState& Successor = Vertices[Out.TargetVertex];
+	if (Successor.Order == INDEX_NONE) { return; }
+	Scan.AddDesired(LayerFraction(Component, Successor));
+	for (const int32 OtherIndex : Component.Layers[Vertex.Rank])
+	{
+		const FVertexState& Other = Vertices[OtherIndex];
+		for (const int32 SegmentIndex : Other.OutSegments)
+		{
+			const FSegmentState& Segment = Segments[SegmentIndex];
+			const FVertexState& Target = Vertices[Segment.TargetVertex];
+			if (Target.Rank != Vertex.Rank + 1 || Target.Order == INDEX_NONE) { continue; }
+			if (PortEndpointLess(Target.Order, Segment.TargetPortOrder, Successor.Order, Out.TargetPortOrder))
+			{
+				Scan.Crossings.AddBefore(Other.Order);
+			}
+			else if (PortEndpointLess(Successor.Order, Out.TargetPortOrder, Target.Order, Segment.TargetPortOrder))
+			{
+				Scan.Crossings.AddAfter(Other.Order);
+			}
+		}
+	}
+}
+
+int32 FLayoutBuilder::BestDummySlot(const TArray<int32>& Layer, const FDummySlotScan& Scan, const TMap<int32, int32>& LaneLocks) const
+{
+	const double Desired = Scan.DesiredSlot();
+	int32 BestSlot = 0;
+	int64 BestCrossings = TNumericLimits<int64>::Max();
+	double BestDistance = 0.0;
+	int64 Crossings = 0;
+	for (int32 Slot = 0; Slot < Scan.Crossings.Count(); ++Slot)
+	{
+		Crossings += Scan.Crossings.DeltaAt(Slot);
+		if (SplitsLockedLane(Layer, Slot, LaneLocks)) { continue; }
+		const double Distance = FMath::Abs(static_cast<double>(Slot) - Desired);
+		if (Crossings < BestCrossings || (Crossings == BestCrossings && Distance < BestDistance))
+		{
+			BestSlot = Slot;
+			BestCrossings = Crossings;
+			BestDistance = Distance;
+		}
+	}
+	return BestSlot;
+}
+
+TArray<FAlignmentBlock> FLayoutBuilder::SelectAlignmentBlocks(FComponentState& Component, const EBlockClaims Claims)
+{
+	const TArray<int32> CandidateEdges = AlignmentCandidateEdges(Component);
+	FSegmentClaims SegmentClaims(Vertices.Num());
+	ClaimExecutionChains(CandidateEdges, SegmentClaims);
+	if (UsesDocumentRule(EDocumentRule::ColumnEdgeRouteWaypoints))
+	{
+		ClaimColumnEdgeHops(CandidateEdges, SegmentClaims);
+	}
+	if (UsesDataVirtualChains() && Claims != EBlockClaims::ExecutionOnly)
+	{
+		ClaimDataHops(Component, Claims, SegmentClaims);
+	}
+	TArray<FAlignmentBlock> Blocks = ChainAlignmentBlocks(Component, SegmentClaims);
+	ScoreAlignmentBlocks(Component, Blocks);
+	return Blocks;
+}
+
+TArray<int32> FLayoutBuilder::AlignmentCandidateEdges(const FComponentState& Component) const
 {
 	TArray<int32> CandidateEdges;
 	for (int32 EdgeIndex = 0; EdgeIndex < ExecutionEdges.Num(); ++EdgeIndex)
@@ -2438,104 +4785,147 @@ void FLayoutBuilder::SelectAlignmentBlocks(FComponentState& Component, TArray<FA
 			CandidateEdges.Add(EdgeIndex);
 		}
 	}
-	CandidateEdges.Sort(
-		[this](const int32 A, const int32 B)
-		{
-			const FExecutionEdgeState& Left = ExecutionEdges[A];
-			const FExecutionEdgeState& Right = ExecutionEdges[B];
-			// The spine output (both ends preferred) wins over an arm that only enters a first input.
-			const auto Preference = [this](const FExecutionEdgeState& Edge)
-			{
-				if (Edge.Snapshot.bPreferredAlignment) { return 2; }
-				return GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot.bPreferredExecutionPort
-							|| GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.bPreferredExecutionPort
-						 ? 1
-						 : 0;
-			};
-			const int32 LeftPreference = Preference(Left);
-			const int32 RightPreference = Preference(Right);
-			if (LeftPreference != RightPreference) { return LeftPreference > RightPreference; }
-			if (UsesBranchSlices())
-			{
-				// A rejoining node stays straight with the earliest slice that reaches it.
-				const TArray<int32>& LeftKey = Nodes[Left.SourceNode].SliceKey;
-				const TArray<int32>& RightKey = Nodes[Right.SourceNode].SliceKey;
-				if (SliceKeyLess(LeftKey, RightKey)) { return true; }
-				if (SliceKeyLess(RightKey, LeftKey)) { return false; }
-			}
-			if (Left.EffectiveBranchOrder != Right.EffectiveBranchOrder)
-			{
-				return Left.EffectiveBranchOrder < Right.EffectiveBranchOrder;
-			}
-			return StableLess(Left.Snapshot.Key.Value, Right.Snapshot.Key.Value);
-		}
-	);
+	CandidateEdges.Sort([this](const int32 A, const int32 B) { return AlignmentEdgeLess(A, B); });
+	return CandidateEdges;
+}
 
-	TArray<int32> SelectedIncoming;
-	TArray<int32> SelectedOutgoing;
-	SelectedIncoming.Init(INDEX_NONE, Vertices.Num());
-	SelectedOutgoing.Init(INDEX_NONE, Vertices.Num());
+bool FLayoutBuilder::AlignmentEdgeLess(const int32 A, const int32 B) const
+{
+	const FExecutionEdgeState& Left = ExecutionEdges[A];
+	const FExecutionEdgeState& Right = ExecutionEdges[B];
+	const int32 LeftPreference = AlignmentPreference(Left);
+	const int32 RightPreference = AlignmentPreference(Right);
+	if (LeftPreference != RightPreference) { return LeftPreference > RightPreference; }
+	if (UsesBranchSlices())
+	{
+		const TArray<int32>& LeftKey = Nodes[Left.SourceNode].SliceKey;
+		const TArray<int32>& RightKey = Nodes[Right.SourceNode].SliceKey;
+		if (SliceKeyLess(LeftKey, RightKey)) { return true; }
+		if (SliceKeyLess(RightKey, LeftKey)) { return false; }
+	}
+	if (Left.EffectiveBranchOrder != Right.EffectiveBranchOrder)
+	{
+		return Left.EffectiveBranchOrder < Right.EffectiveBranchOrder;
+	}
+	return StableLess(Left.Snapshot.Key.Value, Right.Snapshot.Key.Value);
+}
+
+int32 FLayoutBuilder::AlignmentPreference(const FExecutionEdgeState& Edge) const
+{
+	if (Edge.Snapshot.bPreferredAlignment) { return 2; }
+	const bool bPreferredPort = GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot.bPreferredExecutionPort
+							 || GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.bPreferredExecutionPort;
+	return bPreferredPort ? 1 : 0;
+}
+
+void FLayoutBuilder::ClaimExecutionChains(const TConstArrayView<int32> CandidateEdges, FSegmentClaims& Claims) const
+{
+	for (const int32 EdgeIndex : CandidateEdges)
+	{
+		if (IsChainFree(ExecutionEdges[EdgeIndex], Claims)) { ClaimChain(EdgeIndex, Claims); }
+	}
+}
+
+bool FLayoutBuilder::IsChainFree(const FExecutionEdgeState& Edge, const FSegmentClaims& Claims) const
+{
+	for (int32 ChainIndex = 0; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
+	{
+		if (Claims.Outgoing[Edge.Chain[ChainIndex]] != INDEX_NONE) { return false; }
+		if (Claims.Incoming[Edge.Chain[ChainIndex + 1]] != INDEX_NONE) { return false; }
+	}
+	return true;
+}
+
+void FLayoutBuilder::ClaimChain(const int32 EdgeIndex, FSegmentClaims& Claims) const
+{
+	const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
+	for (int32 ChainIndex = 0; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
+	{
+		const int32 Source = Edge.Chain[ChainIndex];
+		const int32 Target = Edge.Chain[ChainIndex + 1];
+		for (const int32 SegmentIndex : Vertices[Source].OutSegments)
+		{
+			const FSegmentState& Segment = Segments[SegmentIndex];
+			if (Segment.ExecutionEdge == EdgeIndex && Segment.TargetVertex == Target)
+			{
+				Claims.Claim(SegmentIndex, Source, Target);
+				break;
+			}
+		}
+	}
+}
+
+void FLayoutBuilder::ClaimColumnEdgeHops(const TConstArrayView<int32> CandidateEdges, FSegmentClaims& Claims) const
+{
 	for (const int32 EdgeIndex : CandidateEdges)
 	{
 		const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
-		bool bAvailable = true;
-		for (int32 ChainIndex = 0; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
-		{
-			bAvailable &= SelectedOutgoing[Edge.Chain[ChainIndex]] == INDEX_NONE;
-			bAvailable &= SelectedIncoming[Edge.Chain[ChainIndex + 1]] == INDEX_NONE;
-		}
-		if (!bAvailable) { continue; }
-		for (int32 ChainIndex = 0; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
+		for (int32 ChainIndex = 1; ChainIndex + 2 < Edge.Chain.Num(); ++ChainIndex)
 		{
 			const int32 Source = Edge.Chain[ChainIndex];
 			const int32 Target = Edge.Chain[ChainIndex + 1];
+			if (Claims.Outgoing[Source] != INDEX_NONE || Claims.Incoming[Target] != INDEX_NONE) { continue; }
 			for (const int32 SegmentIndex : Vertices[Source].OutSegments)
 			{
-				const FSegmentState& Segment = Segments[SegmentIndex];
-				if (Segment.ExecutionEdge == EdgeIndex && Segment.TargetVertex == Target)
+				if (Segments[SegmentIndex].TargetVertex == Target)
 				{
-					SelectedOutgoing[Source] = SegmentIndex;
-					SelectedIncoming[Target] = SegmentIndex;
+					Claims.Claim(SegmentIndex, Source, Target);
 					break;
 				}
 			}
 		}
 	}
-	if (UsesDocumentRule(Settings.bColumnEdgeRouteWaypoints))
+}
+
+void FLayoutBuilder::ClaimDataHops(const FComponentState& Component, const EBlockClaims BlockClaims, FSegmentClaims& Claims) const
+{
+	const int32 ComponentIndex = Nodes[Component.Nodes[0]].Component;
+	for (const FDataChainState& Chain : DataChains)
 	{
-		// A long edge whose endpoints are claimed by straighter edges still keeps its virtual run on
-		// one lane, so its column-edge reroutes form a single horizontal channel.
-		for (const int32 EdgeIndex : CandidateEdges)
+		if (Nodes[Chain.SourceNode].Component != ComponentIndex) { continue; }
+		for (int32 HopIndex = 1; HopIndex < Chain.Hops.Num(); ++HopIndex)
 		{
-			const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
-			for (int32 ChainIndex = 1; ChainIndex + 2 < Edge.Chain.Num(); ++ChainIndex)
+			(void)ClaimDataHop(Chain.Hops[HopIndex], Claims);
+		}
+	}
+	if (BlockClaims != EBlockClaims::ExecutionAndDataWithoutEndHops)
+	{
+		for (const FDataChainState& Chain : DataChains)
+		{
+			if (Nodes[Chain.SourceNode].Component != ComponentIndex) { continue; }
+			for (const int32 EndHop : Chain.EndHopPreference)
 			{
-				const int32 Source = Edge.Chain[ChainIndex];
-				const int32 Target = Edge.Chain[ChainIndex + 1];
-				if (SelectedOutgoing[Source] != INDEX_NONE || SelectedIncoming[Target] != INDEX_NONE) { continue; }
-				for (const int32 SegmentIndex : Vertices[Source].OutSegments)
-				{
-					if (Segments[SegmentIndex].TargetVertex == Target)
-					{
-						SelectedOutgoing[Source] = SegmentIndex;
-						SelectedIncoming[Target] = SegmentIndex;
-						break;
-					}
-				}
+				if (ClaimDataHop(EndHop, Claims) == EHopClaim::Claimed) { break; }
 			}
 		}
 	}
-
-	TSet<int32> ComponentVertices;
-	for (const int32 VertexIndex : Component.Vertices)
+	for (const FDataChainState& Chain : DataChains)
 	{
-		ComponentVertices.Add(VertexIndex);
+		if (Nodes[Chain.SourceNode].Component == ComponentIndex) { (void)ClaimDataHop(Chain.Hops[0], Claims); }
 	}
+}
+
+EHopClaim FLayoutBuilder::ClaimDataHop(const int32 SegmentIndex, FSegmentClaims& Claims) const
+{
+	const FSegmentState& Segment = Segments[SegmentIndex];
+	if (ReleasedDataHops.Contains(SegmentIndex) || Claims.Outgoing[Segment.SourceVertex] != INDEX_NONE
+		|| Claims.Incoming[Segment.TargetVertex] != INDEX_NONE)
+	{
+		return EHopClaim::Taken;
+	}
+	Claims.Claim(SegmentIndex, Segment.SourceVertex, Segment.TargetVertex);
+	return EHopClaim::Claimed;
+}
+
+TArray<FAlignmentBlock> FLayoutBuilder::ChainAlignmentBlocks(const FComponentState& Component, const FSegmentClaims& Claims)
+{
+	const TSet<int32> ComponentVertices(Component.Vertices);
+	TArray<FAlignmentBlock> Blocks;
 	TSet<int32> Visited;
 	for (const int32 StartVertex : Component.Vertices)
 	{
-		if (SelectedIncoming[StartVertex] != INDEX_NONE || Visited.Contains(StartVertex)) { continue; }
-		FAlignmentBlock Block;
+		if (Claims.Incoming[StartVertex] != INDEX_NONE || Visited.Contains(StartVertex)) { continue; }
+		FAlignmentBlock& Block = Blocks.AddDefaulted_GetRef();
 		Block.StableKey = Vertices[StartVertex].StableKey;
 		int32 VertexIndex = StartVertex;
 		double RelativeY = 0.0;
@@ -2544,30 +4934,30 @@ void FLayoutBuilder::SelectAlignmentBlocks(FComponentState& Component, TArray<FA
 			Visited.Add(VertexIndex);
 			Vertices[VertexIndex].RelativeY = RelativeY;
 			Block.Vertices.Add(VertexIndex);
-			const int32 SegmentIndex = SelectedOutgoing[VertexIndex];
+			const int32 SegmentIndex = Claims.Outgoing[VertexIndex];
 			if (SegmentIndex == INDEX_NONE) { break; }
 			const FSegmentState& Segment = Segments[SegmentIndex];
 			RelativeY += Segment.SourcePortY - Segment.TargetPortY;
 			VertexIndex = Segment.TargetVertex;
 		}
-		OutBlocks.Add(MoveTemp(Block));
 	}
 	for (const int32 VertexIndex : Component.Vertices)
 	{
-		if (!Visited.Contains(VertexIndex))
-		{
-			FAlignmentBlock Block;
-			Block.StableKey = Vertices[VertexIndex].StableKey;
-			Block.Vertices.Add(VertexIndex);
-			Vertices[VertexIndex].RelativeY = 0.0;
-			OutBlocks.Add(MoveTemp(Block));
-		}
+		if (Visited.Contains(VertexIndex)) { continue; }
+		FAlignmentBlock& Block = Blocks.AddDefaulted_GetRef();
+		Block.StableKey = Vertices[VertexIndex].StableKey;
+		Block.Vertices.Add(VertexIndex);
+		Vertices[VertexIndex].RelativeY = 0.0;
 	}
-	OutBlocks.Sort([](const FAlignmentBlock& A, const FAlignmentBlock& B)
-				   { return StableLess(A.StableKey, B.StableKey); });
-	for (int32 BlockIndex = 0; BlockIndex < OutBlocks.Num(); ++BlockIndex)
+	return Blocks;
+}
+
+void FLayoutBuilder::ScoreAlignmentBlocks(const FComponentState& Component, TArray<FAlignmentBlock>& Blocks)
+{
+	Blocks.Sort([](const FAlignmentBlock& A, const FAlignmentBlock& B) { return StableLess(A.StableKey, B.StableKey); });
+	for (int32 BlockIndex = 0; BlockIndex < Blocks.Num(); ++BlockIndex)
 	{
-		FAlignmentBlock& Block = OutBlocks[BlockIndex];
+		FAlignmentBlock& Block = Blocks[BlockIndex];
 		double Desired = 0.0;
 		for (const int32 VertexIndex : Block.Vertices)
 		{
@@ -2580,127 +4970,270 @@ void FLayoutBuilder::SelectAlignmentBlocks(FComponentState& Component, TArray<FA
 	}
 }
 
+TArray<int32> FLayoutBuilder::FindCyclicAlignmentBlocks(const FComponentState& Component, const TArray<FAlignmentBlock>& Blocks) const
+{ return BuildBlockOrderGraph(Component, Blocks.Num(), ELayerOrderConstraints::Keep).BlocksOnOrBetweenCycles(); }
+
+void FLayoutBuilder::SplitCyclicDataBlocks(FComponentState& Component, TArray<FAlignmentBlock>& Blocks, const EBlockClaims Claims)
+{
+	if (FindCyclicAlignmentBlocks(Component, Blocks).IsEmpty()) { return; }
+	const FComponentDataHops Hops = CollectComponentDataHops(Component);
+	ReleaseHops(Hops.EndHops);
+	ReleaseHops(Hops.LaneHops);
+	Blocks = SelectAlignmentBlocks(Component, Claims);
+	if (!FindCyclicAlignmentBlocks(Component, Blocks).IsEmpty()) { return; }
+	ReleasedDataHops.Reset();
+	Blocks = SelectAlignmentBlocks(Component, Claims);
+	ReleaseHopsUntilAcyclic(Component, Blocks, Claims, Hops);
+}
+
+FLayoutBuilder::FComponentDataHops FLayoutBuilder::CollectComponentDataHops(const FComponentState& Component) const
+{
+	const int32 ComponentIndex = Nodes[Component.Nodes[0]].Component;
+	FComponentDataHops Hops;
+	for (const FDataChainState& Chain : DataChains)
+	{
+		if (Nodes[Chain.SourceNode].Component != ComponentIndex) { continue; }
+		Hops.EndHops.Add(Chain.Hops[0]);
+		for (int32 HopIndex = 1; HopIndex < Chain.Hops.Num(); ++HopIndex)
+		{
+			Hops.LaneHops.Add(Chain.Hops[HopIndex]);
+		}
+		for (const int32 EdgeIndex : Chain.Edges)
+		{
+			Hops.EndHops.Add(DataEdges[EdgeIndex].EndHop);
+		}
+	}
+	return Hops;
+}
+
+void FLayoutBuilder::ReleaseHops(const TConstArrayView<int32> Hops)
+{
+	for (const int32 Hop : Hops)
+	{
+		ReleasedDataHops.Add(Hop);
+	}
+}
+
+void FLayoutBuilder::ReleaseHopsUntilAcyclic(
+	FComponentState& Component, TArray<FAlignmentBlock>& Blocks, const EBlockClaims Claims, const FComponentDataHops& Hops
+)
+{
+	const int32 MaximumPasses = Hops.EndHops.Num() + Hops.LaneHops.Num() + 1;
+	for (int32 Pass = 0; Pass < MaximumPasses; ++Pass)
+	{
+		const TArray<int32> Cyclic = FindCyclicAlignmentBlocks(Component, Blocks);
+		if (Cyclic.IsEmpty()) { return; }
+		const TArray<int32> Release = HopsInsideCyclicBlocks(Cyclic, Hops);
+		if (Release.IsEmpty()) { break; }
+		ReleaseHops(Release);
+		Blocks = SelectAlignmentBlocks(Component, Claims);
+	}
+	ReleaseHops(Hops.EndHops);
+	ReleaseHops(Hops.LaneHops);
+	Blocks = SelectAlignmentBlocks(Component, Claims);
+}
+
+TArray<int32> FLayoutBuilder::HopsInsideCyclicBlocks(const TConstArrayView<int32> Cyclic, const FComponentDataHops& Hops) const
+{
+	for (const TArray<int32>* HopList : { &Hops.EndHops, &Hops.LaneHops })
+	{
+		for (const int32 BlockIndex : Cyclic)
+		{
+			TArray<int32> Inside = UnreleasedHopsInsideBlock(*HopList, BlockIndex);
+			if (!Inside.IsEmpty()) { return Inside; }
+		}
+	}
+	return {};
+}
+
+TArray<int32> FLayoutBuilder::UnreleasedHopsInsideBlock(const TConstArrayView<int32> Hops, const int32 BlockIndex) const
+{
+	TArray<int32> Inside;
+	for (const int32 SegmentIndex : Hops)
+	{
+		if (IsUnreleasedHopInsideBlock(SegmentIndex, BlockIndex)) { Inside.Add(SegmentIndex); }
+	}
+	return Inside;
+}
+
+bool FLayoutBuilder::IsUnreleasedHopInsideBlock(const int32 SegmentIndex, const int32 BlockIndex) const
+{
+	const FSegmentState& Hop = Segments[SegmentIndex];
+	return !ReleasedDataHops.Contains(SegmentIndex) && Vertices[Hop.SourceVertex].AlignmentBlock == BlockIndex
+		&& Vertices[Hop.TargetVertex].AlignmentBlock == BlockIndex;
+}
+
+void FLayoutBuilder::ChooseDataReaders(FComponentState& Component)
+{
+	ReleasedDataHops.Reset();
+	const TArray<int32> ComponentChains = ResetChainPreferencesIn(Component);
+	if (ComponentChains.IsEmpty()) { return; }
+	TArray<FAlignmentBlock> Blocks = SelectAlignmentBlocks(Component, EBlockClaims::ExecutionAndDataWithoutEndHops);
+	CollectEndHopPreferences(ComponentChains, Blocks);
+	if (AnyChainHasCompetingReaders(ComponentChains)) { SortEndHopsByTrialRows(Component, Blocks, ComponentChains); }
+	ReleasedDataHops.Reset();
+}
+
+TArray<int32> FLayoutBuilder::ResetChainPreferencesIn(const FComponentState& Component)
+{
+	const int32 ComponentIndex = Nodes[Component.Nodes[0]].Component;
+	TArray<int32> ComponentChains;
+	for (int32 ChainIndex = 0; ChainIndex < DataChains.Num(); ++ChainIndex)
+	{
+		if (Nodes[DataChains[ChainIndex].SourceNode].Component != ComponentIndex) { continue; }
+		DataChains[ChainIndex].EndHopPreference.Reset();
+		ComponentChains.Add(ChainIndex);
+	}
+	return ComponentChains;
+}
+
+bool FLayoutBuilder::IsReaderOnChainSide(const FDataChainState& Chain, const FDataEdgeState& Edge)
+{
+	const bool bWrongSide = (Chain.Side == EDataLaneSide::Up && !Edge.bUpperReader)
+						 || (Chain.Side == EDataLaneSide::Down && Edge.bUpperReader);
+	return !bWrongSide;
+}
+
+bool FLayoutBuilder::IsPreferredEndHop(
+	const FDataChainState& Chain, const FDataEdgeState& Edge, const TArray<FAlignmentBlock>& Blocks
+) const
+{
+	const FSegmentState& Hop = Segments[Edge.EndHop];
+	return Hop.SourceVertex == Chain.Vertices.Last() && !JoinLaneHeads.Contains(Edge.TargetNode)
+		&& Blocks[Vertices[Hop.TargetVertex].AlignmentBlock].Vertices[0] == Hop.TargetVertex;
+}
+
+void FLayoutBuilder::CollectEndHopPreferences(const TConstArrayView<int32> Chains, const TArray<FAlignmentBlock>& Blocks)
+{
+	for (const int32 ChainIndex : Chains)
+	{
+		FDataChainState& Chain = DataChains[ChainIndex];
+		for (const int32 EdgeIndex : Chain.Edges)
+		{
+			const FDataEdgeState& Edge = DataEdges[EdgeIndex];
+			if (IsReaderOnChainSide(Chain, Edge) && IsPreferredEndHop(Chain, Edge, Blocks))
+			{
+				Chain.EndHopPreference.Add(Edge.EndHop);
+			}
+		}
+	}
+}
+
+bool FLayoutBuilder::AnyChainHasCompetingReaders(const TConstArrayView<int32> Chains) const
+{
+	return Chains.ContainsByPredicate([this](const int32 ChainIndex)
+									  { return DataChains[ChainIndex].EndHopPreference.Num() > 1; });
+}
+
+FLayoutBuilder::FLayerTrial FLayoutBuilder::SaveLayerTrial(const FComponentState& Component) const
+{ return FLayerTrial{ Component.Layers, bReportedContradictoryBranchOrder, Plan.Diagnostics.Num() }; }
+
+void FLayoutBuilder::RestoreLayerTrial(FComponentState& Component, const FLayerTrial& Saved)
+{
+	Component.Layers = Saved.Layers;
+	for (const TArray<int32>& Layer : Component.Layers)
+	{
+		RenumberLayer(Layer, 0);
+	}
+	bReportedContradictoryBranchOrder = Saved.bReportedBranchOrder;
+	Plan.Diagnostics.SetNum(Saved.DiagnosticCount);
+}
+
+void FLayoutBuilder::SortEndHopsByTrialRows(
+	FComponentState& Component, TArray<FAlignmentBlock>& Blocks, const TConstArrayView<int32> Chains
+)
+{
+	const FLayerTrial Saved = SaveLayerTrial(Component);
+	SplitCyclicDataBlocks(Component, Blocks, EBlockClaims::ExecutionAndDataWithoutEndHops);
+	OrderAlignmentBlocks(Component, Blocks);
+	PositionAlignmentBlocks(Component, Blocks);
+	for (const int32 ChainIndex : Chains)
+	{
+		SortEndHopsByRowDistance(DataChains[ChainIndex]);
+	}
+	RestoreLayerTrial(Component, Saved);
+}
+
+void FLayoutBuilder::SortEndHopsByRowDistance(FDataChainState& Chain) const
+{
+	const double Row = Vertices[Chain.Vertices.Last()].Position.Y;
+	const auto Distance = [this, Row](const int32 Hop)
+	{
+		const FSegmentState& Segment = Segments[Hop];
+		return FMath::Abs(Vertices[Segment.TargetVertex].Position.Y + Segment.TargetPortY - Row);
+	};
+	Chain.EndHopPreference.Sort(
+		[this, &Distance](const int32 A, const int32 B)
+		{
+			const double LeftDistance = Distance(A);
+			const double RightDistance = Distance(B);
+			if (LeftDistance != RightDistance) { return LeftDistance < RightDistance; }
+			const FString& LeftKey = Vertices[Segments[A].TargetVertex].StableKey;
+			const FString& RightKey = Vertices[Segments[B].TargetVertex].StableKey;
+			return StableEqual(LeftKey, RightKey) ? A < B : StableLess(LeftKey, RightKey);
+		}
+	);
+}
+
 void FLayoutBuilder::OrderAlignmentBlocks(FComponentState& Component, TArray<FAlignmentBlock>& Blocks)
 {
-	TArray<TArray<int32>> Out;
-	TArray<int32> InDegree;
-	TSet<uint64> SeenPairs;
-	const auto AddPair = [&Out, &InDegree, &SeenPairs](const int32 BeforeBlock, const int32 AfterBlock)
-	{
-		if (BeforeBlock == AfterBlock) { return; }
-		const uint64 Pair = static_cast<uint64>(static_cast<uint32>(BeforeBlock)) << 32 | static_cast<uint32>(AfterBlock);
-		if (!SeenPairs.Contains(Pair))
-		{
-			SeenPairs.Add(Pair);
-			Out[BeforeBlock].Add(AfterBlock);
-			++InDegree[AfterBlock];
-		}
-	};
-	const auto BuildConstraints = [&](const bool bKeepLayerOrder)
-	{
-		Out.Reset();
-		Out.SetNum(Blocks.Num());
-		InDegree.Init(0, Blocks.Num());
-		SeenPairs.Reset();
-		for (const TArray<FOrderConstraint>* Set : { &BranchConstraints, &JoinLaneConstraints })
-		{
-			for (const FOrderConstraint& Constraint : *Set)
-			{
-				if (Vertices[Constraint.Before].Component != Nodes[Component.Nodes[0]].Component) { continue; }
-				AddPair(Vertices[Constraint.Before].AlignmentBlock, Vertices[Constraint.After].AlignmentBlock);
-			}
-		}
-		if (!bKeepLayerOrder) { return; }
-		// Blocks keep the crossing-optimized order of every layer. Ordering long blocks by their mean
-		// position alone can swap a side arm placed above the spine (R1) below it, add crossings,
-		// and make PlaceExecutionLayers drop every alignment block, bending the spine.
-		for (const TArray<int32>& Layer : Component.Layers)
-		{
-			for (int32 Order = 1; Order < Layer.Num(); ++Order)
-			{
-				AddPair(Vertices[Layer[Order - 1]].AlignmentBlock, Vertices[Layer[Order]].AlignmentBlock);
-			}
-		}
-	};
-	const auto IsAcyclic = [&]()
-	{
-		TArray<int32> Remaining = InDegree;
-		TArray<int32> Stack;
-		for (int32 BlockIndex = 0; BlockIndex < Blocks.Num(); ++BlockIndex)
-		{
-			if (Remaining[BlockIndex] == 0) { Stack.Add(BlockIndex); }
-		}
-		int32 Visited = 0;
-		while (!Stack.IsEmpty())
-		{
-			const int32 BlockIndex = Stack.Pop(EAllowShrinking::No);
-			++Visited;
-			for (const int32 Target : Out[BlockIndex])
-			{
-				if (--Remaining[Target] == 0) { Stack.Add(Target); }
-			}
-		}
-		return Visited == Blocks.Num();
-	};
-	BuildConstraints(!IsPreserveMode());
-	if (!IsPreserveMode() && !IsAcyclic()) { BuildConstraints(false); }
-
-	TArray<int32> Ready;
-	for (int32 BlockIndex = 0; BlockIndex < Blocks.Num(); ++BlockIndex)
-	{
-		if (InDegree[BlockIndex] == 0) { Ready.Add(BlockIndex); }
-	}
-	const auto SortBlocks = [&Blocks](TArray<int32>& Values)
-	{
-		Values.Sort(
-			[&Blocks](const int32 A, const int32 B)
-			{
-				if (Blocks[A].DesiredOrder != Blocks[B].DesiredOrder)
-				{
-					return Blocks[A].DesiredOrder < Blocks[B].DesiredOrder;
-				}
-				return StableLess(Blocks[A].StableKey, Blocks[B].StableKey);
-			}
-		);
-	};
-
-	TArray<int32> Ordered;
-	while (!Ready.IsEmpty())
-	{
-		SortBlocks(Ready);
-		const int32 BlockIndex = Ready[0];
-		Ready.RemoveAt(0, 1, EAllowShrinking::No);
-		Ordered.Add(BlockIndex);
-		for (const int32 Target : Out[BlockIndex])
-		{
-			--InDegree[Target];
-			if (InDegree[Target] == 0) { Ready.Add(Target); }
-		}
-	}
+	TArray<int32> Ordered = TopologicalBlockOrder(ChooseBlockOrderGraph(Component, Blocks.Num()), Blocks);
 	if (Ordered.Num() != Blocks.Num())
 	{
-		TArray<int32> Remaining;
-		for (int32 BlockIndex = 0; BlockIndex < Blocks.Num(); ++BlockIndex)
-		{
-			if (!Ordered.Contains(BlockIndex)) { Remaining.Add(BlockIndex); }
-		}
-		SortBlocks(Remaining);
+		const TArray<int32> Remaining = UnorderedBlocks(Ordered, Blocks);
 		Ordered.Append(Remaining);
-		if (!bReportedContradictoryBranchOrder)
+		ReportContradictoryBranchOrder(Blocks[Remaining[0]]);
+	}
+	AssignGlobalOrder(Blocks, Ordered);
+	SortLayersByBlockOrder(Component, Blocks);
+}
+
+FBlockOrderGraph FLayoutBuilder::ChooseBlockOrderGraph(const FComponentState& Component, const int32 BlockCount) const
+{
+	if (IsPreserveMode()) { return BuildBlockOrderGraph(Component, BlockCount, ELayerOrderConstraints::Drop); }
+	FBlockOrderGraph WithLayerOrder = BuildBlockOrderGraph(Component, BlockCount, ELayerOrderConstraints::Keep);
+	if (WithLayerOrder.IsAcyclic()) { return WithLayerOrder; }
+	return BuildBlockOrderGraph(Component, BlockCount, ELayerOrderConstraints::Drop);
+}
+
+FBlockOrderGraph FLayoutBuilder::BuildBlockOrderGraph(
+	const FComponentState& Component, const int32 BlockCount, const ELayerOrderConstraints LayerOrderConstraints
+) const
+{
+	FBlockOrderGraph Graph(BlockCount);
+	for (const TArray<FOrderConstraint>* Set : { &BranchConstraints, &JoinLaneConstraints })
+	{
+		for (const FOrderConstraint& Constraint : *Set)
 		{
-			bReportedContradictoryBranchOrder = true;
-			AddDiagnostic(
-				EDiagnosticSeverity::Warning,
-				EDiagnosticCode::ContradictoryBranchOrder,
-				Blocks[Remaining[0]].StableKey,
-				TEXT("Alignment blocks make branch-output constraints contradictory; stable order broke the cycle.")
-			);
+			if (Vertices[Constraint.Before].Component != Nodes[Component.Nodes[0]].Component) { continue; }
+			Graph.AddPair(Vertices[Constraint.Before].AlignmentBlock, Vertices[Constraint.After].AlignmentBlock);
 		}
 	}
-	for (int32 GlobalOrder = 0; GlobalOrder < Ordered.Num(); ++GlobalOrder)
+	if (LayerOrderConstraints != ELayerOrderConstraints::Keep) { return Graph; }
+	for (const TArray<int32>& Layer : Component.Layers)
 	{
-		Blocks[Ordered[GlobalOrder]].GlobalOrder = GlobalOrder;
+		for (int32 Order = 1; Order < Layer.Num(); ++Order)
+		{
+			Graph.AddPair(Vertices[Layer[Order - 1]].AlignmentBlock, Vertices[Layer[Order]].AlignmentBlock);
+		}
 	}
+	return Graph;
+}
+
+void FLayoutBuilder::ReportContradictoryBranchOrder(const FAlignmentBlock& FirstUnordered)
+{
+	if (bReportedContradictoryBranchOrder) { return; }
+	bReportedContradictoryBranchOrder = true;
+	AddDiagnostic(
+		EDiagnosticSeverity::Warning,
+		EDiagnosticCode::ContradictoryBranchOrder,
+		FirstUnordered.StableKey,
+		TEXT("Alignment blocks make branch-output constraints contradictory; stable order broke the cycle.")
+	);
+}
+
+void FLayoutBuilder::SortLayersByBlockOrder(FComponentState& Component, const TArray<FAlignmentBlock>& Blocks)
+{
 	for (TArray<int32>& Layer : Component.Layers)
 	{
 		Layer.Sort(
@@ -2711,17 +5244,21 @@ void FLayoutBuilder::OrderAlignmentBlocks(FComponentState& Component, TArray<FAl
 				return Left == Right ? StableLess(Vertices[A].StableKey, Vertices[B].StableKey) : Left < Right;
 			}
 		);
-		for (int32 Order = 0; Order < Layer.Num(); ++Order)
-		{
-			Vertices[Layer[Order]].Order = Order;
-		}
+		RenumberLayer(Layer, 0);
 	}
 }
 
-double FLayoutBuilder::MeasurePureInputCorridor(const int32 NodeIndex, TSet<int32>& Visiting) const
+double FLayoutBuilder::MeasurePureInputCorridor(const int32 NodeIndex, FCorridorWalk& Walk, bool& bHitCycle) const
 {
-	if (Visiting.Contains(NodeIndex)) { return 0.0; }
-	Visiting.Add(NodeIndex);
+	if (Walk.Visiting.Contains(NodeIndex))
+	{
+		bHitCycle = true;
+		return 0.0;
+	}
+	if (const double* Cached = Walk.Cache.Find(NodeIndex)) { return *Cached; }
+	Walk.Visiting.Add(NodeIndex);
+	// WHY: a walk cut short by a cycle depends on the path taken, so only cycle-free subtrees are cached.
+	bool bSubtreeHitCycle = false;
 	double Width = 0.0;
 	const double ProviderGap = IsPreserveMode() ? FMath::Max(Settings.PureNodeHorizontalSpacing, LayoutCell())
 												: Settings.PureNodeHorizontalSpacing;
@@ -2730,288 +5267,517 @@ double FLayoutBuilder::MeasurePureInputCorridor(const int32 NodeIndex, TSet<int3
 		const int32 ProviderIndex = DataEdges[EdgeIndex].SourceNode;
 		const FNodeState& Provider = Nodes[ProviderIndex];
 		if (Provider.Component != Nodes[NodeIndex].Component || IsExecutionParticipant(Provider)) { continue; }
-		const double Candidate = Provider.Snapshot.Size.X + ProviderGap + MeasurePureInputCorridor(ProviderIndex, Visiting);
+		const double Candidate =
+			Provider.Snapshot.Size.X + ProviderGap + MeasurePureInputCorridor(ProviderIndex, Walk, bSubtreeHitCycle);
 		Width = FMath::Max(Width, Candidate);
 	}
-	Visiting.Remove(NodeIndex);
+	Walk.Visiting.Remove(NodeIndex);
+	if (!bSubtreeHitCycle) { Walk.Cache.Add(NodeIndex, Width); }
+	bHitCycle |= bSubtreeHitCycle;
 	return Width;
+}
+
+enum class EReaderChange : uint8
+{
+	Unchanged,
+	Changed,
+};
+
+class FLayoutBuilder::FInputStackBuilder
+{
+public:
+	explicit FInputStackBuilder(FLayoutBuilder& InLayout);
+
+	void Build();
+
+private:
+	[[nodiscard]]
+	bool IsStackedInput(int32 NodeIndex) const;
+	[[nodiscard]]
+	bool IsExecutionNode(int32 NodeIndex) const;
+	[[nodiscard]]
+	bool IsKeyLess(int32 A, int32 B) const;
+	[[nodiscard]]
+	int32 ExecutionOrderOf(int32 NodeIndex) const;
+	[[nodiscard]]
+	bool IsEarlierExecution(int32 A, int32 B) const;
+	[[nodiscard]]
+	bool IsCloserReader(int32 Reader, int32 Hops, int32 BestReader, int32 BestHops) const;
+	[[nodiscard]]
+	int32 SameComponentTarget(int32 NodeIndex, int32 EdgeIndex) const;
+	[[nodiscard]]
+	int32 PortOrderInto(int32 Source, int32 Target) const;
+
+	void ResetStacks();
+	void SeedDirectReaders();
+	void SeedDirectReader(int32 NodeIndex);
+	void PropagateReaders();
+	[[nodiscard]]
+	EReaderChange PropagateReadersOnce();
+	[[nodiscard]]
+	EReaderChange PropagateReaderInto(int32 NodeIndex);
+
+	void AssignChainOwners();
+	[[nodiscard]]
+	int32 ChainOwnerOf(int32 NodeIndex) const;
+	[[nodiscard]]
+	int32 NextStackedOnChain(int32 NodeIndex) const;
+	[[nodiscard]]
+	bool IsOneStepCloserOnChain(int32 NodeIndex, int32 Target) const;
+	[[nodiscard]]
+	TArray<int32> CollectUnreadInputs() const;
+	void AssignUnreadOwners();
+	[[nodiscard]]
+	int32 UnreadOwnerOf(int32 NodeIndex) const;
+	[[nodiscard]]
+	bool IsOwnedThrough(int32 Start, int32 NodeIndex) const;
+
+	void MoveSharedInputsToFork();
+	[[nodiscard]]
+	int32 ForkOwnerOf(int32 NodeIndex) const;
+	[[nodiscard]]
+	TArray<int32> ExecutionReadersThrough(int32 NodeIndex) const;
+	[[nodiscard]]
+	TArray<int32> SharedSliceKeyPrefix(const TArray<int32>& Readers) const;
+	[[nodiscard]]
+	bool IsAnyReaderAt(const TArray<int32>& Readers, const TArray<int32>& Prefix) const;
+	[[nodiscard]]
+	int32 FirstReaderRank(const TArray<int32>& Readers) const;
+	[[nodiscard]]
+	int32 LatestForkBefore(int32 Component, const TArray<int32>& Prefix, int32 FirstRank) const;
+	[[nodiscard]]
+	bool IsLaterFork(int32 Candidate, int32 Best) const;
+	void ApplyForkOwners(const TArray<int32>& Fork);
+	[[nodiscard]]
+	bool IsForkedThroughOwner(int32 NodeIndex, const TArray<int32>& Fork) const;
+
+	void LinkStackChildren();
+	void SortStackChildren();
+	void SizeStackBlocks();
+	[[nodiscard]]
+	double StackColumnWidth(const TArray<int32>& Layer);
+	void PackLayerStacks(const TArray<int32>& Layer, double ColumnWidth);
+	void LayoutLooseStacks();
+
+	FLayoutBuilder& Layout;
+	TArray<int32> Earliest;
+	TArray<int32> Distance;
+};
+
+FLayoutBuilder::FInputStackBuilder::FInputStackBuilder(FLayoutBuilder& InLayout)
+	: Layout(InLayout)
+{
+	Earliest.Init(INDEX_NONE, Layout.Nodes.Num());
+	Distance.Init(MAX_int32, Layout.Nodes.Num());
+}
+
+void FLayoutBuilder::FInputStackBuilder::Build()
+{
+	ResetStacks();
+	SeedDirectReaders();
+	PropagateReaders();
+	AssignChainOwners();
+	AssignUnreadOwners();
+	if (Layout.UsesDocumentRule(EDocumentRule::SharedInputsAtFork) && Layout.UsesBranchSlices())
+	{
+		MoveSharedInputsToFork();
+	}
+	LinkStackChildren();
+	SortStackChildren();
+	SizeStackBlocks();
+	LayoutLooseStacks();
+}
+
+bool FLayoutBuilder::FInputStackBuilder::IsStackedInput(const int32 NodeIndex) const
+{
+	const FNodeState& Node = Layout.Nodes[NodeIndex];
+	return Node.Snapshot.bIsPure && !Layout.IsExecutionParticipant(Node);
+}
+
+bool FLayoutBuilder::FInputStackBuilder::IsExecutionNode(const int32 NodeIndex) const
+{ return Layout.IsExecutionParticipant(Layout.Nodes[NodeIndex]); }
+
+bool FLayoutBuilder::FInputStackBuilder::IsKeyLess(const int32 A, const int32 B) const
+{ return StableLess(Layout.Nodes[A].Snapshot.Key.Value, Layout.Nodes[B].Snapshot.Key.Value); }
+
+int32 FLayoutBuilder::FInputStackBuilder::ExecutionOrderOf(const int32 NodeIndex) const
+{
+	const int32 Vertex = Layout.Nodes[NodeIndex].Vertex;
+	return Vertex != INDEX_NONE ? Layout.Vertices[Vertex].Order : MAX_int32;
+}
+
+bool FLayoutBuilder::FInputStackBuilder::IsEarlierExecution(const int32 A, const int32 B) const
+{
+	const int32 RankA = Layout.Nodes[A].Rank;
+	const int32 RankB = Layout.Nodes[B].Rank;
+	if (RankA != RankB) { return RankA < RankB; }
+	const int32 OrderA = ExecutionOrderOf(A);
+	const int32 OrderB = ExecutionOrderOf(B);
+	if (OrderA != OrderB) { return OrderA < OrderB; }
+	return IsKeyLess(A, B);
+}
+
+bool FLayoutBuilder::FInputStackBuilder::IsCloserReader(
+	const int32 Reader, const int32 Hops, const int32 BestReader, const int32 BestHops
+) const
+{
+	if (BestReader == INDEX_NONE) { return true; }
+	if (Reader != BestReader) { return IsEarlierExecution(Reader, BestReader); }
+	return Hops < BestHops;
+}
+
+int32 FLayoutBuilder::FInputStackBuilder::SameComponentTarget(const int32 NodeIndex, const int32 EdgeIndex) const
+{
+	const int32 Target = Layout.DataEdges[EdgeIndex].TargetNode;
+	const bool bSameComponent = Layout.Nodes[Target].Component == Layout.Nodes[NodeIndex].Component;
+	return Target != NodeIndex && bSameComponent ? Target : INDEX_NONE;
+}
+
+int32 FLayoutBuilder::FInputStackBuilder::PortOrderInto(const int32 Source, const int32 Target) const
+{
+	int32 Order = MAX_int32;
+	for (const int32 EdgeIndex : Layout.Nodes[Source].DataOut)
+	{
+		const FDataEdgeState& Edge = Layout.DataEdges[EdgeIndex];
+		if (Edge.TargetNode == Target)
+		{
+			Order = FMath::Min(Order, Layout.GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.SemanticOrder);
+		}
+	}
+	return Order;
+}
+
+void FLayoutBuilder::FInputStackBuilder::ResetStacks()
+{
+	for (FNodeState& Node : Layout.Nodes)
+	{
+		Node.StackOwner = INDEX_NONE;
+		Node.StackChildren.Reset();
+	}
+}
+
+void FLayoutBuilder::FInputStackBuilder::SeedDirectReaders()
+{
+	for (int32 NodeIndex = 0; NodeIndex < Layout.Nodes.Num(); ++NodeIndex)
+	{
+		if (IsStackedInput(NodeIndex)) { SeedDirectReader(NodeIndex); }
+	}
+}
+
+void FLayoutBuilder::FInputStackBuilder::SeedDirectReader(const int32 NodeIndex)
+{
+	for (const int32 EdgeIndex : Layout.Nodes[NodeIndex].DataOut)
+	{
+		const int32 Target = SameComponentTarget(NodeIndex, EdgeIndex);
+		if (Target == INDEX_NONE || !IsExecutionNode(Target)) { continue; }
+		if (!IsCloserReader(Target, 1, Earliest[NodeIndex], Distance[NodeIndex])) { continue; }
+		Earliest[NodeIndex] = Target;
+		Distance[NodeIndex] = 1;
+	}
+}
+
+void FLayoutBuilder::FInputStackBuilder::PropagateReaders()
+{
+	EReaderChange Change = EReaderChange::Changed;
+	while (Change == EReaderChange::Changed)
+	{
+		Change = PropagateReadersOnce();
+	}
+}
+
+EReaderChange FLayoutBuilder::FInputStackBuilder::PropagateReadersOnce()
+{
+	EReaderChange Change = EReaderChange::Unchanged;
+	for (int32 NodeIndex = 0; NodeIndex < Layout.Nodes.Num(); ++NodeIndex)
+	{
+		if (IsStackedInput(NodeIndex) && PropagateReaderInto(NodeIndex) == EReaderChange::Changed)
+		{
+			Change = EReaderChange::Changed;
+		}
+	}
+	return Change;
+}
+
+EReaderChange FLayoutBuilder::FInputStackBuilder::PropagateReaderInto(const int32 NodeIndex)
+{
+	EReaderChange Change = EReaderChange::Unchanged;
+	for (const int32 EdgeIndex : Layout.Nodes[NodeIndex].DataOut)
+	{
+		const int32 Target = SameComponentTarget(NodeIndex, EdgeIndex);
+		if (Target == INDEX_NONE || !IsStackedInput(Target) || Earliest[Target] == INDEX_NONE) { continue; }
+		const int32 Hops = Distance[Target] + 1;
+		if (!IsCloserReader(Earliest[Target], Hops, Earliest[NodeIndex], Distance[NodeIndex])) { continue; }
+		Earliest[NodeIndex] = Earliest[Target];
+		Distance[NodeIndex] = Hops;
+		Change = EReaderChange::Changed;
+	}
+	return Change;
+}
+
+void FLayoutBuilder::FInputStackBuilder::AssignChainOwners()
+{
+	for (int32 NodeIndex = 0; NodeIndex < Layout.Nodes.Num(); ++NodeIndex)
+	{
+		if (IsStackedInput(NodeIndex) && Earliest[NodeIndex] != INDEX_NONE)
+		{
+			Layout.Nodes[NodeIndex].StackOwner = ChainOwnerOf(NodeIndex);
+		}
+	}
+}
+
+int32 FLayoutBuilder::FInputStackBuilder::ChainOwnerOf(const int32 NodeIndex) const
+{ return Distance[NodeIndex] == 1 ? Earliest[NodeIndex] : NextStackedOnChain(NodeIndex); }
+
+int32 FLayoutBuilder::FInputStackBuilder::NextStackedOnChain(const int32 NodeIndex) const
+{
+	int32 Best = INDEX_NONE;
+	int32 BestPort = MAX_int32;
+	for (const int32 EdgeIndex : Layout.Nodes[NodeIndex].DataOut)
+	{
+		const int32 Target = SameComponentTarget(NodeIndex, EdgeIndex);
+		if (Target == INDEX_NONE || !IsOneStepCloserOnChain(NodeIndex, Target)) { continue; }
+		const int32 Port = PortOrderInto(NodeIndex, Target);
+		if (Best == INDEX_NONE || Port < BestPort || (Port == BestPort && IsKeyLess(Target, Best)))
+		{
+			Best = Target;
+			BestPort = Port;
+		}
+	}
+	return Best;
+}
+
+bool FLayoutBuilder::FInputStackBuilder::IsOneStepCloserOnChain(const int32 NodeIndex, const int32 Target) const
+{
+	return IsStackedInput(Target) && Earliest[Target] == Earliest[NodeIndex] && Distance[Target] == Distance[NodeIndex] - 1;
+}
+
+TArray<int32> FLayoutBuilder::FInputStackBuilder::CollectUnreadInputs() const
+{
+	TArray<int32> Unread;
+	for (int32 NodeIndex = 0; NodeIndex < Layout.Nodes.Num(); ++NodeIndex)
+	{
+		if (IsStackedInput(NodeIndex) && Earliest[NodeIndex] == INDEX_NONE) { Unread.Add(NodeIndex); }
+	}
+	Unread.Sort([this](const int32 A, const int32 B) { return IsKeyLess(A, B); });
+	return Unread;
+}
+
+void FLayoutBuilder::FInputStackBuilder::AssignUnreadOwners()
+{
+	for (const int32 NodeIndex : CollectUnreadInputs())
+	{
+		Layout.Nodes[NodeIndex].StackOwner = UnreadOwnerOf(NodeIndex);
+	}
+}
+
+int32 FLayoutBuilder::FInputStackBuilder::UnreadOwnerOf(const int32 NodeIndex) const
+{
+	int32 Best = INDEX_NONE;
+	for (const int32 EdgeIndex : Layout.Nodes[NodeIndex].DataOut)
+	{
+		const int32 Target = SameComponentTarget(NodeIndex, EdgeIndex);
+		if (Target == INDEX_NONE || !IsStackedInput(Target) || IsOwnedThrough(Target, NodeIndex)) { continue; }
+		if (Best == INDEX_NONE || IsKeyLess(Target, Best)) { Best = Target; }
+	}
+	return Best;
+}
+
+bool FLayoutBuilder::FInputStackBuilder::IsOwnedThrough(const int32 Start, const int32 NodeIndex) const
+{
+	int32 Current = Start;
+	for (int32 Step = 0; Current != INDEX_NONE && Step < Layout.Nodes.Num(); ++Step)
+	{
+		if (Current == NodeIndex) { return true; }
+		Current = Layout.Nodes[Current].StackOwner;
+	}
+	return false;
+}
+
+void FLayoutBuilder::FInputStackBuilder::MoveSharedInputsToFork()
+{
+	TArray<int32> Fork;
+	Fork.Init(INDEX_NONE, Layout.Nodes.Num());
+	for (int32 NodeIndex = 0; NodeIndex < Layout.Nodes.Num(); ++NodeIndex)
+	{
+		Fork[NodeIndex] = ForkOwnerOf(NodeIndex);
+	}
+	ApplyForkOwners(Fork);
+}
+
+int32 FLayoutBuilder::FInputStackBuilder::ForkOwnerOf(const int32 NodeIndex) const
+{
+	if (!IsStackedInput(NodeIndex) || Earliest[NodeIndex] == INDEX_NONE) { return INDEX_NONE; }
+	const TArray<int32> Readers = ExecutionReadersThrough(NodeIndex);
+	if (Readers.Num() < 2) { return INDEX_NONE; }
+	const TArray<int32> Prefix = SharedSliceKeyPrefix(Readers);
+	if (Prefix.IsEmpty() || IsAnyReaderAt(Readers, Prefix)) { return INDEX_NONE; }
+	return LatestForkBefore(Layout.Nodes[NodeIndex].Component, Prefix, FirstReaderRank(Readers));
+}
+
+TArray<int32> FLayoutBuilder::FInputStackBuilder::ExecutionReadersThrough(const int32 NodeIndex) const
+{
+	TArray<int32> Readers;
+	TArray<int32> Pending{ NodeIndex };
+	TSet<int32> Seen{ NodeIndex };
+	while (!Pending.IsEmpty())
+	{
+		const int32 Current = Pending.Pop(EAllowShrinking::No);
+		for (const int32 EdgeIndex : Layout.Nodes[Current].DataOut)
+		{
+			const int32 Target = SameComponentTarget(Current, EdgeIndex);
+			if (Target == INDEX_NONE || Seen.Contains(Target)) { continue; }
+			Seen.Add(Target);
+			if (IsExecutionNode(Target)) { Readers.Add(Target); }
+			else if (IsStackedInput(Target)) { Pending.Add(Target); }
+		}
+	}
+	return Readers;
+}
+
+TArray<int32> FLayoutBuilder::FInputStackBuilder::SharedSliceKeyPrefix(const TArray<int32>& Readers) const
+{
+	TArray<int32> Prefix = Layout.Nodes[Readers[0]].SliceKey;
+	for (const int32 Reader : Readers)
+	{
+		Prefix.SetNum(SharedPrefixLength(Prefix, Layout.Nodes[Reader].SliceKey));
+	}
+	return Prefix;
+}
+
+bool FLayoutBuilder::FInputStackBuilder::IsAnyReaderAt(const TArray<int32>& Readers, const TArray<int32>& Prefix) const
+{
+	return Readers.ContainsByPredicate([this, &Prefix](const int32 Reader)
+									   { return Layout.Nodes[Reader].SliceKey == Prefix; });
+}
+
+int32 FLayoutBuilder::FInputStackBuilder::FirstReaderRank(const TArray<int32>& Readers) const
+{
+	int32 FirstRank = MAX_int32;
+	for (const int32 Reader : Readers)
+	{
+		FirstRank = FMath::Min(FirstRank, Layout.Nodes[Reader].Rank);
+	}
+	return FirstRank;
+}
+
+int32 FLayoutBuilder::FInputStackBuilder::LatestForkBefore(
+	const int32 Component, const TArray<int32>& Prefix, const int32 FirstRank
+) const
+{
+	int32 Best = INDEX_NONE;
+	for (const int32 Candidate : Layout.Components[Component].Nodes)
+	{
+		const FNodeState& Node = Layout.Nodes[Candidate];
+		if (!Layout.IsExecutionParticipant(Node) || Node.SliceKey != Prefix || Node.Rank >= FirstRank) { continue; }
+		if (Best == INDEX_NONE || IsLaterFork(Candidate, Best)) { Best = Candidate; }
+	}
+	return Best;
+}
+
+bool FLayoutBuilder::FInputStackBuilder::IsLaterFork(const int32 Candidate, const int32 Best) const
+{
+	const int32 CandidateRank = Layout.Nodes[Candidate].Rank;
+	const int32 BestRank = Layout.Nodes[Best].Rank;
+	return CandidateRank > BestRank || (CandidateRank == BestRank && IsKeyLess(Candidate, Best));
+}
+
+void FLayoutBuilder::FInputStackBuilder::ApplyForkOwners(const TArray<int32>& Fork)
+{
+	for (int32 NodeIndex = 0; NodeIndex < Layout.Nodes.Num(); ++NodeIndex)
+	{
+		if (Fork[NodeIndex] != INDEX_NONE && !IsForkedThroughOwner(NodeIndex, Fork))
+		{
+			Layout.Nodes[NodeIndex].StackOwner = Fork[NodeIndex];
+		}
+	}
+}
+
+bool FLayoutBuilder::FInputStackBuilder::IsForkedThroughOwner(const int32 NodeIndex, const TArray<int32>& Fork) const
+{
+	const int32 Owner = Layout.Nodes[NodeIndex].StackOwner;
+	return Owner != INDEX_NONE && !IsExecutionNode(Owner) && Fork[Owner] != INDEX_NONE;
+}
+
+void FLayoutBuilder::FInputStackBuilder::LinkStackChildren()
+{
+	for (int32 NodeIndex = 0; NodeIndex < Layout.Nodes.Num(); ++NodeIndex)
+	{
+		const int32 Owner = Layout.Nodes[NodeIndex].StackOwner;
+		if (Owner != INDEX_NONE) { Layout.Nodes[Owner].StackChildren.Add(NodeIndex); }
+	}
+}
+
+void FLayoutBuilder::FInputStackBuilder::SortStackChildren()
+{
+	for (int32 NodeIndex = 0; NodeIndex < Layout.Nodes.Num(); ++NodeIndex)
+	{
+		Layout.Nodes[NodeIndex].StackChildren.Sort(
+			[this, NodeIndex](const int32 A, const int32 B)
+			{
+				const int32 Left = PortOrderInto(A, NodeIndex);
+				const int32 Right = PortOrderInto(B, NodeIndex);
+				return Left != Right ? Left < Right : IsKeyLess(A, B);
+			}
+		);
+	}
+}
+
+void FLayoutBuilder::FInputStackBuilder::SizeStackBlocks()
+{
+	for (const FComponentState& Component : Layout.Components)
+	{
+		for (const TArray<int32>& Layer : Component.Layers)
+		{
+			PackLayerStacks(Layer, StackColumnWidth(Layer));
+		}
+	}
+}
+
+double FLayoutBuilder::FInputStackBuilder::StackColumnWidth(const TArray<int32>& Layer)
+{
+	double ColumnWidth = 0.0;
+	for (const int32 VertexIndex : Layer)
+	{
+		const FVertexState& Vertex = Layout.Vertices[VertexIndex];
+		ColumnWidth = FMath::Max(ColumnWidth, Vertex.Size.X);
+		if (Vertex.bVirtual) { continue; }
+		for (const int32 Child : Layout.Nodes[Vertex.Node].StackChildren)
+		{
+			ColumnWidth = FMath::Max(ColumnWidth, Layout.LayoutStackNaturally(Child).X);
+		}
+	}
+	return ColumnWidth;
+}
+
+void FLayoutBuilder::FInputStackBuilder::PackLayerStacks(const TArray<int32>& Layer, const double ColumnWidth)
+{
+	for (const int32 VertexIndex : Layer)
+	{
+		FVertexState& Vertex = Layout.Vertices[VertexIndex];
+		if (Vertex.bVirtual || Layout.Nodes[Vertex.Node].StackChildren.IsEmpty()) { continue; }
+		const FVector2D Block = Layout.PackStackChildren(Vertex.Node, ColumnWidth);
+		FNodeState& Node = Layout.Nodes[Vertex.Node];
+		Node.StackBlock = Block;
+		Vertex.Above = Node.StackAbove;
+		Vertex.Size = FVector2D{ Block.X, Block.Y - Vertex.Above };
+	}
+}
+
+void FLayoutBuilder::FInputStackBuilder::LayoutLooseStacks()
+{
+	for (int32 NodeIndex = 0; NodeIndex < Layout.Nodes.Num(); ++NodeIndex)
+	{
+		if (IsStackedInput(NodeIndex) && Layout.Nodes[NodeIndex].StackOwner == INDEX_NONE)
+		{
+			(void)Layout.LayoutStackNaturally(NodeIndex);
+		}
+	}
 }
 
 void FLayoutBuilder::BuildInputStacks()
 {
 	if (!UsesInputStacks()) { return; }
-	const auto IsStackedInput = [this](const FNodeState& Node)
-	{ return Node.Snapshot.bIsPure && !IsExecutionParticipant(Node); };
-	const auto EarlierExecution = [this](const int32 A, const int32 B)
-	{
-		const auto OrderOf = [this](const FNodeState& Node)
-		{ return Node.Vertex != INDEX_NONE ? Vertices[Node.Vertex].Order : MAX_int32; };
-		if (Nodes[A].Rank != Nodes[B].Rank) { return Nodes[A].Rank < Nodes[B].Rank; }
-		if (OrderOf(Nodes[A]) != OrderOf(Nodes[B])) { return OrderOf(Nodes[A]) < OrderOf(Nodes[B]); }
-		return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
-	};
-	const auto PortOrderInto = [this](const int32 Source, const int32 Target)
-	{
-		int32 Order = MAX_int32;
-		for (const int32 EdgeIndex : Nodes[Source].DataOut)
-		{
-			const FDataEdgeState& Edge = DataEdges[EdgeIndex];
-			if (Edge.TargetNode == Target)
-			{
-				Order = FMath::Min(Order, GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.SemanticOrder);
-			}
-		}
-		return Order;
-	};
-
-	// An input stacks with its earliest execution reader, direct or through other inputs (R6), so a
-	// shared value reads from the start of its first use. Earliest[N] is that reader and Distance[N]
-	// the data hops to it; N stacks below a reader one hop closer, so owner chains end at Earliest[N]
-	// and cannot cycle. The minimum over the reachable set does not depend on visiting order.
-	TArray<int32> Earliest;
-	TArray<int32> Distance;
-	Earliest.Init(INDEX_NONE, Nodes.Num());
-	Distance.Init(MAX_int32, Nodes.Num());
-	const auto IsCloser =
-		[&EarlierExecution](const int32 Reader, const int32 Hops, const int32 BestReader, const int32 BestHops)
-	{
-		if (BestReader == INDEX_NONE) { return true; }
-		if (Reader != BestReader) { return EarlierExecution(Reader, BestReader); }
-		return Hops < BestHops;
-	};
-	const auto SameComponentTarget = [this](const int32 NodeIndex, const int32 EdgeIndex)
-	{
-		const int32 Target = DataEdges[EdgeIndex].TargetNode;
-		return Target != NodeIndex && Nodes[Target].Component == Nodes[NodeIndex].Component ? Target : INDEX_NONE;
-	};
-	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
-	{
-		Nodes[NodeIndex].StackOwner = INDEX_NONE;
-		Nodes[NodeIndex].StackChildren.Reset();
-		if (!IsStackedInput(Nodes[NodeIndex])) { continue; }
-		for (const int32 EdgeIndex : Nodes[NodeIndex].DataOut)
-		{
-			const int32 Target = SameComponentTarget(NodeIndex, EdgeIndex);
-			if (Target != INDEX_NONE && IsExecutionParticipant(Nodes[Target])
-				&& IsCloser(Target, 1, Earliest[NodeIndex], Distance[NodeIndex]))
-			{
-				Earliest[NodeIndex] = Target;
-				Distance[NodeIndex] = 1;
-			}
-		}
-	}
-	for (bool bChanged = true; bChanged;)
-	{
-		bChanged = false;
-		for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
-		{
-			if (!IsStackedInput(Nodes[NodeIndex])) { continue; }
-			for (const int32 EdgeIndex : Nodes[NodeIndex].DataOut)
-			{
-				const int32 Target = SameComponentTarget(NodeIndex, EdgeIndex);
-				if (Target == INDEX_NONE || !IsStackedInput(Nodes[Target]) || Earliest[Target] == INDEX_NONE)
-				{
-					continue;
-				}
-				if (IsCloser(Earliest[Target], Distance[Target] + 1, Earliest[NodeIndex], Distance[NodeIndex]))
-				{
-					Earliest[NodeIndex] = Earliest[Target];
-					Distance[NodeIndex] = Distance[Target] + 1;
-					bChanged = true;
-				}
-			}
-		}
-	}
-	TArray<int32> PureOnly;
-	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
-	{
-		if (!IsStackedInput(Nodes[NodeIndex])) { continue; }
-		if (Earliest[NodeIndex] == INDEX_NONE)
-		{
-			PureOnly.Add(NodeIndex);
-			continue;
-		}
-		if (Distance[NodeIndex] == 1)
-		{
-			Nodes[NodeIndex].StackOwner = Earliest[NodeIndex];
-			continue;
-		}
-		// Ties between readers one hop closer: lower pin order into the reader, then stable key.
-		int32 Best = INDEX_NONE;
-		int32 BestPort = MAX_int32;
-		for (const int32 EdgeIndex : Nodes[NodeIndex].DataOut)
-		{
-			const int32 Target = SameComponentTarget(NodeIndex, EdgeIndex);
-			if (Target == INDEX_NONE || !IsStackedInput(Nodes[Target]) || Earliest[Target] != Earliest[NodeIndex]
-				|| Distance[Target] != Distance[NodeIndex] - 1)
-			{
-				continue;
-			}
-			const int32 Port = PortOrderInto(NodeIndex, Target);
-			if (Best == INDEX_NONE || Port < BestPort
-				|| (Port == BestPort && StableLess(Nodes[Target].Snapshot.Key.Value, Nodes[Best].Snapshot.Key.Value)))
-			{
-				Best = Target;
-				BestPort = Port;
-			}
-		}
-		Nodes[NodeIndex].StackOwner = Best;
-	}
-	PureOnly.Sort([this](const int32 A, const int32 B)
-				  { return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value); });
-	for (const int32 NodeIndex : PureOnly)
-	{
-		FNodeState& Node = Nodes[NodeIndex];
-		int32 Best = INDEX_NONE;
-		for (const int32 EdgeIndex : Node.DataOut)
-		{
-			const int32 Target = DataEdges[EdgeIndex].TargetNode;
-			if (Target == NodeIndex || Nodes[Target].Component != Node.Component || !IsStackedInput(Nodes[Target]))
-			{
-				continue;
-			}
-			bool bCycle = false;
-			for (int32 Step = 0, Current = Target; Current != INDEX_NONE && Step < Nodes.Num(); ++Step)
-			{
-				bCycle |= Current == NodeIndex;
-				Current = Nodes[Current].StackOwner;
-			}
-			if (bCycle) { continue; }
-			if (Best == INDEX_NONE || StableLess(Nodes[Target].Snapshot.Key.Value, Nodes[Best].Snapshot.Key.Value))
-			{
-				Best = Target;
-			}
-		}
-		Node.StackOwner = Best;
-	}
-	if (UsesDocumentRule(Settings.bSharedInputsAtFork) && UsesBranchSlices())
-	{
-		// The fork of an input: the branching node whose slices hold every execution reader it reaches.
-		TArray<int32> Fork;
-		Fork.Init(INDEX_NONE, Nodes.Num());
-		for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
-		{
-			if (!IsStackedInput(Nodes[NodeIndex]) || Earliest[NodeIndex] == INDEX_NONE) { continue; }
-			TArray<int32> Readers;
-			TArray<int32> Pending{ NodeIndex };
-			TSet<int32> Seen{ NodeIndex };
-			while (!Pending.IsEmpty())
-			{
-				const int32 Current = Pending.Pop(EAllowShrinking::No);
-				for (const int32 EdgeIndex : Nodes[Current].DataOut)
-				{
-					const int32 Target = SameComponentTarget(Current, EdgeIndex);
-					if (Target == INDEX_NONE || Seen.Contains(Target)) { continue; }
-					Seen.Add(Target);
-					if (IsExecutionParticipant(Nodes[Target])) { Readers.Add(Target); }
-					else if (IsStackedInput(Nodes[Target])) { Pending.Add(Target); }
-				}
-			}
-			if (Readers.Num() < 2) { continue; }
-			TArray<int32> Prefix = Nodes[Readers[0]].SliceKey;
-			int32 FirstRank = MAX_int32;
-			for (const int32 Reader : Readers)
-			{
-				const TArray<int32>& Key = Nodes[Reader].SliceKey;
-				int32 Common = 0;
-				while (Common < Prefix.Num() && Common < Key.Num() && Prefix[Common] == Key[Common])
-				{
-					++Common;
-				}
-				Prefix.SetNum(Common);
-				FirstRank = FMath::Min(FirstRank, Nodes[Reader].Rank);
-			}
-			if (Prefix.IsEmpty()
-				|| Readers.ContainsByPredicate([this, &Prefix](const int32 Reader)
-											   { return Nodes[Reader].SliceKey == Prefix; }))
-			{
-				continue;
-			}
-			int32 Best = INDEX_NONE;
-			for (const int32 Candidate : Components[Nodes[NodeIndex].Component].Nodes)
-			{
-				const FNodeState& Node = Nodes[Candidate];
-				if (!IsExecutionParticipant(Node) || Node.SliceKey != Prefix || Node.Rank >= FirstRank) { continue; }
-				if (Best == INDEX_NONE || Node.Rank > Nodes[Best].Rank
-					|| (Node.Rank == Nodes[Best].Rank
-						&& StableLess(Node.Snapshot.Key.Value, Nodes[Best].Snapshot.Key.Value)))
-				{
-					Best = Candidate;
-				}
-			}
-			Fork[NodeIndex] = Best;
-		}
-		// The top of an owner chain moves; inputs that feed it stay stacked on it.
-		TArray<int32> Owners;
-		for (const FNodeState& Node : Nodes)
-		{
-			Owners.Add(Node.StackOwner);
-		}
-		for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
-		{
-			const int32 Owner = Owners[NodeIndex];
-			if (Fork[NodeIndex] == INDEX_NONE
-				|| (Owner != INDEX_NONE && !IsExecutionParticipant(Nodes[Owner]) && Fork[Owner] != INDEX_NONE))
-			{
-				continue;
-			}
-			Nodes[NodeIndex].StackOwner = Fork[NodeIndex];
-		}
-	}
-	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
-	{
-		if (Nodes[NodeIndex].StackOwner != INDEX_NONE)
-		{
-			Nodes[Nodes[NodeIndex].StackOwner].StackChildren.Add(NodeIndex);
-		}
-	}
-	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
-	{
-		Nodes[NodeIndex].StackChildren.Sort(
-			[this, NodeIndex, &PortOrderInto](const int32 A, const int32 B)
-			{
-				const int32 Left = PortOrderInto(A, NodeIndex);
-				const int32 Right = PortOrderInto(B, NodeIndex);
-				return Left != Right ? Left < Right : StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
-			}
-		);
-	}
-
-	// Every stack is laid out below its own node first. A column is as wide as its widest node or
-	// input stack, and an execution node's stacks may use that whole width before wrapping.
-	for (FComponentState& Component : Components)
-	{
-		for (const TArray<int32>& Layer : Component.Layers)
-		{
-			double ColumnWidth = 0.0;
-			for (const int32 VertexIndex : Layer)
-			{
-				const FVertexState& Vertex = Vertices[VertexIndex];
-				ColumnWidth = FMath::Max(ColumnWidth, Vertex.Size.X);
-				if (Vertex.bVirtual) { continue; }
-				for (const int32 Child : Nodes[Vertex.Node].StackChildren)
-				{
-					ColumnWidth = FMath::Max(ColumnWidth, LayoutStackNaturally(Child).X);
-				}
-			}
-			for (const int32 VertexIndex : Layer)
-			{
-				FVertexState& Vertex = Vertices[VertexIndex];
-				if (Vertex.bVirtual || Nodes[Vertex.Node].StackChildren.IsEmpty()) { continue; }
-				const FVector2D Block = PackStackChildren(Vertex.Node, ColumnWidth);
-				Nodes[Vertex.Node].StackBlock = Block;
-				Vertex.Above = Nodes[Vertex.Node].StackAbove;
-				Vertex.Size = FVector2D{ Block.X, Block.Y - Vertex.Above };
-			}
-		}
-	}
-	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
-	{
-		if (IsStackedInput(Nodes[NodeIndex]) && Nodes[NodeIndex].StackOwner == INDEX_NONE)
-		{
-			(void)LayoutStackNaturally(NodeIndex);
-		}
-	}
+	FInputStackBuilder(*this).Build();
 }
 
 FVector2D FLayoutBuilder::LayoutStackNaturally(const int32 NodeIndex)
@@ -3040,113 +5806,13 @@ bool FLayoutBuilder::FeedsSelfTarget(const int32 Source, const int32 Target) con
 
 bool FLayoutBuilder::StacksAbove(const int32 NodeIndex) const
 {
-	// The stack root splits its inputs: the Target input goes above, the rest below. Every deeper
-	// input keeps the direction of the input it feeds, so a chain reads in one direction.
 	const int32 Owner = Nodes[NodeIndex].StackOwner;
 	if (Owner == INDEX_NONE) { return false; }
 	return Nodes[Owner].StackOwner == INDEX_NONE ? FeedsSelfTarget(NodeIndex, Owner) : StacksAbove(Owner);
 }
 
-bool FLayoutBuilder::GrowsInputsLeft(const int32 NodeIndex) const
-{
-	const bool bByDepth = UsesDocumentRule(Settings.DeepInputsGrowLeftMinDepth > 0);
-	const bool bByWidth = UsesDocumentRule(Settings.WideInputsGrowLeftMinInputs > 0)
-					   && Nodes[NodeIndex].StackChildren.Num() >= FMath::Max(2, Settings.WideInputsGrowLeftMinInputs);
-	if ((!bByDepth && !bByWidth) || Nodes[NodeIndex].StackOwner == INDEX_NONE) { return false; }
-	// Only stacks under an execution reader: its column makes room for them. Pure-only islands keep I2.
-	int32 Root = NodeIndex;
-	for (int32 Step = 0; Nodes[Root].StackOwner != INDEX_NONE && Step < Nodes.Num(); ++Step)
-	{
-		Root = Nodes[Root].StackOwner;
-	}
-	if (!IsExecutionParticipant(Nodes[Root])) { return false; }
-	if (bByWidth) { return true; }
-	// Levels of stacked inputs below the reader. Owner chains end at the reader, so this terminates.
-	TFunction<int32(int32)> Levels;
-	Levels = [this, &Levels](const int32 Index)
-	{
-		int32 Deepest = 0;
-		for (const int32 Child : Nodes[Index].StackChildren)
-		{
-			Deepest = FMath::Max(Deepest, 1 + Levels(Child));
-		}
-		return Deepest;
-	};
-	return Levels(Root) >= FMath::Max(2, Settings.DeepInputsGrowLeftMinDepth);
-}
-
-FVector2D FLayoutBuilder::PackStackChildrenLeft(const int32 NodeIndex)
-{
-	// The inputs of a stacked input form a column to its left in pin order: the first top-aligned with
-	// it, each next one on the first grid line at least one microgrid below the previous one's block.
-	const double Microgrid = StackMicrogrid();
-	const double Cell = LayoutCell();
-	FNodeState& Node = Nodes[NodeIndex];
-	// Beside a reader's own input the gap is a cell: the wires of the inputs below it loop up through it.
-	// So is it when a wire from outside this column also feeds the input: it needs a channel to its pin.
-	bool bOutsideWire = false;
-	if (Settings.bLeftInputsAlignToPins)
-	{
-		for (const int32 EdgeIndex : Node.DataIn)
-		{
-			bOutsideWire |= Nodes[DataEdges[EdgeIndex].SourceNode].StackOwner != NodeIndex;
-		}
-	}
-	const double Gap = IsExecutionParticipant(Nodes[Node.StackOwner]) || bOutsideWire ? Cell : Microgrid;
-	// Aligned: the input's top that puts its output pin level with the first pin it feeds here.
-	const auto AlignedTop = [this, NodeIndex](const int32 Child) -> TOptional<double>
-	{
-		TOptional<double> Top;
-		int32 BestOrder = MAX_int32;
-		for (const int32 EdgeIndex : Nodes[Child].DataOut)
-		{
-			const FDataEdgeState& Edge = DataEdges[EdgeIndex];
-			if (Edge.TargetNode != NodeIndex) { continue; }
-			const FPortSnapshot& Target = GetPort(NodeIndex, Edge.TargetPort).Snapshot;
-			if (Target.SemanticOrder < BestOrder)
-			{
-				BestOrder = Target.SemanticOrder;
-				Top = Target.Offset.Y - GetPort(Child, Edge.SourcePort).Snapshot.Offset.Y;
-			}
-		}
-		return Top;
-	};
-	const bool bAlign = Settings.bLeftInputsAlignToPins;
-	double Bottom = Node.Snapshot.Size.Y;
-	double Y = 0.0;
-	for (const int32 Child : Node.StackChildren)
-	{
-		FNodeState& Input = Nodes[Child];
-		const double OffsetX = -SnapUp(Input.Snapshot.Size.X + Gap, Microgrid);
-		double BlockTop = Y;
-		if (bAlign)
-		{
-			if (const TOptional<double> Top = AlignedTop(Child))
-			{
-				BlockTop = FMath::Max(Y, SnapNearest(*Top - Input.StackAbove, Microgrid));
-			}
-		}
-		Input.StackOffset = FVector2D{ OffsetX, BlockTop + Input.StackAbove };
-		Node.StackLeft = FMath::Max(Node.StackLeft, -OffsetX + Input.StackLeft);
-		Bottom = FMath::Max(Bottom, BlockTop + Input.StackBlock.Y);
-		Y = bAlign ? SnapUp(BlockTop + Input.StackBlock.Y + Microgrid, Microgrid)
-				   : SnapUp(BlockTop + Input.StackBlock.Y + Microgrid, Cell);
-	}
-	Node.StackAbove = 0.0;
-	return FVector2D{ Node.Snapshot.Size.X, Bottom };
-}
-
 FVector2D FLayoutBuilder::PackStackChildren(const int32 NodeIndex, const double RowWidth)
 {
-	Nodes[NodeIndex].StackLeft = 0.0;
-	if (GrowsInputsLeft(NodeIndex) && !Nodes[NodeIndex].StackChildren.IsEmpty())
-	{
-		return PackStackChildrenLeft(NodeIndex);
-	}
-	// Rows are measured from the node's top-left and packed in pin order, nearest the node first;
-	// inputs in a row are one microgrid apart on the microgrid. A row below starts on the first grid
-	// line at least one microgrid below what is above it; a row above has its top on the last grid
-	// line that leaves it at least one microgrid above what is below it.
 	const double Microgrid = StackMicrogrid();
 	const double Cell = LayoutCell();
 	FNodeState& Node = Nodes[NodeIndex];
@@ -3169,7 +5835,6 @@ FVector2D FLayoutBuilder::PackStackChildren(const int32 NodeIndex, const double 
 		{
 			const FVector2D ChildBlock = Nodes[Child].StackBlock;
 			Nodes[Child].StackOffset = FVector2D{ X, RowTop + Nodes[Child].StackAbove };
-			Nodes[NodeIndex].StackLeft = FMath::Max(Nodes[NodeIndex].StackLeft, Nodes[Child].StackLeft - X);
 			Width = FMath::Max(Width, X + ChildBlock.X);
 			X = SnapUp(X + ChildBlock.X + Microgrid, Microgrid);
 		}
@@ -3188,20 +5853,13 @@ FVector2D FLayoutBuilder::PackStackChildren(const int32 NodeIndex, const double 
 		{
 			if (StacksAbove(Child) != bAbove) { continue; }
 			const double ChildWidth = Nodes[Child].StackBlock.X;
-			// An input whose own inputs grow left takes a row alone, at the row's left edge.
-			const bool bAlone = Nodes[Child].StackLeft > 0.0;
-			if (X > 0.0 && (bAlone || X + ChildWidth > RowWidth + UE_DOUBLE_KINDA_SMALL_NUMBER))
+			if (X > 0.0 && X + ChildWidth > RowWidth + UE_DOUBLE_KINDA_SMALL_NUMBER)
 			{
 				FlushRow();
 				X = 0.0;
 			}
 			Row.Add(Child);
 			X = SnapUp(X + ChildWidth + Microgrid, Microgrid);
-			if (bAlone)
-			{
-				FlushRow();
-				X = 0.0;
-			}
 		}
 		FlushRow();
 	}
@@ -3226,6 +5884,7 @@ void FLayoutBuilder::PositionRankColumns(FComponentState& Component)
 	TArray<double> RankWidths;
 	TArray<double> RankInputCorridors;
 	TArray<TArray<double>> AuthoredRankPositions;
+	FCorridorWalk CorridorWalk;
 	RankWidths.Init(0.0, Component.Layers.Num());
 	RankInputCorridors.Init(0.0, Component.Layers.Num());
 	AuthoredRankPositions.SetNum(Component.Layers.Num());
@@ -3235,18 +5894,13 @@ void FLayoutBuilder::PositionRankColumns(FComponentState& Component)
 		{
 			const FVertexState& Vertex = Vertices[VertexIndex];
 			RankWidths[Rank] = FMath::Max(RankWidths[Rank], Vertex.Size.X);
-			if (UsesDocumentRule(Settings.DeepInputsGrowLeftMinDepth > 0 || Settings.WideInputsGrowLeftMinInputs > 0)
-				&& !Vertex.bVirtual)
-			{
-				RankInputCorridors[Rank] = FMath::Max(RankInputCorridors[Rank], Nodes[Vertex.Node].StackLeft);
-			}
 			if (IsPreserveMode())
 			{
 				if (!Vertex.bVirtual)
 				{
-					TSet<int32> Visiting;
+					bool bHitCycle = false;
 					RankInputCorridors[Rank] =
-						FMath::Max(RankInputCorridors[Rank], MeasurePureInputCorridor(Vertex.Node, Visiting));
+						FMath::Max(RankInputCorridors[Rank], MeasurePureInputCorridor(Vertex.Node, CorridorWalk, bHitCycle));
 				}
 				if (Component.bHasAuthoredAnchor && Vertex.bHasOriginalPosition)
 				{
@@ -3256,27 +5910,17 @@ void FLayoutBuilder::PositionRankColumns(FComponentState& Component)
 		}
 	}
 	double X = 0.0;
-	const double ColumnGrid = LayoutCell();
+	const double ColumnGrid = ColumnSnapGrid();
 	const double MinimumGap = FMath::Max(Settings.HorizontalSpacing, LayoutCell());
 	for (int32 Rank = 0; Rank < Component.Layers.Num(); ++Rank)
 	{
 		if (Rank > 0)
 		{
 			double ColumnDelta = RankWidths[Rank - 1] + MinimumGap + RankInputCorridors[Rank];
-			if (!IsPreserveMode() && RankInputCorridors[Rank] > 0.0)
-			{
-				ColumnDelta += Settings.LeftInputsExtraGapCells * LayoutCell();
-			}
 			if (IsPreserveMode() && !AuthoredRankPositions[Rank - 1].IsEmpty() && !AuthoredRankPositions[Rank].IsEmpty())
 			{
-				// Preserve a generous authored statement column. A rank only moves right when
-				// the widest previous node, its provider corridor, or the configured gutter
-				// requires expansion; preservation mode never compacts a clean authored gap.
-				// Measure each adjacent authored delta independently so expanding an earlier
-				// cramped column propagates right without consuming a later generous gap. The
-				// absolute positions also keep root-column clustering from changing the delta.
 				const double AuthoredDelta = Median(AuthoredRankPositions[Rank]) - Median(AuthoredRankPositions[Rank - 1]);
-				ColumnDelta = FMath::Max(ColumnDelta, SnapUp(AuthoredDelta, LayoutCell()));
+				ColumnDelta = FMath::Max(ColumnDelta, SnapUp(AuthoredDelta, ColumnGrid));
 			}
 			X = SnapUp(X + ColumnDelta, ColumnGrid);
 		}
@@ -3287,7 +5931,8 @@ void FLayoutBuilder::PositionRankColumns(FComponentState& Component)
 	}
 }
 
-void FLayoutBuilder::PositionAlignmentBlocks(FComponentState& Component, TArray<FAlignmentBlock>& Blocks)
+[[nodiscard]]
+TArray<int32> BlocksInGlobalOrder(const TArray<FAlignmentBlock>& Blocks)
 {
 	TArray<int32> BlocksByOrder;
 	for (int32 BlockIndex = 0; BlockIndex < Blocks.Num(); ++BlockIndex)
@@ -3295,70 +5940,113 @@ void FLayoutBuilder::PositionAlignmentBlocks(FComponentState& Component, TArray<
 		BlocksByOrder.Add(BlockIndex);
 	}
 	BlocksByOrder.Sort([&Blocks](const int32 A, const int32 B) { return Blocks[A].GlobalOrder < Blocks[B].GlobalOrder; });
-	const double Clearance = FMath::Max(Settings.VerticalSpacing, Settings.CollisionClearance);
-	for (const int32 BlockIndex : BlocksByOrder)
-	{
-		FAlignmentBlock& Block = Blocks[BlockIndex];
-		double BaseY = 0.0;
-		if (IsPreserveMode() && Component.bHasAuthoredAnchor)
-		{
-			TArray<double> AuthoredBases;
-			for (const int32 VertexIndex : Block.Vertices)
-			{
-				const FVertexState& Vertex = Vertices[VertexIndex];
-				if (Vertex.bHasOriginalPosition)
-				{
-					AuthoredBases.Add(Vertex.OriginalPosition.Y - Component.AuthoredAnchor.Y - Vertex.RelativeY);
-				}
-			}
-			if (!AuthoredBases.IsEmpty()) { BaseY = Median(MoveTemp(AuthoredBases)); }
-		}
-		for (const int32 VertexIndex : Block.Vertices)
-		{
-			const double Above = Vertices[VertexIndex].Above;
-			if (!IsPreserveMode()) { BaseY = FMath::Max(BaseY, Above - Vertices[VertexIndex].RelativeY); }
-			const int32 Rank = Vertices[VertexIndex].Rank;
-			const int32 Order = Vertices[VertexIndex].Order;
-			if (Order == 0) { continue; }
-			const int32 PreviousVertex = Component.Layers[Rank][Order - 1];
-			const int32 PreviousBlockIndex = Vertices[PreviousVertex].AlignmentBlock;
-			if (PreviousBlockIndex == BlockIndex) { continue; }
-			const FAlignmentBlock& PreviousBlock = Blocks[PreviousBlockIndex];
-			const double PreviousBottom = PreviousBlock.BaseY + Vertices[PreviousVertex].RelativeY
-										+ Vertices[PreviousVertex].Size.Y;
-			BaseY = FMath::Max(BaseY, PreviousBottom + Clearance + Above - Vertices[VertexIndex].RelativeY);
+	return BlocksByOrder;
+}
 
-			for (const FOrderConstraint& Constraint : BranchConstraints)
-			{
-				if (Constraint.After != VertexIndex) { continue; }
-				const int32 BeforeBlockIndex = Vertices[Constraint.Before].AlignmentBlock;
-				if (BeforeBlockIndex == BlockIndex || Blocks[BeforeBlockIndex].GlobalOrder >= Block.GlobalOrder)
-				{
-					continue;
-				}
-				const FAlignmentBlock& BeforeBlock = Blocks[BeforeBlockIndex];
-				const double BeforeBottom = BeforeBlock.BaseY + Vertices[Constraint.Before].RelativeY
-										  + Vertices[Constraint.Before].Size.Y;
-				BaseY = FMath::Max(
-					BaseY, BeforeBottom + Clearance + Settings.BranchSpacing + Above - Vertices[VertexIndex].RelativeY
-				);
-			}
-		}
-		const double BlockGrid = LayoutCell();
-		Block.BaseY = IsGridEnabled() ? SnapUp(BaseY, BlockGrid) : BaseY;
-		for (const int32 VertexIndex : Block.Vertices)
-		{
-			double Y = Block.BaseY + Vertices[VertexIndex].RelativeY;
-			if (!IsHybridGrid() && IsGridEnabled()) { Y = SnapUp(Y, GridY()); }
-			Vertices[VertexIndex].Position.Y = Y;
-			if (!Vertices[VertexIndex].bVirtual)
-			{
-				FNodeState& Node = Nodes[Vertices[VertexIndex].Node];
-				Node.Position = Vertices[VertexIndex].Position;
-				Node.Order = Vertices[VertexIndex].Order;
-				Node.bPlaced = true;
-			}
-		}
+void FLayoutBuilder::PositionAlignmentBlocks(FComponentState& Component, TArray<FAlignmentBlock>& Blocks)
+{
+	const FBlockStacking Stacking{
+		Component,
+		Blocks,
+		FMath::Max(Settings.VerticalSpacing, Settings.CollisionClearance),
+		UsesDataVirtualChains() ? Settings.DataLaneRowSpacing : 0.0,
+	};
+	for (const int32 BlockIndex : BlocksInGlobalOrder(Blocks))
+	{
+		PositionAlignmentBlock(Stacking, BlockIndex);
+	}
+}
+
+void FLayoutBuilder::PositionAlignmentBlock(const FBlockStacking& Stacking, const int32 BlockIndex)
+{
+	FAlignmentBlock& Block = Stacking.Blocks[BlockIndex];
+	FBlockFloor Floor{ BlockIndex, AuthoredBlockBase(Stacking.Component, Block) };
+	for (const int32 VertexIndex : Block.Vertices)
+	{
+		RaiseFloorForVertex(Stacking, VertexIndex, Floor);
+	}
+	Block.BaseY = SnapBlockBase(Block, Floor.BaseY, Stacking.LaneRowSpacing);
+	PlaceBlockVertices(Block);
+}
+
+double FLayoutBuilder::AuthoredBlockBase(const FComponentState& Component, const FAlignmentBlock& Block) const
+{
+	if (!IsPreserveMode() || !Component.bHasAuthoredAnchor) { return 0.0; }
+	TArray<double> AuthoredBases;
+	for (const int32 VertexIndex : Block.Vertices)
+	{
+		const FVertexState& Vertex = Vertices[VertexIndex];
+		if (!Vertex.bHasOriginalPosition) { continue; }
+		AuthoredBases.Add(Vertex.OriginalPosition.Y - Component.AuthoredAnchor.Y - Vertex.RelativeY);
+	}
+	return AuthoredBases.IsEmpty() ? 0.0 : Median(MoveTemp(AuthoredBases));
+}
+
+void FLayoutBuilder::RaiseFloorForVertex(const FBlockStacking& Stacking, const int32 VertexIndex, FBlockFloor& Floor) const
+{
+	const FVertexState& Vertex = Vertices[VertexIndex];
+	if (!IsPreserveMode()) { Floor.BaseY = FMath::Max(Floor.BaseY, Vertex.Above - Vertex.RelativeY); }
+	if (Vertex.Order == 0) { return; }
+	const int32 PreviousVertex = Stacking.Component.Layers[Vertex.Rank][Vertex.Order - 1];
+	if (Vertices[PreviousVertex].AlignmentBlock == Floor.BlockIndex) { return; }
+	Floor.BaseY = FMath::Max(Floor.BaseY, FloorBelowNeighbour(Stacking, VertexIndex, PreviousVertex));
+	RaiseFloorForBranchConstraints(Stacking, VertexIndex, Floor);
+}
+
+double FLayoutBuilder::FloorBelowNeighbour(const FBlockStacking& Stacking, const int32 VertexIndex, const int32 PreviousVertex) const
+{
+	const FVertexState& Vertex = Vertices[VertexIndex];
+	const FVertexState& Previous = Vertices[PreviousVertex];
+	const double PreviousBottom = Stacking.Blocks[Previous.AlignmentBlock].BaseY + Previous.RelativeY + Previous.Size.Y;
+	const bool bDataLanePair = Stacking.LaneRowSpacing > 0.0 && Vertex.bData && Previous.bData;
+	const double Gap = bDataLanePair ? Stacking.LaneRowSpacing : Stacking.Clearance;
+	return PreviousBottom + Gap + Vertex.Above - Vertex.RelativeY;
+}
+
+void FLayoutBuilder::RaiseFloorForBranchConstraints(const FBlockStacking& Stacking, const int32 VertexIndex, FBlockFloor& Floor) const
+{
+	const int32 GlobalOrder = Stacking.Blocks[Floor.BlockIndex].GlobalOrder;
+	for (const FOrderConstraint& Constraint : BranchConstraints)
+	{
+		if (Constraint.After != VertexIndex) { continue; }
+		const int32 BeforeBlockIndex = Vertices[Constraint.Before].AlignmentBlock;
+		const bool bEarlierBlock = BeforeBlockIndex != Floor.BlockIndex
+								&& Stacking.Blocks[BeforeBlockIndex].GlobalOrder < GlobalOrder;
+		if (!bEarlierBlock) { continue; }
+		Floor.BaseY = FMath::Max(Floor.BaseY, FloorBelowBranch(Stacking, VertexIndex, Constraint.Before));
+	}
+}
+
+double FLayoutBuilder::FloorBelowBranch(const FBlockStacking& Stacking, const int32 VertexIndex, const int32 BeforeVertex) const
+{
+	const FVertexState& Vertex = Vertices[VertexIndex];
+	const FVertexState& Before = Vertices[BeforeVertex];
+	const double BeforeBottom = Stacking.Blocks[Before.AlignmentBlock].BaseY + Before.RelativeY + Before.Size.Y;
+	return BeforeBottom + Stacking.Clearance + Settings.BranchSpacing + Vertex.Above - Vertex.RelativeY;
+}
+
+double FLayoutBuilder::SnapBlockBase(const FAlignmentBlock& Block, const double BaseY, const double LaneRowSpacing) const
+{
+	const bool bAllData =
+		!Block.Vertices.ContainsByPredicate([this](const int32 VertexIndex) { return !Vertices[VertexIndex].bData; });
+	const bool bLaneRow = LaneRowSpacing > 0.0 && bAllData;
+	const double BlockGrid = bLaneRow ? GridY() : LayoutCell();
+	return IsGridEnabled() ? SnapUp(BaseY, BlockGrid) : BaseY;
+}
+
+void FLayoutBuilder::PlaceBlockVertices(const FAlignmentBlock& Block)
+{
+	for (const int32 VertexIndex : Block.Vertices)
+	{
+		FVertexState& Vertex = Vertices[VertexIndex];
+		double Y = Block.BaseY + Vertex.RelativeY;
+		if (!IsHybridGrid() && IsGridEnabled()) { Y = SnapUp(Y, GridY()); }
+		Vertex.Position.Y = Y;
+		if (Vertex.bVirtual) { continue; }
+		FNodeState& Node = Nodes[Vertex.Node];
+		Node.Position = Vertex.Position;
+		Node.Order = Vertex.Order;
+		Node.bPlaced = true;
 	}
 }
 
@@ -3368,15 +6056,18 @@ void FLayoutBuilder::PlaceExecutionLayers()
 	for (FComponentState& Component : Components)
 	{
 		if (Component.Layers.IsEmpty()) { continue; }
+		if (UsesDataVirtualChains())
+		{
+			OrderDataDummies(Component);
+			ChooseDataReaders(Component);
+		}
 		const TArray<TArray<int32>> CrossingOptimizedLayers = Component.Layers;
 		const int64 CrossingOptimizedCount = CountCrossings(Component);
-		TArray<FAlignmentBlock> Blocks;
-		SelectAlignmentBlocks(Component, Blocks);
+		TArray<FAlignmentBlock> Blocks = SelectAlignmentBlocks(Component, EBlockClaims::ExecutionAndData);
+		if (UsesDataVirtualChains()) { SplitCyclicDataBlocks(Component, Blocks, EBlockClaims::ExecutionAndData); }
 		OrderAlignmentBlocks(Component, Blocks);
 		if (!IsPreserveMode() && CountCrossings(Component) > CrossingOptimizedCount)
 		{
-			// Alignment is a secondary objective. If block coalescing damages the saved crossing
-			// optimum, fall back to singleton blocks while preserving the exact layer order.
 			Component.Layers = CrossingOptimizedLayers;
 			Blocks.Reset();
 			for (int32 Rank = 0; Rank < Component.Layers.Num(); ++Rank)
@@ -3465,244 +6156,348 @@ double FLayoutBuilder::FindCollisionFreeY(
 	return Candidates.IsEmpty() ? DesiredY : Candidates.Last();
 }
 
+namespace
+{
+class FDirectionalProviderSearch
+{
+public:
+	FDirectionalProviderSearch(const FVector2D& InSize, const double InX, const EProviderSide InSide, const TOptional<double> InGrid)
+		: Size(InSize)
+		, X(InX)
+		, Side(InSide)
+		, Grid(InGrid)
+	{
+	}
+
+	[[nodiscard]]
+	double Snap(const double Y) const
+	{
+		if (!Grid.IsSet()) { return Y; }
+		return IsAbove() ? SnapDown(Y, *Grid) : SnapUp(Y, *Grid);
+	}
+
+	[[nodiscard]]
+	TArray<double> CandidateRows(const double Start, const TArray<FRect>& Obstacles) const
+	{
+		TArray<double> Candidates{ Start };
+		for (const FRect& Obstacle : Obstacles)
+		{
+			if (!OverlapsColumn(Obstacle)) { continue; }
+			const double Snapped = Snap(SlotBeside(Obstacle));
+			if (IsNotPast(Snapped, Start)) { Candidates.Add(Snapped); }
+		}
+		Candidates.Sort([this](const double A, const double B) { return IsAbove() ? A > B : A < B; });
+		return Candidates;
+	}
+
+	[[nodiscard]]
+	bool CollidesAt(const double Y, const TArray<FRect>& Obstacles) const
+	{
+		const FRect Candidate{ X, Y, X + Size.X, Y + Size.Y };
+		return Obstacles.ContainsByPredicate([&Candidate](const FRect& Obstacle)
+											 { return RectsOverlap(Candidate, Obstacle); });
+	}
+
+	[[nodiscard]]
+	double BeyondAll(const double Start, const TArray<FRect>& Obstacles) const
+	{
+		double Extreme = Start;
+		for (const FRect& Obstacle : Obstacles)
+		{
+			if (IsOutsideColumn(Obstacle)) { continue; }
+			Extreme = IsAbove() ? FMath::Min(Extreme, SlotBeside(Obstacle)) : FMath::Max(Extreme, SlotBeside(Obstacle));
+		}
+		return Extreme;
+	}
+
+private:
+	[[nodiscard]]
+	bool IsAbove() const
+	{ return Side == EProviderSide::Above; }
+
+	[[nodiscard]]
+	bool OverlapsColumn(const FRect& Obstacle) const
+	{ return X < Obstacle.Right && X + Size.X > Obstacle.Left; }
+
+	[[nodiscard]]
+	bool IsOutsideColumn(const FRect& Obstacle) const
+	{ return X >= Obstacle.Right || X + Size.X <= Obstacle.Left; }
+
+	[[nodiscard]]
+	double SlotBeside(const FRect& Obstacle) const
+	{ return IsAbove() ? Obstacle.Top - Size.Y : Obstacle.Bottom; }
+
+	[[nodiscard]]
+	bool IsNotPast(const double Candidate, const double Start) const
+	{ return IsAbove() ? Candidate <= Start : Candidate >= Start; }
+
+	FVector2D Size;
+	double X = 0.0;
+	EProviderSide Side = EProviderSide::Above;
+	TOptional<double> Grid;
+};
+} // namespace
+
 double FLayoutBuilder::FindCollisionFreeProviderY(
 	const FNodeState& Node, const double X, const double DesiredY, const EProviderSide ProviderSide, const TArray<FRect>& Obstacles
 ) const
 {
-	const double PlacementGrid = LayoutCell();
-	const bool bAbove = ProviderSide == EProviderSide::Above;
-	const double DirectionalStart =
-		IsGridEnabled() ? (bAbove ? SnapDown(DesiredY, PlacementGrid) : SnapUp(DesiredY, PlacementGrid)) : DesiredY;
-	TArray<double> Candidates{ DirectionalStart };
-	for (const FRect& Obstacle : Obstacles)
+	const FDirectionalProviderSearch Search(Node.Snapshot.Size, X, ProviderSide, PlacementSnapGrid());
+	const double Start = Search.Snap(DesiredY);
+	for (const double Candidate : Search.CandidateRows(Start, Obstacles))
 	{
-		const bool bHorizontalOverlap = X < Obstacle.Right && X + Node.Snapshot.Size.X > Obstacle.Left;
-		if (!bHorizontalOverlap) { continue; }
-		const double Candidate = bAbove ? Obstacle.Top - Node.Snapshot.Size.Y : Obstacle.Bottom;
-		const double SnappedCandidate =
-			IsGridEnabled() ? (bAbove ? SnapDown(Candidate, PlacementGrid) : SnapUp(Candidate, PlacementGrid)) : Candidate;
-		if ((bAbove && SnappedCandidate <= DirectionalStart) || (!bAbove && SnappedCandidate >= DirectionalStart))
-		{
-			Candidates.Add(SnappedCandidate);
-		}
+		if (!Search.CollidesAt(Candidate, Obstacles)) { return Candidate; }
 	}
-	Candidates.Sort([bAbove](const double A, const double B) { return bAbove ? A > B : A < B; });
-
-	for (const double Candidate : Candidates)
-	{
-		const FRect CandidateRect{ X, Candidate, X + Node.Snapshot.Size.X, Candidate + Node.Snapshot.Size.Y };
-		bool bCollision = false;
-		for (const FRect& Obstacle : Obstacles)
-		{
-			bCollision |= RectsOverlap(CandidateRect, Obstacle);
-		}
-		if (!bCollision) { return Candidate; }
-	}
-
-	// A candidate immediately beyond the outermost horizontally relevant obstacle is always
-	// directionally valid. This fallback also keeps malformed or zero-sized snapshots deterministic.
-	double Extreme = DirectionalStart;
-	for (const FRect& Obstacle : Obstacles)
-	{
-		if (X >= Obstacle.Right || X + Node.Snapshot.Size.X <= Obstacle.Left) { continue; }
-		Extreme = bAbove ? FMath::Min(Extreme, Obstacle.Top - Node.Snapshot.Size.Y) : FMath::Max(Extreme, Obstacle.Bottom);
-	}
-	return IsGridEnabled() ? (bAbove ? SnapDown(Extreme, PlacementGrid) : SnapUp(Extreme, PlacementGrid)) : Extreme;
+	return Search.Snap(Search.BeyondAll(Start, Obstacles));
 }
 
-void FLayoutBuilder::PlacePureNode(
-	const int32 NodeIndex,
-	const TArray<int32>& PlacedTargets,
-	const int32 PrimaryTarget,
-	const EProviderSide ProviderSide,
-	const double ProviderColumnWidth,
-	TArray<FRect>& Obstacles
-)
+TOptional<double> FLayoutBuilder::PlacementSnapGrid() const
 {
-	FNodeState& Node = Nodes[NodeIndex];
-	double DesiredX = 0.0;
-	bool bHasX = false;
-	TArray<double> DesiredPinYs;
+	if (!IsGridEnabled()) { return {}; }
+	return LayoutCell();
+}
+
+void FLayoutBuilder::PlacePureNode(const FPureWaveCandidate& Candidate, const double ProviderColumnWidth, TArray<FRect>& Obstacles)
+{
+	FNodeState& Node = Nodes[Candidate.Node];
+	const double PositionX = ProviderX(Node, Candidate, ProviderColumnWidth);
+	const double DesiredY = ProviderDesiredY(Node, Candidate);
+	const double PositionY = FindCollisionFreeProviderY(Node, PositionX, DesiredY, Candidate.ProviderSide, Obstacles);
+	Node.Position = FVector2D{ PositionX, PositionY };
+	Node.ProviderAnchor = Candidate.PrimaryTarget;
+	Node.bPlaced = true;
+	Obstacles.Add(MakeNodeObstacle(Node, Settings.CollisionClearance, PureVerticalClearance()));
+}
+
+double FLayoutBuilder::ProviderX(const FNodeState& Node, const FPureWaveCandidate& Candidate, const double ProviderColumnWidth) const
+{
+	const double Unsnapped = UnsnappedProviderX(Node, Candidate, ProviderColumnWidth);
+	const double DesiredX = IsGridEnabled() ? SnapDown(Unsnapped, LayoutCell()) : Unsnapped;
+	const TOptional<double> MinimumX = RightOfPlacedExecutionSources(Node);
+	return MinimumX.IsSet() ? SnapUp(FMath::Max(DesiredX, *MinimumX), ColumnSnapGrid()) : DesiredX;
+}
+
+double FLayoutBuilder::UnsnappedProviderX(
+	const FNodeState& Node, const FPureWaveCandidate& Candidate, const double ProviderColumnWidth
+) const
+{
+	if (Candidate.PrimaryTarget == INDEX_NONE) { return ReaderAlignedProviderX(Node, Candidate.Targets).Get(0.0); }
+	const double ProviderGap = FMath::Max(Settings.PureNodeHorizontalSpacing, LayoutCell());
+	return Nodes[Candidate.PrimaryTarget].Position.X - ProviderGap - ProviderColumnWidth;
+}
+
+TOptional<double> FLayoutBuilder::ReaderAlignedProviderX(const FNodeState& Node, const TArray<int32>& PlacedTargets) const
+{
+	TOptional<double> DesiredX;
 	for (const int32 EdgeIndex : Node.DataOut)
 	{
 		const FDataEdgeState& Edge = DataEdges[EdgeIndex];
 		if (!PlacedTargets.Contains(Edge.TargetNode)) { continue; }
-		const FNodeState& Target = Nodes[Edge.TargetNode];
-		const double CandidateX = Target.Position.X - Settings.PureNodeHorizontalSpacing - Node.Snapshot.Size.X;
-		DesiredX = bHasX ? FMath::Min(DesiredX, CandidateX) : CandidateX;
-		bHasX = true;
-		const double TargetPinY = Target.Position.Y + GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.Offset.Y;
-		DesiredPinYs.Add(TargetPinY - GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot.Offset.Y);
+		const double CandidateX = Nodes[Edge.TargetNode].Position.X - Settings.PureNodeHorizontalSpacing
+								- Node.Snapshot.Size.X;
+		DesiredX = DesiredX.IsSet() ? FMath::Min(*DesiredX, CandidateX) : CandidateX;
 	}
-	if (PrimaryTarget != INDEX_NONE)
+	return DesiredX;
+}
+
+TOptional<double> FLayoutBuilder::RightOfPlacedExecutionSources(const FNodeState& Node) const
+{
+	TOptional<double> MinimumX;
+	for (const int32 EdgeIndex : Node.DataIn)
 	{
-		const double ProviderGap = FMath::Max(Settings.PureNodeHorizontalSpacing, LayoutCell());
-		DesiredX = Nodes[PrimaryTarget].Position.X - ProviderGap - ProviderColumnWidth;
-		bHasX = true;
+		const FNodeState& Source = Nodes[DataEdges[EdgeIndex].SourceNode];
+		if (!Source.bPlaced || !IsExecutionParticipant(Source)) { continue; }
+		const double CandidateX = Source.Position.X + Source.Snapshot.Size.X + LayoutCell();
+		MinimumX = MinimumX.IsSet() ? FMath::Max(*MinimumX, CandidateX) : CandidateX;
 	}
-	const double ProviderGrid = LayoutCell();
-	DesiredX = IsGridEnabled() ? SnapDown(DesiredX, ProviderGrid) : DesiredX;
+	return MinimumX;
+}
+
+double FLayoutBuilder::ProviderDesiredY(const FNodeState& Node, const FPureWaveCandidate& Candidate) const
+{
+	if (Candidate.PrimaryTarget == INDEX_NONE) { return Median(ReaderPinAlignedYs(Node, Candidate.Targets)); }
+	const FNodeState& Target = Nodes[Candidate.PrimaryTarget];
+	const double VerticalGap = FMath::Max(Settings.PureNodeVerticalSpacing, LayoutCell());
+	return Candidate.ProviderSide == EProviderSide::Above ? Target.Position.Y - VerticalGap - Node.Snapshot.Size.Y
+														  : Target.Position.Y + Target.Snapshot.Size.Y + VerticalGap;
+}
+
+TArray<double> FLayoutBuilder::ReaderPinAlignedYs(const FNodeState& Node, const TArray<int32>& PlacedTargets) const
+{
+	TArray<double> PinYs;
+	for (const int32 EdgeIndex : Node.DataOut)
 	{
-		double MinimumX = 0.0;
-		bool bHasMinimumX = false;
-		for (const int32 EdgeIndex : Node.DataIn)
-		{
-			const FNodeState& Source = Nodes[DataEdges[EdgeIndex].SourceNode];
-			if (Source.bPlaced && IsExecutionParticipant(Source))
-			{
-				const double CandidateX = Source.Position.X + Source.Snapshot.Size.X + LayoutCell();
-				MinimumX = bHasMinimumX ? FMath::Max(MinimumX, CandidateX) : CandidateX;
-				bHasMinimumX = true;
-			}
-		}
-		if (bHasMinimumX) { DesiredX = SnapUp(FMath::Max(DesiredX, MinimumX), LayoutCell()); }
+		const FDataEdgeState& Edge = DataEdges[EdgeIndex];
+		if (!PlacedTargets.Contains(Edge.TargetNode)) { continue; }
+		const double TargetPinY = Nodes[Edge.TargetNode].Position.Y
+								+ GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.Offset.Y;
+		PinYs.Add(TargetPinY - GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot.Offset.Y);
 	}
-	double DesiredY = Median(MoveTemp(DesiredPinYs));
-	if (PrimaryTarget != INDEX_NONE)
-	{
-		const FNodeState& Target = Nodes[PrimaryTarget];
-		const double VerticalGap = FMath::Max(Settings.PureNodeVerticalSpacing, LayoutCell());
-		DesiredY = ProviderSide == EProviderSide::Above ? Target.Position.Y - VerticalGap - Node.Snapshot.Size.Y
-														: Target.Position.Y + Target.Snapshot.Size.Y + VerticalGap;
-	}
-	const double PositionY = FindCollisionFreeProviderY(Node, DesiredX, DesiredY, ProviderSide, Obstacles);
-	Node.Position = FVector2D{ DesiredX, PositionY };
-	Node.ProviderAnchor = PrimaryTarget;
-	Node.bPlaced = true;
-	const double VerticalClearance = FMath::Max(Settings.CollisionClearance, Settings.PureNodeVerticalSpacing);
-	Obstacles.Add(MakeNodeObstacle(Node, Settings.CollisionClearance, VerticalClearance));
+	return PinYs;
 }
 
 void FLayoutBuilder::PlacePureWave(FComponentState& Component, TArray<int32>& RemainingPureNodes)
 {
-	struct FCandidate
-	{
-		int32 Node{ INDEX_NONE };
-		TArray<int32> Targets;
-		int32 PrimaryTarget{ INDEX_NONE };
-		int32 TargetPortOrder{ 0 };
-		int64 ProviderColumnKey{ 0 };
-		EProviderSide ProviderSide{ EProviderSide::Above };
-	};
-	TArray<FCandidate> Candidates;
+	TArray<FPureWaveCandidate> Candidates;
 	for (const int32 NodeIndex : RemainingPureNodes)
 	{
-		FCandidate Candidate;
-		Candidate.Node = NodeIndex;
-		Candidate.TargetPortOrder = MAX_int32;
-		for (const int32 EdgeIndex : Nodes[NodeIndex].DataOut)
+		if (TOptional<FPureWaveCandidate> Candidate = PureWaveCandidate(NodeIndex))
 		{
-			const FDataEdgeState& Edge = DataEdges[EdgeIndex];
-			if (Nodes[Edge.TargetNode].bPlaced && Nodes[Edge.TargetNode].Component == Nodes[NodeIndex].Component)
-			{
-				Candidate.Targets.AddUnique(Edge.TargetNode);
-				const int32 PortOrder = GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.SemanticOrder;
-				if (Candidate.PrimaryTarget == INDEX_NONE || PortOrder < Candidate.TargetPortOrder
-					|| (PortOrder == Candidate.TargetPortOrder && ReadingNodeLess(Edge.TargetNode, Candidate.PrimaryTarget)))
-				{
-					Candidate.PrimaryTarget = Edge.TargetNode;
-					Candidate.TargetPortOrder = PortOrder;
-				}
-			}
-		}
-		if (!Candidate.Targets.IsEmpty())
-		{
-			Candidate.Targets.Sort(
-				[this](const int32 A, const int32 B)
-				{
-					return IsPreserveMode() ? AuthoredNodeLess(A, B)
-											: StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
-				}
-			);
-			const FNodeState& Provider = Nodes[Candidate.Node];
-			const FNodeState& PrimaryTarget = Nodes[Candidate.PrimaryTarget];
-			if (IsPreserveMode() && Provider.Snapshot.bHasOriginalPosition && PrimaryTarget.Snapshot.bHasOriginalPosition)
-			{
-				const double ProviderCenter = Provider.Snapshot.OriginalPosition.Y + Provider.Snapshot.Size.Y * 0.5;
-				const double TargetCenter = PrimaryTarget.Snapshot.OriginalPosition.Y + PrimaryTarget.Snapshot.Size.Y * 0.5;
-				Candidate.ProviderSide = ProviderCenter <= TargetCenter ? EProviderSide::Above : EProviderSide::Below;
-			}
-			else
-			{
-				Candidate.ProviderSide = Candidate.TargetPortOrder * 2 < PrimaryTarget.Ports.Num() ? EProviderSide::Above
-																								   : EProviderSide::Below;
-			}
-			Candidate.ProviderColumnKey =
-				FMath::RoundToInt64(Nodes[Candidate.PrimaryTarget].Position.X / FMath::Max(1.0, LayoutCell()));
-			Candidates.Add(MoveTemp(Candidate));
+			Candidates.Add(MoveTemp(*Candidate));
 		}
 	}
-	Candidates.Sort(
-		[this](const FCandidate& A, const FCandidate& B)
-		{
-			const bool bLeftShared = A.Targets.Num() > 1;
-			const bool bRightShared = B.Targets.Num() > 1;
-			if (bLeftShared != bRightShared) { return !bLeftShared; }
-			if (A.PrimaryTarget != B.PrimaryTarget)
-			{
-				const FVector2D& LeftPosition = Nodes[A.PrimaryTarget].Position;
-				const FVector2D& RightPosition = Nodes[B.PrimaryTarget].Position;
-				if (LeftPosition.Y != RightPosition.Y) { return LeftPosition.Y < RightPosition.Y; }
-				if (LeftPosition.X != RightPosition.X) { return LeftPosition.X < RightPosition.X; }
-				return IsPreserveMode()
-						 ? AuthoredNodeLess(A.PrimaryTarget, B.PrimaryTarget)
-						 : StableLess(Nodes[A.PrimaryTarget].Snapshot.Key.Value, Nodes[B.PrimaryTarget].Snapshot.Key.Value);
-			}
-			if (A.ProviderSide != B.ProviderSide) { return A.ProviderSide == EProviderSide::Above; }
-			if (A.TargetPortOrder != B.TargetPortOrder)
-			{
-				return A.ProviderSide == EProviderSide::Above ? A.TargetPortOrder > B.TargetPortOrder
-															  : A.TargetPortOrder < B.TargetPortOrder;
-			}
-			if (IsPreserveMode() && Nodes[A.Node].Snapshot.bHasOriginalPosition && Nodes[B.Node].Snapshot.bHasOriginalPosition
-				&& Nodes[A.Node].Snapshot.OriginalPosition.Y != Nodes[B.Node].Snapshot.OriginalPosition.Y)
-			{
-				return Nodes[A.Node].Snapshot.OriginalPosition.Y < Nodes[B.Node].Snapshot.OriginalPosition.Y;
-			}
-			return StableLess(Nodes[A.Node].Snapshot.Key.Value, Nodes[B.Node].Snapshot.Key.Value);
-		}
-	);
-	TMap<int64, double> ProviderColumnWidths;
-	for (const FCandidate& Candidate : Candidates)
-	{
-		double& Width = ProviderColumnWidths.FindOrAdd(Candidate.ProviderColumnKey);
-		Width = FMath::Max(Width, Nodes[Candidate.Node].Snapshot.Size.X);
-	}
-
-	TArray<FRect> Obstacles;
-	const double VerticalClearance = FMath::Max(Settings.CollisionClearance, Settings.PureNodeVerticalSpacing);
-	for (const int32 NodeIndex : Component.Nodes)
-	{
-		const FNodeState& Node = Nodes[NodeIndex];
-		if (Node.bPlaced) { Obstacles.Add(MakeNodeObstacle(Node, Settings.CollisionClearance, VerticalClearance)); }
-	}
+	Candidates.Sort([this](const FPureWaveCandidate& A, const FPureWaveCandidate& B)
+					{ return PureWaveCandidateLess(A, B); });
+	const TMap<int64, double> ColumnWidths = ProviderColumnWidths(Candidates);
+	TArray<FRect> Obstacles = PlacedNodeObstacles(Component);
 	TSet<int32> PlacedThisWave;
-	for (const FCandidate& Candidate : Candidates)
+	for (const FPureWaveCandidate& Candidate : Candidates)
 	{
-		PlacePureNode(
-			Candidate.Node,
-			Candidate.Targets,
-			Candidate.PrimaryTarget,
-			Candidate.ProviderSide,
-			ProviderColumnWidths.FindChecked(Candidate.ProviderColumnKey),
-			Obstacles
-		);
+		PlacePureNode(Candidate, ColumnWidths.FindChecked(Candidate.ProviderColumnKey), Obstacles);
 		PlacedThisWave.Add(Candidate.Node);
 	}
 	RemainingPureNodes.RemoveAll([&PlacedThisWave](const int32 NodeIndex) { return PlacedThisWave.Contains(NodeIndex); });
 }
 
+TOptional<FPureWaveCandidate> FLayoutBuilder::PureWaveCandidate(const int32 NodeIndex) const
+{
+	FPureWaveCandidate Candidate = PlacedReadersOf(NodeIndex);
+	if (Candidate.Targets.IsEmpty()) { return {}; }
+	Candidate.Targets.Sort([this](const int32 A, const int32 B) { return ReadingNodeLess(A, B); });
+	const FNodeState& PrimaryTarget = Nodes[Candidate.PrimaryTarget];
+	Candidate.ProviderSide = PureProviderSide(Nodes[NodeIndex], PrimaryTarget, Candidate.TargetPortOrder);
+	Candidate.ProviderColumnKey = FMath::RoundToInt64(PrimaryTarget.Position.X / FMath::Max(1.0, LayoutCell()));
+	return Candidate;
+}
+
+FPureWaveCandidate FLayoutBuilder::PlacedReadersOf(const int32 NodeIndex) const
+{
+	FPureWaveCandidate Candidate;
+	Candidate.Node = NodeIndex;
+	for (const int32 EdgeIndex : Nodes[NodeIndex].DataOut)
+	{
+		const FDataEdgeState& Edge = DataEdges[EdgeIndex];
+		const FNodeState& Reader = Nodes[Edge.TargetNode];
+		if (!Reader.bPlaced || Reader.Component != Nodes[NodeIndex].Component) { continue; }
+		Candidate.Targets.AddUnique(Edge.TargetNode);
+		const int32 PortOrder = GetPort(Edge.TargetNode, Edge.TargetPort).Snapshot.SemanticOrder;
+		if (IsPreferredPrimaryTarget(Candidate, Edge.TargetNode, PortOrder))
+		{
+			Candidate.PrimaryTarget = Edge.TargetNode;
+			Candidate.TargetPortOrder = PortOrder;
+		}
+	}
+	return Candidate;
+}
+
+bool FLayoutBuilder::IsPreferredPrimaryTarget(const FPureWaveCandidate& Candidate, const int32 Target, const int32 PortOrder) const
+{
+	if (Candidate.PrimaryTarget == INDEX_NONE || PortOrder < Candidate.TargetPortOrder) { return true; }
+	return PortOrder == Candidate.TargetPortOrder && ReadingNodeLess(Target, Candidate.PrimaryTarget);
+}
+
+EProviderSide FLayoutBuilder::PureProviderSide(
+	const FNodeState& Provider, const FNodeState& PrimaryTarget, const int32 TargetPortOrder
+) const
+{
+	if (UsesAuthoredPositions(Provider, PrimaryTarget))
+	{
+		const double ProviderCenter = Provider.Snapshot.OriginalPosition.Y + Provider.Snapshot.Size.Y * 0.5;
+		const double TargetCenter = PrimaryTarget.Snapshot.OriginalPosition.Y + PrimaryTarget.Snapshot.Size.Y * 0.5;
+		return ProviderCenter <= TargetCenter ? EProviderSide::Above : EProviderSide::Below;
+	}
+	return TargetPortOrder * 2 < PrimaryTarget.Ports.Num() ? EProviderSide::Above : EProviderSide::Below;
+}
+
+bool FLayoutBuilder::UsesAuthoredPositions(const FNodeState& A, const FNodeState& B) const
+{ return IsPreserveMode() && A.Snapshot.bHasOriginalPosition && B.Snapshot.bHasOriginalPosition; }
+
+bool FLayoutBuilder::PureWaveCandidateLess(const FPureWaveCandidate& A, const FPureWaveCandidate& B) const
+{
+	if (A.HasSharedTargets() != B.HasSharedTargets()) { return !A.HasSharedTargets(); }
+	if (A.PrimaryTarget != B.PrimaryTarget) { return PrimaryTargetLess(A.PrimaryTarget, B.PrimaryTarget); }
+	if (A.ProviderSide != B.ProviderSide) { return A.ProviderSide == EProviderSide::Above; }
+	if (A.TargetPortOrder != B.TargetPortOrder)
+	{
+		return A.ProviderSide == EProviderSide::Above ? A.TargetPortOrder > B.TargetPortOrder
+													  : A.TargetPortOrder < B.TargetPortOrder;
+	}
+	return ProviderTieLess(ProviderTieKeyOf(A.Node), ProviderTieKeyOf(B.Node));
+}
+
+bool FLayoutBuilder::PrimaryTargetLess(const int32 A, const int32 B) const
+{
+	const FVector2D& LeftPosition = Nodes[A].Position;
+	const FVector2D& RightPosition = Nodes[B].Position;
+	if (LeftPosition.Y != RightPosition.Y) { return LeftPosition.Y < RightPosition.Y; }
+	if (LeftPosition.X != RightPosition.X) { return LeftPosition.X < RightPosition.X; }
+	return ReadingNodeLess(A, B);
+}
+
+FProviderTieKey FLayoutBuilder::ProviderTieKeyOf(const int32 NodeIndex) const
+{
+	const FNodeSnapshot& Provider = Nodes[NodeIndex].Snapshot;
+	const bool bUsesAuthoredY = IsPreserveMode() && Provider.bHasOriginalPosition;
+	return FProviderTieKey{
+		Provider.Key.Value,
+		bUsesAuthoredY ? TOptional<double>(Provider.OriginalPosition.Y) : TOptional<double>(),
+	};
+}
+
+TMap<int64, double> FLayoutBuilder::ProviderColumnWidths(const TArray<FPureWaveCandidate>& Candidates) const
+{
+	TMap<int64, double> Widths;
+	for (const FPureWaveCandidate& Candidate : Candidates)
+	{
+		double& Width = Widths.FindOrAdd(Candidate.ProviderColumnKey);
+		Width = FMath::Max(Width, Nodes[Candidate.Node].Snapshot.Size.X);
+	}
+	return Widths;
+}
+
+double FLayoutBuilder::PureVerticalClearance() const
+{ return FMath::Max(Settings.CollisionClearance, Settings.PureNodeVerticalSpacing); }
+
+TArray<FRect> FLayoutBuilder::PlacedNodeObstacles(const FComponentState& Component) const
+{
+	TArray<FRect> Obstacles;
+	const double VerticalClearance = PureVerticalClearance();
+	for (const int32 NodeIndex : Component.Nodes)
+	{
+		const FNodeState& Node = Nodes[NodeIndex];
+		if (Node.bPlaced) { Obstacles.Add(MakeNodeObstacle(Node, Settings.CollisionClearance, VerticalClearance)); }
+	}
+	AddDataLaneObstacles(Component, Obstacles);
+	return Obstacles;
+}
+
 void FLayoutBuilder::PlaceDataOnlyAnchors(FComponentState& Component, TArray<int32>& RemainingPureNodes)
+{
+	TArray<int32> Sinks = DataOnlySinks(RemainingPureNodes);
+	if (IsPreserveMode())
+	{
+		Sinks.Sort([this](const int32 A, const int32 B) { return AuthoredNodeLess(A, B); });
+	}
+	PlaceDataOnlySinks(Component, Sinks);
+	TSet<int32> Anchors;
+	Anchors.Append(Sinks);
+	RemainingPureNodes.RemoveAll([&Anchors](const int32 NodeIndex) { return Anchors.Contains(NodeIndex); });
+}
+
+bool FLayoutBuilder::HasRemainingDataTarget(const int32 NodeIndex, const TArray<int32>& RemainingPureNodes) const
+{
+	return Nodes[NodeIndex].DataOut.ContainsByPredicate(
+		[this, &RemainingPureNodes](const int32 EdgeIndex)
+		{ return RemainingPureNodes.Contains(DataEdges[EdgeIndex].TargetNode); }
+	);
+}
+
+TArray<int32> FLayoutBuilder::DataOnlySinks(const TArray<int32>& RemainingPureNodes)
 {
 	TArray<int32> Sinks;
 	for (const int32 NodeIndex : RemainingPureNodes)
 	{
-		bool bHasRemainingTarget = false;
-		for (const int32 EdgeIndex : Nodes[NodeIndex].DataOut)
-		{
-			bHasRemainingTarget |= RemainingPureNodes.Contains(DataEdges[EdgeIndex].TargetNode);
-		}
-		if (!bHasRemainingTarget) { Sinks.Add(NodeIndex); }
+		if (!HasRemainingDataTarget(NodeIndex, RemainingPureNodes)) { Sinks.Add(NodeIndex); }
 	}
 	if (Sinks.IsEmpty() && !RemainingPureNodes.IsEmpty())
 	{
@@ -3714,61 +6509,73 @@ void FLayoutBuilder::PlaceDataOnlyAnchors(FComponentState& Component, TArray<int
 			TEXT("A pure-data cycle has no downstream anchor; its stable first node was used as the anchor.")
 		);
 	}
-	if (IsPreserveMode())
-	{
-		Sinks.Sort([this](const int32 A, const int32 B) { return AuthoredNodeLess(A, B); });
-	}
-	const double VerticalClearance = FMath::Max(Settings.CollisionClearance, Settings.PureNodeVerticalSpacing);
-	TArray<FRect> Obstacles;
-	for (const int32 NodeIndex : Component.Nodes)
-	{
-		const FNodeState& Node = Nodes[NodeIndex];
-		if (Node.bPlaced) { Obstacles.Add(MakeNodeObstacle(Node, Settings.CollisionClearance, VerticalClearance)); }
-	}
+	return Sinks;
+}
 
-	// The box the anchor and the input stack hanging from it cover, relative to the anchor's top-left.
-	const auto Footprint = [this](const FNodeState& Node)
+FRect FLayoutBuilder::AnchorFootprint(const FNodeState& Node) const
+{
+	const FVector2D Size = Node.Snapshot.Size;
+	if (!Settings.bStackFootprintAnchors || !UsesInputStacks() || Node.StackBlock.Y <= 0.0)
 	{
-		const FVector2D Size = Node.Snapshot.Size;
-		if (!Settings.bStackFootprintAnchors || !UsesInputStacks() || Node.StackBlock.Y <= 0.0)
-		{
-			return FRect{ 0.0, 0.0, Size.X, Size.Y };
-		}
-		return FRect{
-			-Node.StackLeft, -Node.StackAbove, FMath::Max(Size.X, Node.StackBlock.X), Node.StackBlock.Y - Node.StackAbove
-		};
-	};
-	double DesiredY = 0.0;
+		return FRect{ 0.0, 0.0, Size.X, Size.Y };
+	}
+	return FRect{ 0.0, -Node.StackAbove, FMath::Max(Size.X, Node.StackBlock.X), Node.StackBlock.Y - Node.StackAbove };
+}
+
+void FLayoutBuilder::PlaceDataOnlySinks(const FComponentState& Component, const TConstArrayView<int32> Sinks)
+{
+	FAnchorStack Stack{ PlacedNodeObstacles(Component), PureVerticalClearance(), 0.0 };
 	for (const int32 NodeIndex : Sinks)
 	{
-		FNodeState& Node = Nodes[NodeIndex];
-		double PositionX = 0.0;
-		if (IsPreserveMode() && Component.bHasAuthoredAnchor && Node.Snapshot.bHasOriginalPosition)
-		{
-			PositionX = SnapNearest(Node.Snapshot.OriginalPosition.X - Component.AuthoredAnchor.X, LayoutCell());
-			DesiredY = SnapNearest(Node.Snapshot.OriginalPosition.Y - Component.AuthoredAnchor.Y, LayoutCell());
+		PlaceDataOnlySink(Component, Nodes[NodeIndex], Stack);
+	}
+}
+
+void FLayoutBuilder::PlaceDataOnlySink(const FComponentState& Component, FNodeState& Node, FAnchorStack& Stack)
+{
+	double PositionX = 0.0;
+	if (IsPreserveMode() && Component.bHasAuthoredAnchor && Node.Snapshot.bHasOriginalPosition)
+	{
+		PositionX = SnapNearest(Node.Snapshot.OriginalPosition.X - Component.AuthoredAnchor.X, LayoutCell());
+		Stack.DesiredY = SnapNearest(Node.Snapshot.OriginalPosition.Y - Component.AuthoredAnchor.Y, LayoutCell());
+	}
+	const FRect Box = AnchorFootprint(Node);
+	const FVector2D BoxSize{ Box.Right - Box.Left, Box.Bottom - Box.Top };
+	const double PositionY = FindCollisionFreeY(BoxSize, PositionX + Box.Left, Stack.DesiredY + Box.Top, Stack.Obstacles)
+						   - Box.Top;
+	Node.Position = FVector2D{ PositionX, PositionY };
+	Node.bPlaced = true;
+	Stack.Obstacles.Add(
+		FRect{
+			PositionX + Box.Left - Settings.CollisionClearance,
+			PositionY + Box.Top - Stack.VerticalClearance,
+			PositionX + Box.Right + Settings.CollisionClearance,
+			PositionY + Box.Bottom + Stack.VerticalClearance,
 		}
-		const FRect Box = Footprint(Node);
-		const FVector2D BoxSize{ Box.Right - Box.Left, Box.Bottom - Box.Top };
-		const double PositionY = FindCollisionFreeY(BoxSize, PositionX + Box.Left, DesiredY + Box.Top, Obstacles) - Box.Top;
-		Node.Position = FVector2D{ PositionX, PositionY };
-		Node.bPlaced = true;
-		Obstacles.Add(
-			FRect{
-				PositionX + Box.Left - Settings.CollisionClearance,
-				PositionY + Box.Top - VerticalClearance,
-				PositionX + Box.Right + Settings.CollisionClearance,
-				PositionY + Box.Bottom + VerticalClearance,
+	);
+	Stack.DesiredY = PositionY + Box.Bottom + Settings.PureNodeVerticalSpacing;
+}
+
+void FLayoutBuilder::AddDataLaneObstacles(const FComponentState& Component, TArray<FRect>& Obstacles) const
+{
+	if (!UsesDataVirtualChains() || Component.Vertices.IsEmpty()) { return; }
+	const int32 ComponentIndex = Vertices[Component.Vertices[0]].Component;
+	const double Clearance = Settings.CollisionClearance;
+	for (const FDataChainState& Chain : DataChains)
+	{
+		if (Nodes[Chain.SourceNode].Component != ComponentIndex) { continue; }
+		for (int32 Index = 1; Index < Chain.Vertices.Num(); ++Index)
+		{
+			const FVertexState& Dummy = Vertices[Chain.Vertices[Index]];
+			double NextX = Dummy.Position.X + Clearance;
+			for (const int32 SegmentIndex : Dummy.OutSegments)
+			{
+				NextX = FMath::Max(NextX, Vertices[Segments[SegmentIndex].TargetVertex].Position.X);
 			}
-		);
-		DesiredY = PositionY + Box.Bottom + Settings.PureNodeVerticalSpacing;
+			const FVector2D& Point = Dummy.Position;
+			Obstacles.Add(FRect{ Point.X - Clearance, Point.Y - Clearance, NextX, Point.Y + Clearance });
+		}
 	}
-	TSet<int32> Anchors;
-	for (const int32 NodeIndex : Sinks)
-	{
-		Anchors.Add(NodeIndex);
-	}
-	RemainingPureNodes.RemoveAll([&Anchors](const int32 NodeIndex) { return Anchors.Contains(NodeIndex); });
 }
 
 void FLayoutBuilder::PlaceStackedInputs()
@@ -3796,7 +6603,6 @@ void FLayoutBuilder::PlaceStackedInputs()
 				PlaceStackChildren(NodeIndex);
 			}
 		}
-		// An input with no consumer in its subsection, or in a pure-data cycle, has no node to hang below.
 		for (const int32 NodeIndex : Unowned)
 		{
 			if (Nodes[NodeIndex].bPlaced) { continue; }
@@ -3878,69 +6684,123 @@ TArray<int32> FLayoutBuilder::ForwardExecutionChildren(const int32 NodeIndex) co
 void FLayoutBuilder::BuildSliceKeys()
 {
 	if (!UsesBranchSlices()) { return; }
-	// Every root and every output of a branching node opens a slice. Ranks only increase along
-	// forward edges, so visiting by rank sees all of a node's offers before it passes its own key
-	// on; a node reachable from several slices keeps the earliest one.
 	for (const FComponentState& Component : Components)
 	{
-		TArray<int32> ExecutionNodes;
-		for (const int32 NodeIndex : Component.Nodes)
+		BuildComponentSliceKeys(Component);
+	}
+}
+
+void FLayoutBuilder::BuildComponentSliceKeys(const FComponentState& Component)
+{
+	TSet<int32> Assigned;
+	for (int32 RootIndex = 0; RootIndex < Component.Roots.Num(); ++RootIndex)
+	{
+		OfferSliceKey(Assigned, Component.Roots[RootIndex], TArray<int32>{ RootIndex });
+	}
+	for (const int32 NodeIndex : ExecutionNodesByRank(Component))
+	{
+		AssignChildSliceKeys(NodeIndex, Assigned);
+	}
+}
+
+TArray<int32> FLayoutBuilder::ExecutionNodesByRank(const FComponentState& Component) const
+{
+	TArray<int32> ExecutionNodes;
+	for (const int32 NodeIndex : Component.Nodes)
+	{
+		if (IsExecutionParticipant(Nodes[NodeIndex])) { ExecutionNodes.Add(NodeIndex); }
+	}
+	ExecutionNodes.Sort(
+		[this](const int32 A, const int32 B)
 		{
-			if (IsExecutionParticipant(Nodes[NodeIndex])) { ExecutionNodes.Add(NodeIndex); }
+			if (Nodes[A].Rank != Nodes[B].Rank) { return Nodes[A].Rank < Nodes[B].Rank; }
+			return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
 		}
-		ExecutionNodes.Sort(
-			[this](const int32 A, const int32 B)
-			{
-				if (Nodes[A].Rank != Nodes[B].Rank) { return Nodes[A].Rank < Nodes[B].Rank; }
-				return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
-			}
-		);
-		TSet<int32> Assigned;
-		const auto Offer = [this, &Assigned](const int32 NodeIndex, TArray<int32> Key)
+	);
+	return ExecutionNodes;
+}
+
+void FLayoutBuilder::OfferSliceKey(TSet<int32>& Assigned, const int32 NodeIndex, TArray<int32> Key)
+{
+	FNodeState& Node = Nodes[NodeIndex];
+	if (Assigned.Contains(NodeIndex) && !SliceKeyLess(Key, Node.SliceKey)) { return; }
+	Node.SliceKey = MoveTemp(Key);
+	Assigned.Add(NodeIndex);
+}
+
+void FLayoutBuilder::AssignChildSliceKeys(const int32 NodeIndex, TSet<int32>& Assigned)
+{
+	if (!Assigned.Contains(NodeIndex)) { OfferSliceKey(Assigned, NodeIndex, TArray<int32>{ 0 }); }
+	const TArray<int32> Key = Nodes[NodeIndex].SliceKey;
+	const TArray<int32> Children = OrderedSliceChildren(NodeIndex, Key);
+	for (int32 ChildIndex = 0; ChildIndex < Children.Num(); ++ChildIndex)
+	{
+		TArray<int32> ChildKey = Key;
+		if (Children.Num() > 1) { ChildKey.Add(ChildIndex); }
+		OfferSliceKey(Assigned, Children[ChildIndex], MoveTemp(ChildKey));
+	}
+}
+
+int32 FLayoutBuilder::FindSpineChild(const int32 NodeIndex, const TArray<int32>& Children) const
+{
+	for (const int32 EdgeIndex : Nodes[NodeIndex].ExecutionOut)
+	{
+		const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
+		if (GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot.bPreferredExecutionPort && Children.Contains(Edge.TargetNode))
 		{
-			FNodeState& Node = Nodes[NodeIndex];
-			if (!Assigned.Contains(NodeIndex) || SliceKeyLess(Key, Node.SliceKey))
-			{
-				Node.SliceKey = MoveTemp(Key);
-				Assigned.Add(NodeIndex);
-			}
-		};
-		for (int32 RootIndex = 0; RootIndex < Component.Roots.Num(); ++RootIndex)
-		{
-			Offer(Component.Roots[RootIndex], TArray<int32>{ RootIndex });
-		}
-		for (const int32 NodeIndex : ExecutionNodes)
-		{
-			if (!Assigned.Contains(NodeIndex)) { Offer(NodeIndex, TArray<int32>{ 0 }); }
-			const TArray<int32> Key = Nodes[NodeIndex].SliceKey;
-			TArray<int32> Children = ForwardExecutionChildren(NodeIndex);
-			// The spine child takes slot 0; the others keep pin order, those before the spine pin above it.
-			int32 SpineChild = INDEX_NONE;
-			for (const int32 EdgeIndex : Nodes[NodeIndex].ExecutionOut)
-			{
-				const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
-				if (GetPort(Edge.SourceNode, Edge.SourcePort).Snapshot.bPreferredExecutionPort
-					&& Children.Contains(Edge.TargetNode))
-				{
-					SpineChild = Edge.TargetNode;
-					break;
-				}
-			}
-			const int32 Above = Children.Num() > 1 ? Children.Find(SpineChild) : 0;
-			if (Above > 0)
-			{
-				Children.RemoveAt(Above);
-				Children.Insert(SpineChild, 0);
-				AboveSliceCounts.Add(SliceKeyString(Key), Above);
-			}
-			for (int32 ChildIndex = 0; ChildIndex < Children.Num(); ++ChildIndex)
-			{
-				TArray<int32> ChildKey = Key;
-				if (Children.Num() > 1) { ChildKey.Add(ChildIndex); }
-				Offer(Children[ChildIndex], MoveTemp(ChildKey));
-			}
+			return Edge.TargetNode;
 		}
 	}
+	return INDEX_NONE;
+}
+
+TArray<int32> FLayoutBuilder::OrderedSliceChildren(const int32 NodeIndex, const TArray<int32>& Key)
+{
+	TArray<int32> Children = ForwardExecutionChildren(NodeIndex);
+	const int32 SpineChild = FindSpineChild(NodeIndex, Children);
+	if (Settings.bSharedArmMajoritySide && Children.Num() > 1 && SpineChild != INDEX_NONE)
+	{
+		OrderChildrenByMajoritySide(NodeIndex, SpineChild, Children);
+	}
+	const int32 Above = Children.Num() > 1 ? Children.Find(SpineChild) : 0;
+	if (Above > 0)
+	{
+		Children.RemoveAt(Above);
+		Children.Insert(SpineChild, 0);
+		AboveSliceCounts.Add(SliceKeyString(Nodes[NodeIndex].Component, Key), Above);
+	}
+	return Children;
+}
+
+void FLayoutBuilder::OrderChildrenByMajoritySide(const int32 NodeIndex, const int32 SpineChild, TArray<int32>& Children) const
+{
+	TMap<int32, int32> Balance;
+	bool bPastSpine = false;
+	for (const int32 EdgeIndex : Nodes[NodeIndex].ExecutionOut)
+	{
+		const int32 Target = ExecutionEdges[EdgeIndex].TargetNode;
+		if (Target == SpineChild && !bPastSpine)
+		{
+			bPastSpine = true;
+			continue;
+		}
+		if (Target == SpineChild || !Children.Contains(Target)) { continue; }
+		Balance.FindOrAdd(Target) += bPastSpine ? -1 : 1;
+	}
+	const int32 SpineIndex = Children.Find(SpineChild);
+	TArray<int32> AboveChildren;
+	TArray<int32> BelowChildren;
+	for (int32 ChildIndex = 0; ChildIndex < Children.Num(); ++ChildIndex)
+	{
+		const int32 Child = Children[ChildIndex];
+		if (Child == SpineChild) { continue; }
+		const int32 Score = Balance.FindRef(Child);
+		const bool bAbove = Score != 0 ? Score > 0 : ChildIndex < SpineIndex;
+		(bAbove ? AboveChildren : BelowChildren).Add(Child);
+	}
+	Children = MoveTemp(AboveChildren);
+	Children.Add(SpineChild);
+	Children.Append(BelowChildren);
 }
 
 int32 FLayoutBuilder::ResolveSliceOwner(const int32 NodeIndex) const
@@ -3954,372 +6814,744 @@ int32 FLayoutBuilder::ResolveSliceOwner(const int32 NodeIndex) const
 	return INDEX_NONE;
 }
 
+class FLayoutBuilder::FBranchSliceSeparator
+{
+public:
+	FBranchSliceSeparator(FLayoutBuilder& InLayout, const FSliceComments& InComments, const FComponentState& Component);
+
+	void SeparateSlices();
+	void ClearJoinCollisions();
+
+private:
+	[[nodiscard]]
+	int32 JoinOf(int32 NodeIndex) const;
+	void AddNodeMembers(const FComponentState& Component);
+	[[nodiscard]]
+	FSliceMember ExecutionNodeMember(int32 NodeIndex) const;
+	[[nodiscard]]
+	FSliceMember DataNodeMember(int32 NodeIndex) const;
+	void AddExecutionEdgeMembers();
+	void AddExecutionEdgeVertices(const FExecutionEdgeState& Edge);
+	void AddDataChainMembers();
+	void AddDataChainVertices(const FDataChainState& Chain);
+	[[nodiscard]]
+	TArray<FSliceReader> LaterReaders(const FDataChainState& Chain, int32 Vertex) const;
+	[[nodiscard]]
+	FSliceReader ReaderOf(const TArray<int32>& SourceKey, int32 TargetNode) const;
+	void AddFitWires();
+	[[nodiscard]]
+	FSliceMemberIndex IndexMembers() const;
+	void AddFitPath(const FSliceFitPath& Path, const FSliceMemberIndex& Index);
+	[[nodiscard]]
+	FVector2D VertexAnchorOffset(int32 Vertex, EVertexAnchor Anchor) const;
+	[[nodiscard]]
+	FVector2D PortOffset(int32 NodeIndex, int32 PortIndex) const;
+
+	[[nodiscard]]
+	FRect MemberRect(const FSliceMember& Member) const;
+	[[nodiscard]]
+	FVector2D MemberOrigin(const FSliceMember& Member) const;
+	[[nodiscard]]
+	FRect WireRect(const FSliceFitWire& Wire) const;
+	void MoveMember(const FSliceMember& Member, double Delta);
+
+	void SeparateChildrenOf(const TArray<int32>& Prefix);
+	[[nodiscard]]
+	int32 AboveSlotCount(const TArray<int32>& Prefix) const;
+	void SeparateSlot(const FSliceSlot& Slot);
+	[[nodiscard]]
+	FSliceExtent MeasureExtent(const FSliceSlot& Slot) const;
+	void AddLeavingWidth(const FSliceMember& Member, FSliceExtent& Extent) const;
+	void AddSliceMember(int32 MemberIndex, FSliceExtent& Extent) const;
+	void AddMemberGroups(const FSliceMember& Member, TArray<int32>& Groups) const;
+	[[nodiscard]]
+	FSliceNeighbours CollectNeighbours(const FSliceSlot& Slot, const FSliceExtent& Extent) const;
+	[[nodiscard]]
+	TMap<int32, FRect> ForeignCommentFrames(const TArray<const FSliceMember*>& Placed, const TArray<int32>& SliceGroups) const;
+	void AddForeignFrames(const FSliceMember& Member, const TArray<int32>& SliceGroups, TMap<int32, FRect>& Frames) const;
+	[[nodiscard]]
+	FSliceNeighbourBox NeighbourBox(
+		const FSliceMember& Member, const FSliceExtent& Extent, const FSliceNeighbours& Neighbours
+	) const;
+	[[nodiscard]]
+	TOptional<double> NeighbourEdge(const FSliceSlot& Slot, const FSliceExtent& Extent, const FSliceNeighbours& Neighbours) const;
+	[[nodiscard]]
+	TOptional<double> WholeSliceEdge(const FSliceSlot& Slot, const FSliceExtent& Extent, const FSliceNeighbours& Neighbours) const;
+	[[nodiscard]]
+	bool IsClearOfSlice(const FSliceNeighbourBox& Box, const FRect& Slice) const;
+	[[nodiscard]]
+	TOptional<double> FittedSliceEdge(const FSliceSlot& Slot, const FSliceExtent& Extent, const FSliceNeighbours& Neighbours) const;
+	[[nodiscard]]
+	FSliceFitItems CollectFitItems(const FSliceExtent& Extent) const;
+	[[nodiscard]]
+	bool IsSliceItem(int32 MemberIndex, const FSliceExtent& Extent) const;
+	[[nodiscard]]
+	TOptional<FRect> SliceCommentFrame(int32 Group, const FSliceExtent& Extent) const;
+	void FitAgainstItems(FSliceEdge& Edge, const FSliceNeighbourBox& Other, const FRect& Slice, const TArray<FRect>& Items) const;
+	void FitAgainstSliceFrames(
+		FSliceEdge& Edge,
+		const FSliceMember& Member,
+		const FRect& Rect,
+		const FRect& Slice,
+		const TArray<TPair<int32, FRect>>& Frames
+	) const;
+	void FitPlacedWires(FSliceEdge& Edge, const FSliceNeighbours& Neighbours, const FRect& Slice, const TArray<FRect>& Items) const;
+	void AddFitEdge(FSliceEdge& Edge, const FSliceNeighbourBox& Other, const FRect& Own, const FRect& Slice) const;
+	[[nodiscard]]
+	TOptional<double> SliceDelta(ESliceSide Side, const FRect& Slice, double Edge) const;
+	[[nodiscard]]
+	double TargetTopAbove(const FRect& Slice, double Edge) const;
+	[[nodiscard]]
+	double TargetTopBelow(const FRect& Slice, double Edge) const;
+	[[nodiscard]]
+	bool IsWantedMove(ESliceSide Side, double Delta) const;
+	void MoveSlot(const FSliceSlot& Slot, double Delta);
+
+	[[nodiscard]]
+	TArray<int32> JoinHeadsInRankOrder() const;
+	void ClearJoinCollision(int32 Head);
+	[[nodiscard]]
+	bool DoesJoinCollide(int32 Head) const;
+	[[nodiscard]]
+	bool DoesRectTouchOtherJoin(const FRect& Rect, int32 Head) const;
+	void MoveJoin(int32 Head, double Delta);
+
+	[[nodiscard]]
+	bool UsesFit() const;
+	[[nodiscard]]
+	bool MovesTowardSpine() const;
+	[[nodiscard]]
+	bool RespectsComments() const;
+	[[nodiscard]]
+	double Cell() const;
+
+	FLayoutBuilder& Layout;
+	const FSliceComments& Comments;
+	int32 ComponentIndex{ INDEX_NONE };
+	double Gap{ 0.0 };
+	TMap<int32, int32> JoinHeads;
+	TArray<FSliceMember> Members;
+	TArray<FSliceFitWire> FitWires;
+};
+
+FLayoutBuilder::FBranchSliceSeparator::FBranchSliceSeparator(
+	FLayoutBuilder& InLayout, const FSliceComments& InComments, const FComponentState& Component
+)
+	: Layout(InLayout)
+	, Comments(InComments)
+	, ComponentIndex(InLayout.Nodes[Component.Nodes[0]].Component)
+	, Gap(InLayout.LayoutCell() * static_cast<double>(InLayout.Settings.BranchPathGapCells))
+	, JoinHeads(InLayout.Settings.bBranchSlicesClearOverlapOnly ? InLayout.BuildSliceJoins(Component) : TMap<int32, int32>{})
+{
+	AddNodeMembers(Component);
+	AddExecutionEdgeMembers();
+	AddDataChainMembers();
+	AddFitWires();
+}
+
+int32 FLayoutBuilder::FBranchSliceSeparator::JoinOf(const int32 NodeIndex) const
+{
+	const int32* Head = JoinHeads.Find(NodeIndex);
+	return Head != nullptr ? *Head : INDEX_NONE;
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddNodeMembers(const FComponentState& Component)
+{
+	for (const int32 NodeIndex : Component.Nodes)
+	{
+		const FNodeState& Node = Layout.Nodes[NodeIndex];
+		if (Layout.IsExecutionParticipant(Node))
+		{
+			Members.Add(ExecutionNodeMember(NodeIndex));
+			continue;
+		}
+		if (Node.bPlaced) { Members.Add(DataNodeMember(NodeIndex)); }
+	}
+}
+
+FSliceMember FLayoutBuilder::FBranchSliceSeparator::ExecutionNodeMember(const int32 NodeIndex) const
+{ return FSliceMember{ NodeIndex, INDEX_NONE, Layout.Nodes[NodeIndex].SliceKey, JoinOf(NodeIndex) }; }
+
+FSliceMember FLayoutBuilder::FBranchSliceSeparator::DataNodeMember(const int32 NodeIndex) const
+{
+	const int32 Owner = Layout.ResolveSliceOwner(NodeIndex);
+	if (Owner == INDEX_NONE) { return FSliceMember{ NodeIndex, INDEX_NONE, TArray<int32>{ 0 }, INDEX_NONE }; }
+	return FSliceMember{ NodeIndex, INDEX_NONE, Layout.Nodes[Owner].SliceKey, JoinOf(Owner) };
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddExecutionEdgeMembers()
+{
+	for (const FExecutionEdgeState& Edge : Layout.ExecutionEdges)
+	{
+		if (Layout.Nodes[Edge.SourceNode].Component == ComponentIndex) { AddExecutionEdgeVertices(Edge); }
+	}
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddExecutionEdgeVertices(const FExecutionEdgeState& Edge)
+{
+	const TArray<int32>& SourceKey = Layout.Nodes[Edge.SourceNode].SliceKey;
+	const TArray<int32>& TargetKey = Layout.Nodes[Edge.TargetNode].SliceKey;
+	const ESliceMembership Membership = WireMembership(SourceKey, TargetKey);
+	const TArray<int32>& Key = Membership == ESliceMembership::Leaving ? SourceKey : TargetKey;
+	for (const int32 Vertex : ChainMiddle(Edge.Chain))
+	{
+		Members.Add(FSliceMember{ INDEX_NONE, Vertex, Key, JoinOf(Edge.TargetNode), Membership });
+	}
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddDataChainMembers()
+{
+	if (!Layout.UsesDataVirtualChains()) { return; }
+	for (const FDataChainState& Chain : Layout.DataChains)
+	{
+		if (Layout.Nodes[Chain.SourceNode].Component == ComponentIndex) { AddDataChainVertices(Chain); }
+	}
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddDataChainVertices(const FDataChainState& Chain)
+{
+	for (int32 Index = 1; Index < Chain.Vertices.Num(); ++Index)
+	{
+		const int32 Vertex = Chain.Vertices[Index];
+		Members.Add(MergeReaders(Vertex, LaterReaders(Chain, Vertex)));
+	}
+}
+
+TArray<FSliceReader> FLayoutBuilder::FBranchSliceSeparator::LaterReaders(const FDataChainState& Chain, const int32 Vertex) const
+{
+	const TArray<int32>& SourceKey = Layout.Nodes[Chain.SourceNode].SliceKey;
+	const int32 Rank = Layout.Vertices[Vertex].Rank;
+	TArray<FSliceReader> Readers;
+	for (const int32 EdgeIndex : Chain.Edges)
+	{
+		const int32 TargetNode = Layout.DataEdges[EdgeIndex].TargetNode;
+		if (Layout.Nodes[TargetNode].Rank > Rank) { Readers.Add(ReaderOf(SourceKey, TargetNode)); }
+	}
+	return Readers;
+}
+
+FSliceReader FLayoutBuilder::FBranchSliceSeparator::ReaderOf(const TArray<int32>& SourceKey, const int32 TargetNode) const
+{
+	const TArray<int32>& TargetKey = Layout.Nodes[TargetNode].SliceKey;
+	const ESliceMembership Membership = WireMembership(SourceKey, TargetKey);
+	const TArray<int32>& Key = Membership == ESliceMembership::Leaving ? SourceKey : TargetKey;
+	return FSliceReader{ Key, JoinOf(TargetNode), Membership };
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddFitWires()
+{
+	if (Layout.Settings.BranchSlicePacking != EBranchSlicePacking::ColumnsAndWires) { return; }
+	const FSliceMemberIndex Index = IndexMembers();
+	for (const FExecutionEdgeState& Edge : Layout.ExecutionEdges)
+	{
+		if (Layout.Nodes[Edge.SourceNode].Component == ComponentIndex)
+		{
+			AddFitPath(MakeFitPath(Edge, EVertexAnchor::Origin), Index);
+		}
+	}
+	for (const FDataEdgeState& Edge : Layout.DataEdges)
+	{
+		if (Layout.Nodes[Edge.SourceNode].Component == ComponentIndex)
+		{
+			AddFitPath(MakeFitPath(Edge, EVertexAnchor::Centre), Index);
+		}
+	}
+}
+
+FSliceMemberIndex FLayoutBuilder::FBranchSliceSeparator::IndexMembers() const
+{
+	FSliceMemberIndex Index;
+	for (int32 MemberIndex = 0; MemberIndex < Members.Num(); ++MemberIndex)
+	{
+		const FSliceMember& Member = Members[MemberIndex];
+		if (Member.Node != INDEX_NONE)
+		{
+			Index.NodeMembers.Add(Member.Node, MemberIndex);
+			continue;
+		}
+		Index.VertexMembers.Add(Member.Vertex, MemberIndex);
+	}
+	return Index;
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddFitPath(const FSliceFitPath& Path, const FSliceMemberIndex& Index)
+{
+	const int32* SourceMember = Index.NodeMembers.Find(Path.SourceNode);
+	const int32* TargetMember = Index.NodeMembers.Find(Path.TargetNode);
+	if (SourceMember == nullptr || TargetMember == nullptr) { return; }
+	int32 Previous = *SourceMember;
+	FVector2D PreviousOffset = PortOffset(Path.SourceNode, Path.SourcePort);
+	for (const int32 Vertex : Path.Middle)
+	{
+		const int32* Member = Index.VertexMembers.Find(Vertex);
+		if (Member == nullptr) { return; }
+		const FVector2D Offset = VertexAnchorOffset(Vertex, Path.MiddleAnchor);
+		FitWires.Add(FSliceFitWire{ Previous, PreviousOffset, *Member, Offset });
+		Previous = *Member;
+		PreviousOffset = Offset;
+	}
+	FitWires.Add(FSliceFitWire{ Previous, PreviousOffset, *TargetMember, PortOffset(Path.TargetNode, Path.TargetPort) });
+}
+
+FVector2D FLayoutBuilder::FBranchSliceSeparator::VertexAnchorOffset(const int32 Vertex, const EVertexAnchor Anchor) const
+{ return Anchor == EVertexAnchor::Centre ? Layout.Vertices[Vertex].Size * 0.5 : FVector2D::ZeroVector; }
+
+FVector2D FLayoutBuilder::FBranchSliceSeparator::PortOffset(const int32 NodeIndex, const int32 PortIndex) const
+{ return Layout.GetPort(NodeIndex, PortIndex).Snapshot.Offset; }
+
+FRect FLayoutBuilder::FBranchSliceSeparator::MemberRect(const FSliceMember& Member) const
+{
+	if (Member.Node != INDEX_NONE)
+	{
+		const FNodeState& Node = Layout.Nodes[Member.Node];
+		return FRect{ Node.Position.X,
+					  Node.Position.Y,
+					  Node.Position.X + Node.Snapshot.Size.X,
+					  Node.Position.Y + Node.Snapshot.Size.Y };
+	}
+	const FVector2D& Position = Layout.Vertices[Member.Vertex].Position;
+	return FRect{ Position.X, Position.Y, Position.X, Position.Y };
+}
+
+FVector2D FLayoutBuilder::FBranchSliceSeparator::MemberOrigin(const FSliceMember& Member) const
+{ return Member.Node != INDEX_NONE ? Layout.Nodes[Member.Node].Position : Layout.Vertices[Member.Vertex].Position; }
+
+FRect FLayoutBuilder::FBranchSliceSeparator::WireRect(const FSliceFitWire& Wire) const
+{
+	const FVector2D From = MemberOrigin(Members[Wire.From]) + Wire.FromOffset;
+	const FVector2D To = MemberOrigin(Members[Wire.To]) + Wire.ToOffset;
+	return FRect{ FMath::Min(From.X, To.X), FMath::Min(From.Y, To.Y), FMath::Max(From.X, To.X), FMath::Max(From.Y, To.Y) };
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::MoveMember(const FSliceMember& Member, const double Delta)
+{
+	if (Member.Node == INDEX_NONE)
+	{
+		Layout.Vertices[Member.Vertex].Position.Y += Delta;
+		return;
+	}
+	FNodeState& Node = Layout.Nodes[Member.Node];
+	Node.Position.Y += Delta;
+	if (Node.Vertex != INDEX_NONE) { Layout.Vertices[Node.Vertex].Position.Y += Delta; }
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::SeparateSlices()
+{
+	for (const TArray<int32>& Prefix : CollectSlicePrefixes(Members))
+	{
+		SeparateChildrenOf(Prefix);
+	}
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::SeparateChildrenOf(const TArray<int32>& Prefix)
+{
+	const TArray<int32> ChildIndices = SliceChildIndices(Members, Prefix);
+	if (ChildIndices.Num() < 2) { return; }
+	const FSlotSides Sides{ AboveSlotCount(Prefix) };
+	for (const int32 Child : SliceSlotOrder(ChildIndices, Sides))
+	{
+		SeparateSlot(FSliceSlot{ Prefix, Child, Sides });
+	}
+}
+
+int32 FLayoutBuilder::FBranchSliceSeparator::AboveSlotCount(const TArray<int32>& Prefix) const
+{
+	const int32* AboveCount = Layout.AboveSliceCounts.Find(SliceKeyString(ComponentIndex, Prefix));
+	return AboveCount != nullptr ? *AboveCount : 0;
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::SeparateSlot(const FSliceSlot& Slot)
+{
+	const FSliceExtent Extent = MeasureExtent(Slot);
+	if (!Extent.Bounds.IsSet()) { return; }
+	const FSliceNeighbours Neighbours = CollectNeighbours(Slot, Extent);
+	const TOptional<double> Edge = NeighbourEdge(Slot, Extent, Neighbours);
+	if (!Edge.IsSet()) { return; }
+	const TOptional<double> Delta = SliceDelta(Slot.Side(), Extent.Bounds.GetValue(), Edge.GetValue());
+	if (Delta.IsSet()) { MoveSlot(Slot, Delta.GetValue()); }
+}
+
+FSliceExtent FLayoutBuilder::FBranchSliceSeparator::MeasureExtent(const FSliceSlot& Slot) const
+{
+	FSliceExtent Extent;
+	Extent.InSlice.Init(false, Members.Num());
+	for (int32 MemberIndex = 0; MemberIndex < Members.Num(); ++MemberIndex)
+	{
+		const FSliceMember& Member = Members[MemberIndex];
+		if (!IsInChildSlice(Member, Slot)) { continue; }
+		if (Member.Membership == ESliceMembership::Leaving)
+		{
+			AddLeavingWidth(Member, Extent);
+			continue;
+		}
+		AddSliceMember(MemberIndex, Extent);
+	}
+	Extent.NarrowToOwnWidth();
+	return Extent;
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddLeavingWidth(const FSliceMember& Member, FSliceExtent& Extent) const
+{
+	if (MovesTowardSpine() && Member.Join == INDEX_NONE) { Extent.AddOwnWidth(MemberRect(Member)); }
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddSliceMember(const int32 MemberIndex, FSliceExtent& Extent) const
+{
+	const FSliceMember& Member = Members[MemberIndex];
+	Extent.InSlice[MemberIndex] = true;
+	AddMemberGroups(Member, Extent.Groups);
+	const FRect Rect = MemberRect(Member);
+	Extent.AddSliceRect(Rect);
+	if (Member.Join == INDEX_NONE) { Extent.AddOwnWidth(Rect); }
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddMemberGroups(const FSliceMember& Member, TArray<int32>& Groups) const
+{
+	if (!RespectsComments() || Member.Node == INDEX_NONE) { return; }
+	for (const int32 Group : Comments.NodeGroups[Member.Node])
+	{
+		Groups.AddUnique(Group);
+	}
+}
+
+FSliceNeighbours FLayoutBuilder::FBranchSliceSeparator::CollectNeighbours(const FSliceSlot& Slot, const FSliceExtent& Extent) const
+{
+	FSliceNeighbours Neighbours;
+	Neighbours.InPlaced.Init(false, Members.Num());
+	for (int32 MemberIndex = 0; MemberIndex < Members.Num(); ++MemberIndex)
+	{
+		const FSliceMember& Member = Members[MemberIndex];
+		if (!IsSliceNeighbour(Member, Slot)) { continue; }
+		Neighbours.Placed.Add(&Member);
+		Neighbours.InPlaced[MemberIndex] = true;
+	}
+	Neighbours.ForeignFrames = ForeignCommentFrames(Neighbours.Placed, Extent.Groups);
+	return Neighbours;
+}
+
+TMap<int32, FRect> FLayoutBuilder::FBranchSliceSeparator::ForeignCommentFrames(
+	const TArray<const FSliceMember*>& Placed, const TArray<int32>& SliceGroups
+) const
+{
+	TMap<int32, FRect> Frames;
+	if (!RespectsComments()) { return Frames; }
+	for (const FSliceMember* Member : Placed)
+	{
+		if (Member->Node != INDEX_NONE) { AddForeignFrames(*Member, SliceGroups, Frames); }
+	}
+	for (TPair<int32, FRect>& Frame : Frames)
+	{
+		Frame.Value = PadRect(Frame.Value, Comments.Padding);
+	}
+	return Frames;
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddForeignFrames(
+	const FSliceMember& Member, const TArray<int32>& SliceGroups, TMap<int32, FRect>& Frames
+) const
+{
+	const FRect Rect = MemberRect(Member);
+	for (const int32 Group : Comments.NodeGroups[Member.Node])
+	{
+		if (SliceGroups.Contains(Group)) { continue; }
+		if (FRect* Frame = Frames.Find(Group))
+		{
+			*Frame = UnionRect(*Frame, Rect);
+			continue;
+		}
+		Frames.Add(Group, Rect);
+	}
+}
+
+FSliceNeighbourBox FLayoutBuilder::FBranchSliceSeparator::NeighbourBox(
+	const FSliceMember& Member, const FSliceExtent& Extent, const FSliceNeighbours& Neighbours
+) const
+{
+	FSliceNeighbourBox Box{ MemberRect(Member), 0.0 };
+	if (!RespectsComments() || Member.Node == INDEX_NONE) { return Box; }
+	const TArray<int32>& Groups = Comments.NodeGroups[Member.Node];
+	for (const int32 Group : Groups)
+	{
+		if (const FRect* Frame = Neighbours.ForeignFrames.Find(Group)) { Box.Rect = UnionRect(Box.Rect, *Frame); }
+	}
+	if (IsOutsideAnySliceComment(Groups, Extent.Groups)) { Box.Reach = Comments.Padding; }
+	return Box;
+}
+
+TOptional<double> FLayoutBuilder::FBranchSliceSeparator::NeighbourEdge(
+	const FSliceSlot& Slot, const FSliceExtent& Extent, const FSliceNeighbours& Neighbours
+) const
+{
+	if (UsesFit()) { return FittedSliceEdge(Slot, Extent, Neighbours); }
+	return WholeSliceEdge(Slot, Extent, Neighbours);
+}
+
+TOptional<double> FLayoutBuilder::FBranchSliceSeparator::WholeSliceEdge(
+	const FSliceSlot& Slot, const FSliceExtent& Extent, const FSliceNeighbours& Neighbours
+) const
+{
+	FSliceEdge Edge{ Slot.Side() };
+	for (const FSliceMember* Member : Neighbours.Placed)
+	{
+		const FSliceNeighbourBox Box = NeighbourBox(*Member, Extent, Neighbours);
+		if (!IsClearOfSlice(Box, Extent.Bounds.GetValue())) { Edge.Add(WholeSliceEdgeValue(Edge.Side, Box)); }
+	}
+	return Edge.Value;
+}
+
+bool FLayoutBuilder::FBranchSliceSeparator::IsClearOfSlice(const FSliceNeighbourBox& Box, const FRect& Slice) const
+{ return Layout.Settings.bBranchSlicesClearOverlapOnly && IsClearInX(Box, Slice, Cell()); }
+
+TOptional<double> FLayoutBuilder::FBranchSliceSeparator::FittedSliceEdge(
+	const FSliceSlot& Slot, const FSliceExtent& Extent, const FSliceNeighbours& Neighbours
+) const
+{
+	const FRect& Slice = Extent.Bounds.GetValue();
+	const FSliceFitItems Fit = CollectFitItems(Extent);
+	FSliceEdge Edge{ Slot.Side() };
+	for (const FSliceMember* Member : Neighbours.Placed)
+	{
+		const FSliceNeighbourBox Box = NeighbourBox(*Member, Extent, Neighbours);
+		FitAgainstItems(Edge, Box, Slice, Fit.Items);
+		FitAgainstSliceFrames(Edge, *Member, Box.Rect, Slice, Fit.Frames);
+	}
+	FitPlacedWires(Edge, Neighbours, Slice, Fit.Items);
+	return Edge.Value;
+}
+
+FSliceFitItems FLayoutBuilder::FBranchSliceSeparator::CollectFitItems(const FSliceExtent& Extent) const
+{
+	FSliceFitItems Fit;
+	for (int32 MemberIndex = 0; MemberIndex < Members.Num(); ++MemberIndex)
+	{
+		if (IsSliceItem(MemberIndex, Extent)) { Fit.Items.Add(MemberRect(Members[MemberIndex])); }
+	}
+	for (const FSliceFitWire& Wire : FitWires)
+	{
+		if (IsSliceItem(Wire.From, Extent) && IsSliceItem(Wire.To, Extent)) { Fit.Items.Add(WireRect(Wire)); }
+	}
+	for (const int32 Group : Extent.Groups)
+	{
+		const TOptional<FRect> Frame = SliceCommentFrame(Group, Extent);
+		if (Frame.IsSet()) { Fit.Frames.Add({ Group, PadRect(Frame.GetValue(), Comments.Padding) }); }
+	}
+	return Fit;
+}
+
+bool FLayoutBuilder::FBranchSliceSeparator::IsSliceItem(const int32 MemberIndex, const FSliceExtent& Extent) const
+{
+	const bool bOwnsItsColumns = Members[MemberIndex].Join == INDEX_NONE || !Extent.OwnWidth.IsSet();
+	return Extent.InSlice[MemberIndex] && bOwnsItsColumns;
+}
+
+TOptional<FRect> FLayoutBuilder::FBranchSliceSeparator::SliceCommentFrame(const int32 Group, const FSliceExtent& Extent) const
+{
+	TOptional<FRect> Frame;
+	for (int32 MemberIndex = 0; MemberIndex < Members.Num(); ++MemberIndex)
+	{
+		const int32 Node = Members[MemberIndex].Node;
+		if (!Extent.InSlice[MemberIndex] || Node == INDEX_NONE || !Comments.NodeGroups[Node].Contains(Group))
+		{
+			continue;
+		}
+		const FRect Rect = MemberRect(Members[MemberIndex]);
+		Frame = Frame.IsSet() ? UnionRect(Frame.GetValue(), Rect) : Rect;
+	}
+	return Frame;
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::FitAgainstItems(
+	FSliceEdge& Edge, const FSliceNeighbourBox& Other, const FRect& Slice, const TArray<FRect>& Items
+) const
+{
+	for (const FRect& Item : Items)
+	{
+		AddFitEdge(Edge, Other, Item, Slice);
+	}
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::FitAgainstSliceFrames(
+	FSliceEdge& Edge, const FSliceMember& Member, const FRect& Rect, const FRect& Slice, const TArray<TPair<int32, FRect>>& Frames
+) const
+{
+	if (Member.Node == INDEX_NONE) { return; }
+	const FSliceNeighbourBox Other{ Rect, 0.0 };
+	for (const TPair<int32, FRect>& Frame : Frames)
+	{
+		if (!Comments.NodeGroups[Member.Node].Contains(Frame.Key)) { AddFitEdge(Edge, Other, Frame.Value, Slice); }
+	}
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::FitPlacedWires(
+	FSliceEdge& Edge, const FSliceNeighbours& Neighbours, const FRect& Slice, const TArray<FRect>& Items
+) const
+{
+	for (const FSliceFitWire& Wire : FitWires)
+	{
+		if (Neighbours.InPlaced[Wire.From] && Neighbours.InPlaced[Wire.To])
+		{
+			FitAgainstItems(Edge, FSliceNeighbourBox{ WireRect(Wire), 0.0 }, Slice, Items);
+		}
+	}
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::AddFitEdge(
+	FSliceEdge& Edge, const FSliceNeighbourBox& Other, const FRect& Own, const FRect& Slice
+) const
+{
+	if (!IsClearInX(Other, Own, Cell())) { Edge.Add(FitEdgeValue(Edge.Side, Other, Own, Slice)); }
+}
+
+TOptional<double> FLayoutBuilder::FBranchSliceSeparator::SliceDelta(const ESliceSide Side, const FRect& Slice, const double Edge) const
+{
+	const double TargetTop = Side == ESliceSide::Above ? TargetTopAbove(Slice, Edge) : TargetTopBelow(Slice, Edge);
+	const double Delta = TargetTop - Slice.Top;
+	if (!IsWantedMove(Side, Delta)) { return {}; }
+	return Delta;
+}
+
+double FLayoutBuilder::FBranchSliceSeparator::TargetTopAbove(const FRect& Slice, const double Edge) const
+{
+	const double Height = Slice.Bottom - Slice.Top;
+	const double Nearest = FMath::FloorToDouble((Edge - Gap - Height) / Cell()) * Cell();
+	if (MovesTowardSpine()) { return Nearest; }
+	return FMath::Min(Nearest, FMath::FloorToDouble(Slice.Top / Cell()) * Cell());
+}
+
+double FLayoutBuilder::FBranchSliceSeparator::TargetTopBelow(const FRect& Slice, const double Edge) const
+{
+	const double Nearest = SnapUp(Edge + Gap, Cell());
+	if (MovesTowardSpine()) { return Nearest; }
+	return FMath::Max(Nearest, SnapUp(Slice.Top, Cell()));
+}
+
+bool FLayoutBuilder::FBranchSliceSeparator::IsWantedMove(const ESliceSide Side, const double Delta) const
+{
+	if (MovesTowardSpine()) { return !FMath::IsNearlyZero(Delta); }
+	return Side == ESliceSide::Above ? Delta < 0.0 : Delta > 0.0;
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::MoveSlot(const FSliceSlot& Slot, const double Delta)
+{
+	for (const FSliceMember& Member : Members)
+	{
+		if (IsInChildSlice(Member, Slot)) { MoveMember(Member, Delta); }
+	}
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::ClearJoinCollisions()
+{
+	for (const int32 Head : JoinHeadsInRankOrder())
+	{
+		ClearJoinCollision(Head);
+	}
+}
+
+TArray<int32> FLayoutBuilder::FBranchSliceSeparator::JoinHeadsInRankOrder() const
+{
+	TArray<int32> Heads;
+	for (const TPair<int32, int32>& Pair : JoinHeads)
+	{
+		Heads.AddUnique(Pair.Value);
+	}
+	const TArray<FNodeState>& LayoutNodes = Layout.Nodes;
+	Heads.Sort(
+		[&LayoutNodes](const int32 A, const int32 B)
+		{
+			if (LayoutNodes[A].Rank != LayoutNodes[B].Rank) { return LayoutNodes[A].Rank < LayoutNodes[B].Rank; }
+			return StableLess(LayoutNodes[A].Snapshot.Key.Value, LayoutNodes[B].Snapshot.Key.Value);
+		}
+	);
+	return Heads;
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::ClearJoinCollision(const int32 Head)
+{
+	if (!DoesJoinCollide(Head)) { return; }
+	const FNodeState& HeadNode = Layout.Nodes[Head];
+	const double Step = Layout.IsSliceAbove(HeadNode.Component, HeadNode.SliceKey) ? -Cell() : Cell();
+	int32 Steps = 0;
+	do
+	{
+		MoveJoin(Head, Step);
+		++Steps;
+	}
+	while (Steps < MaxSliceJoinSteps && DoesJoinCollide(Head));
+	if (DoesJoinCollide(Head)) { MoveJoin(Head, -Step * static_cast<double>(Steps)); }
+}
+
+bool FLayoutBuilder::FBranchSliceSeparator::DoesJoinCollide(const int32 Head) const
+{
+	for (const FSliceMember& Member : Members)
+	{
+		if (Member.Node == INDEX_NONE || Member.Join != Head) { continue; }
+		if (DoesRectTouchOtherJoin(MemberRect(Member), Head)) { return true; }
+	}
+	return false;
+}
+
+bool FLayoutBuilder::FBranchSliceSeparator::DoesRectTouchOtherJoin(const FRect& Rect, const int32 Head) const
+{
+	for (const FSliceMember& Other : Members)
+	{
+		if (Other.Node == INDEX_NONE || Other.Join == Head) { continue; }
+		if (!AreRectsApart(Rect, MemberRect(Other), Cell())) { return true; }
+	}
+	return false;
+}
+
+void FLayoutBuilder::FBranchSliceSeparator::MoveJoin(const int32 Head, const double Delta)
+{
+	for (const FSliceMember& Member : Members)
+	{
+		if (Member.Join == Head) { MoveMember(Member, Delta); }
+	}
+}
+
+bool FLayoutBuilder::FBranchSliceSeparator::UsesFit() const
+{ return Layout.Settings.BranchSlicePacking != EBranchSlicePacking::WholeSlice; }
+
+bool FLayoutBuilder::FBranchSliceSeparator::MovesTowardSpine() const
+{ return Layout.Settings.bBranchSlicesMoveTowardSpine; }
+
+bool FLayoutBuilder::FBranchSliceSeparator::RespectsComments() const
+{ return Comments.Mode == ESliceCommentMode::Respect; }
+
+double FLayoutBuilder::FBranchSliceSeparator::Cell() const { return Layout.LayoutCell(); }
+
+FSliceComments FLayoutBuilder::CollectSliceComments() const
+{
+	FSliceComments Comments;
+	Comments.Padding = Settings.CommentPadding;
+	const bool bRespectComments = Settings.CommentPadding > 0.0 && !Snapshot.CommentGroups.IsEmpty();
+	if (!bRespectComments) { return Comments; }
+	Comments.Mode = ESliceCommentMode::Respect;
+	Comments.NodeGroups.SetNum(Nodes.Num());
+	for (int32 GroupIndex = 0; GroupIndex < Snapshot.CommentGroups.Num(); ++GroupIndex)
+	{
+		for (const FNodeKey& Key : Snapshot.CommentGroups[GroupIndex].Members)
+		{
+			if (const int32* NodeIndex = NodeByKey.Find(Key)) { Comments.NodeGroups[*NodeIndex].AddUnique(GroupIndex); }
+		}
+	}
+	return Comments;
+}
+
 void FLayoutBuilder::SeparateBranchSlices()
 {
 	if (!UsesBranchSlices()) { return; }
-	const double Gap = LayoutCell() * static_cast<double>(Settings.BranchSliceGapCells);
-	// Comment groups of every node. A comment box is its members' rectangle plus the padding.
-	const bool bCommentAware = Settings.CommentPadding > 0.0 && !Snapshot.CommentGroups.IsEmpty();
-	TArray<TArray<int32>> NodeGroups;
-	if (bCommentAware)
-	{
-		NodeGroups.SetNum(Nodes.Num());
-		for (int32 GroupIndex = 0; GroupIndex < Snapshot.CommentGroups.Num(); ++GroupIndex)
-		{
-			for (const FNodeKey& Key : Snapshot.CommentGroups[GroupIndex].Members)
-			{
-				if (const int32* NodeIndex = NodeByKey.Find(Key)) { NodeGroups[*NodeIndex].AddUnique(GroupIndex); }
-			}
-		}
-	}
-	struct FMember
-	{
-		int32 Node{ INDEX_NONE };
-		int32 Vertex{ INDEX_NONE };
-		TArray<int32> Key;
-		/** Head of the join group this member belongs to, if any. */
-		int32 Join{ INDEX_NONE };
-		/** A wire point on the way out of its arm: it moves with the arm but does not size it. */
-		bool bLeaving{ false };
-	};
+	const FSliceComments Comments = CollectSliceComments();
 	for (const FComponentState& Component : Components)
 	{
-		if (Component.Roots.IsEmpty()) { continue; }
-		const TMap<int32, int32> JoinHeads = Settings.bBranchSlicesClearOverlapOnly ? BuildSliceJoins(Component)
-																					: TMap<int32, int32>{};
-
-		const auto JoinOf = [&JoinHeads](const int32 NodeIndex)
-		{
-			const int32* Head = JoinHeads.Find(NodeIndex);
-			return Head != nullptr ? *Head : INDEX_NONE;
-		};
-		TArray<FMember> Members;
-		for (const int32 NodeIndex : Component.Nodes)
-		{
-			const FNodeState& Node = Nodes[NodeIndex];
-			if (IsExecutionParticipant(Node))
-			{
-				Members.Add(FMember{ NodeIndex, INDEX_NONE, Node.SliceKey, JoinOf(NodeIndex) });
-				continue;
-			}
-			if (!Node.bPlaced) { continue; }
-			const int32 Owner = ResolveSliceOwner(NodeIndex);
-			Members.Add(
-				FMember{ NodeIndex,
-						 INDEX_NONE,
-						 Owner != INDEX_NONE ? Nodes[Owner].SliceKey : TArray<int32>{ 0 },
-						 Owner != INDEX_NONE ? JoinOf(Owner) : INDEX_NONE }
-			);
-		}
-		for (const FExecutionEdgeState& Edge : ExecutionEdges)
-		{
-			if (Nodes[Edge.SourceNode].Component != Nodes[Component.Nodes[0]].Component) { continue; }
-			const TArray<int32>& SourceKey = Nodes[Edge.SourceNode].SliceKey;
-			const TArray<int32>& TargetKey = Nodes[Edge.TargetNode].SliceKey;
-			const bool bLeaving = !SliceKeyHasPrefix(TargetKey, SourceKey);
-			const TArray<int32>& Key = bLeaving ? SourceKey : TargetKey;
-			for (int32 ChainIndex = 1; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
-			{
-				Members.Add(FMember{ INDEX_NONE, Edge.Chain[ChainIndex], Key, JoinOf(Edge.TargetNode), bLeaving });
-			}
-		}
-
-		// Every distinct parent prefix with two or more child slices is a branching level.
-		// Deepest levels go first so outer levels move already-separated inner slices rigidly.
-		TArray<TArray<int32>> Prefixes;
-		for (const FMember& Member : Members)
-		{
-			for (int32 Length = 0; Length < Member.Key.Num(); ++Length)
-			{
-				TArray<int32> Prefix(Member.Key.GetData(), Length);
-				if (!Prefixes.Contains(Prefix)) { Prefixes.Add(MoveTemp(Prefix)); }
-			}
-		}
-		Prefixes.Sort([](const TArray<int32>& A, const TArray<int32>& B)
-					  { return A.Num() != B.Num() ? A.Num() > B.Num() : SliceKeyLess(A, B); });
-
-		const auto MemberRect = [this](const FMember& Member)
-		{
-			if (Member.Node != INDEX_NONE)
-			{
-				const FNodeState& Node = Nodes[Member.Node];
-				return FRect{ Node.Position.X,
-							  Node.Position.Y,
-							  Node.Position.X + Node.Snapshot.Size.X,
-							  Node.Position.Y + Node.Snapshot.Size.Y };
-			}
-			const FVector2D& Position = Vertices[Member.Vertex].Position;
-			return FRect{ Position.X, Position.Y, Position.X, Position.Y };
-		};
-		const auto MoveMember = [this](const FMember& Member, const double Delta)
-		{
-			if (Member.Node == INDEX_NONE)
-			{
-				Vertices[Member.Vertex].Position.Y += Delta;
-				return;
-			}
-			Nodes[Member.Node].Position.Y += Delta;
-			if (Nodes[Member.Node].Vertex != INDEX_NONE) { Vertices[Nodes[Member.Node].Vertex].Position.Y += Delta; }
-		};
-		for (const TArray<int32>& Prefix : Prefixes)
-		{
-			const int32 Depth = Prefix.Num();
-			TArray<int32> ChildIndices;
-			for (const FMember& Member : Members)
-			{
-				if (Member.Key.Num() > Depth && SliceKeyHasPrefix(Member.Key, Prefix))
-				{
-					ChildIndices.AddUnique(Member.Key[Depth]);
-				}
-			}
-			if (ChildIndices.Num() < 2) { continue; }
-			ChildIndices.Sort();
-			// Slot 0 is the spine. Slots 1..Above sit above it in pin order, the rest below it.
-			const int32* AboveCount = AboveSliceCounts.Find(SliceKeyString(Prefix));
-			const int32 Above = AboveCount != nullptr ? *AboveCount : 0;
-			const auto IsAbove = [Above](const int32 Slot) { return Slot >= 1 && Slot <= Above; };
-			TArray<int32> SlotOrder;
-			for (int32 SlotIndex = 1; SlotIndex < ChildIndices.Num(); ++SlotIndex)
-			{
-				if (!IsAbove(ChildIndices[SlotIndex])) { SlotOrder.Add(ChildIndices[SlotIndex]); }
-			}
-			for (int32 SlotIndex = ChildIndices.Num() - 1; SlotIndex >= 1; --SlotIndex)
-			{
-				if (IsAbove(ChildIndices[SlotIndex])) { SlotOrder.Add(ChildIndices[SlotIndex]); }
-			}
-			for (const int32 Child : SlotOrder)
-			{
-				const bool bUp = IsAbove(Child);
-				bool bHasPrevious = false;
-				double PreviousEdge = 0.0;
-				bool bHasSlice = false;
-				double SliceTop = 0.0;
-				double SliceBottom = 0.0;
-				double SliceLeft = 0.0;
-				double SliceRight = 0.0;
-				// Join groups move with the slice but do not widen it: they are cleared separately below.
-				bool bHasOwnWidth = false;
-				double OwnLeft = 0.0;
-				double OwnRight = 0.0;
-				TArray<int32> SliceGroups;
-				for (const FMember& Member : Members)
-				{
-					if (!SliceKeyHasPrefix(Member.Key, Prefix)) { continue; }
-					const int32 Slot = Member.Key.Num() == Depth ? 0 : Member.Key[Depth];
-					if (Slot != Child || Member.Key.Num() <= Depth) { continue; }
-					if (Member.bLeaving)
-					{
-						// A slice moved toward the spine carries its outgoing wires along: they widen it.
-						if (Settings.bBranchSlicesMoveTowardSpine && Member.Join == INDEX_NONE)
-						{
-							const FRect Rect = MemberRect(Member);
-							OwnLeft = bHasOwnWidth ? FMath::Min(OwnLeft, Rect.Left) : Rect.Left;
-							OwnRight = bHasOwnWidth ? FMath::Max(OwnRight, Rect.Right) : Rect.Right;
-							bHasOwnWidth = true;
-						}
-						continue;
-					}
-					if (bCommentAware && Member.Node != INDEX_NONE)
-					{
-						for (const int32 Group : NodeGroups[Member.Node])
-						{
-							SliceGroups.AddUnique(Group);
-						}
-					}
-					const FRect Rect = MemberRect(Member);
-					SliceTop = bHasSlice ? FMath::Min(SliceTop, Rect.Top) : Rect.Top;
-					SliceBottom = bHasSlice ? FMath::Max(SliceBottom, Rect.Bottom) : Rect.Bottom;
-					SliceLeft = bHasSlice ? FMath::Min(SliceLeft, Rect.Left) : Rect.Left;
-					SliceRight = bHasSlice ? FMath::Max(SliceRight, Rect.Right) : Rect.Right;
-					bHasSlice = true;
-					if (Member.Join != INDEX_NONE) { continue; }
-					OwnLeft = bHasOwnWidth ? FMath::Min(OwnLeft, Rect.Left) : Rect.Left;
-					OwnRight = bHasOwnWidth ? FMath::Max(OwnRight, Rect.Right) : Rect.Right;
-					bHasOwnWidth = true;
-				}
-				if (bHasOwnWidth)
-				{
-					SliceLeft = OwnLeft;
-					SliceRight = OwnRight;
-				}
-				TArray<const FMember*> Placed;
-				for (const FMember& Member : Members)
-				{
-					if (!SliceKeyHasPrefix(Member.Key, Prefix)) { continue; }
-					const int32 Slot = Member.Key.Num() == Depth ? 0 : Member.Key[Depth];
-					if ((Slot == Child && Member.Key.Num() > Depth) || Member.bLeaving) { continue; }
-					// Placed already: the spine and the slots between it and this one on the same side.
-					const bool bPlaced = Slot == 0
-									  || (bUp ? IsAbove(Slot) && Slot > Child : !IsAbove(Slot) && Slot < Child);
-					if (bPlaced) { Placed.Add(&Member); }
-				}
-				// Boxes of comments the slice is not in, drawn around their placed members.
-				TMap<int32, FRect> ForeignFrames;
-				if (bCommentAware)
-				{
-					for (const FMember* Member : Placed)
-					{
-						if (Member->Node == INDEX_NONE) { continue; }
-						const FRect Rect = MemberRect(*Member);
-						for (const int32 Group : NodeGroups[Member->Node])
-						{
-							if (SliceGroups.Contains(Group)) { continue; }
-							if (FRect* Frame = ForeignFrames.Find(Group))
-							{
-								*Frame = FRect{ FMath::Min(Frame->Left, Rect.Left),
-												FMath::Min(Frame->Top, Rect.Top),
-												FMath::Max(Frame->Right, Rect.Right),
-												FMath::Max(Frame->Bottom, Rect.Bottom) };
-							}
-							else
-							{
-								ForeignFrames.Add(Group, Rect);
-							}
-						}
-					}
-					const double Padding = Settings.CommentPadding;
-					for (TPair<int32, FRect>& Frame : ForeignFrames)
-					{
-						Frame.Value = FRect{ Frame.Value.Left - Padding,
-											 Frame.Value.Top - Padding,
-											 Frame.Value.Right + Padding,
-											 Frame.Value.Bottom + Padding };
-					}
-				}
-				for (const FMember* Member : Placed)
-				{
-					FRect Rect = MemberRect(*Member);
-					// The slice's own comment box reaches this far past its members.
-					double Reach = 0.0;
-					if (bCommentAware && Member->Node != INDEX_NONE)
-					{
-						const TArray<int32>& Groups = NodeGroups[Member->Node];
-						for (const int32 Group : Groups)
-						{
-							if (const FRect* Frame = ForeignFrames.Find(Group))
-							{
-								Rect = FRect{ FMath::Min(Rect.Left, Frame->Left),
-											  FMath::Min(Rect.Top, Frame->Top),
-											  FMath::Max(Rect.Right, Frame->Right),
-											  FMath::Max(Rect.Bottom, Frame->Bottom) };
-							}
-						}
-						const bool bOutsideSliceComment =
-							SliceGroups.ContainsByPredicate([&Groups](const int32 Group)
-															{ return !Groups.Contains(Group); });
-						if (bOutsideSliceComment) { Reach = Settings.CommentPadding; }
-					}
-					if (Settings.bBranchSlicesClearOverlapOnly && bHasSlice
-						&& (Rect.Right + LayoutCell() <= SliceLeft - Reach || SliceRight + Reach + LayoutCell() <= Rect.Left))
-					{
-						continue;
-					}
-					const double Edge = bUp ? Rect.Top - Reach : Rect.Bottom + Reach;
-					PreviousEdge = !bHasPrevious ? Edge
-								 : bUp           ? FMath::Min(PreviousEdge, Edge)
-												 : FMath::Max(PreviousEdge, Edge);
-					bHasPrevious = true;
-				}
-				if (!bHasPrevious || !bHasSlice) { continue; }
-				double Delta = 0.0;
-				if (bUp)
-				{
-					const double Height = SliceBottom - SliceTop;
-					const double Nearest = FMath::FloorToDouble((PreviousEdge - Gap - Height) / LayoutCell())
-										 * LayoutCell();
-					const double TargetTop =
-						Settings.bBranchSlicesMoveTowardSpine
-							? Nearest
-							: FMath::Min(Nearest, FMath::FloorToDouble(SliceTop / LayoutCell()) * LayoutCell());
-					Delta = TargetTop - SliceTop;
-
-					if (Settings.bBranchSlicesMoveTowardSpine ? FMath::IsNearlyZero(Delta) : Delta >= 0.0) { continue; }
-				}
-				else
-				{
-					const double Nearest = SnapUp(PreviousEdge + Gap, LayoutCell());
-					const double TargetTop = Settings.bBranchSlicesMoveTowardSpine
-											   ? Nearest
-											   : FMath::Max(Nearest, SnapUp(SliceTop, LayoutCell()));
-					Delta = TargetTop - SliceTop;
-					if (Settings.bBranchSlicesMoveTowardSpine ? FMath::IsNearlyZero(Delta) : Delta <= 0.0) { continue; }
-				}
-
-				for (const FMember& Member : Members)
-				{
-					if (Member.Key.Num() <= Depth || Member.Key[Depth] != Child || !SliceKeyHasPrefix(Member.Key, Prefix))
-					{
-						continue;
-					}
-					MoveMember(Member, Delta);
-				}
-			}
-		}
-		if (JoinHeads.IsEmpty()) { continue; }
-
-		// Each join group steps away from the spine, one cell at a time, until every node in it is a
-		// cell clear of every other node on some axis. A group that cannot clear stays where it was.
-		TArray<int32> Groups;
-		for (const TPair<int32, int32>& Pair : JoinHeads)
-		{
-			Groups.AddUnique(Pair.Value);
-		}
-		Groups.Sort(
-			[this](const int32 A, const int32 B)
-			{
-				if (Nodes[A].Rank != Nodes[B].Rank) { return Nodes[A].Rank < Nodes[B].Rank; }
-				return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value);
-			}
-		);
-		constexpr int32 MaxJoinSteps = 32;
-		for (const int32 Head : Groups)
-		{
-			const auto Collides = [&]()
-			{
-				for (const FMember& Member : Members)
-				{
-					if (Member.Node == INDEX_NONE || Member.Join != Head) { continue; }
-					const FRect Rect = MemberRect(Member);
-					for (const FMember& Other : Members)
-					{
-						if (Other.Node == INDEX_NONE || Other.Join == Head) { continue; }
-						const FRect OtherRect = MemberRect(Other);
-						const bool bApartX = Rect.Right + LayoutCell() <= OtherRect.Left
-										  || OtherRect.Right + LayoutCell() <= Rect.Left;
-						const bool bApartY = Rect.Bottom + LayoutCell() <= OtherRect.Top
-										  || OtherRect.Bottom + LayoutCell() <= Rect.Top;
-						if (!bApartX && !bApartY) { return true; }
-					}
-				}
-				return false;
-			};
-			if (!Collides()) { continue; }
-			const double Step = IsSliceAbove(Nodes[Head].SliceKey) ? -LayoutCell() : LayoutCell();
-			int32 Steps = 0;
-			do
-			{
-				for (const FMember& Member : Members)
-				{
-					if (Member.Join == Head) { MoveMember(Member, Step); }
-				}
-				++Steps;
-			}
-			while (Steps < MaxJoinSteps && Collides());
-			if (Collides())
-			{
-				for (const FMember& Member : Members)
-				{
-					if (Member.Join == Head) { MoveMember(Member, -Step * static_cast<double>(Steps)); }
-				}
-			}
-		}
+		if (!HasExecutionParticipant(Component)) { continue; }
+		FBranchSliceSeparator Separator(*this, Comments, Component);
+		Separator.SeparateSlices();
+		Separator.ClearJoinCollisions();
 	}
 }
 
 TMap<int32, int32> FLayoutBuilder::BuildSliceJoins(const FComponentState& Component) const
 {
-	// A join sits in an arm but is also reached from outside that arm and its ancestors. It heads a
-	// group of the nodes that follow it inside its own slice.
 	TArray<int32> Heads;
 	for (const int32 NodeIndex : Component.Nodes)
 	{
@@ -4360,13 +7592,12 @@ TMap<int32, int32> FLayoutBuilder::BuildSliceJoins(const FComponentState& Compon
 	return JoinHeads;
 }
 
-int32 FLayoutBuilder::OuterSliceSide(const TArray<int32>& Key, const int32 FromDepth) const
+int32 FLayoutBuilder::OuterSliceSide(const int32 Component, const TArray<int32>& Key, const int32 FromDepth) const
 {
-	// The outermost arm at or below FromDepth decides: +1 above its spine, -1 below, 0 on the spine.
 	for (int32 Depth = FMath::Max(1, FromDepth); Depth < Key.Num(); ++Depth)
 	{
 		if (Key[Depth] == 0) { continue; }
-		const int32* AboveCount = AboveSliceCounts.Find(SliceKeyString(TArray<int32>(Key.GetData(), Depth)));
+		const int32* AboveCount = AboveSliceCounts.Find(SliceKeyString(Component, TArray<int32>(Key.GetData(), Depth)));
 		return AboveCount != nullptr && Key[Depth] <= *AboveCount ? 1 : -1;
 	}
 	return 0;
@@ -4375,136 +7606,138 @@ int32 FLayoutBuilder::OuterSliceSide(const TArray<int32>& Key, const int32 FromD
 void FLayoutBuilder::BuildJoinLaneConstraints()
 {
 	if (!UsesBranchSlices() || !Settings.bJoinLanesTowardSpine) { return; }
-	// A join's lane is the join and the wire points that reach it from outside its arm. In each
-	// column it runs on the spine side of every arm node on the same side under the branching level
-	// the join spans, so the arms can share one row and the lane passes between them and the spine.
-	struct FLanePoint
-	{
-		int32 Vertex{ INDEX_NONE };
-		TArray<int32> Scope;
-		int32 Side{ 0 };
-	};
 	for (const FComponentState& Component : Components)
 	{
-		if (Component.Roots.IsEmpty()) { continue; }
-		const TMap<int32, int32> Joins = BuildSliceJoins(Component);
-		TArray<int32> Heads;
-		for (const TPair<int32, int32>& Pair : Joins)
-		{
-			if (Pair.Key == Pair.Value) { Heads.Add(Pair.Key); }
-		}
-		Heads.Sort([this](const int32 A, const int32 B)
-				   { return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value); });
-		TArray<FLanePoint> Points;
-		TSet<int32> PointVertices;
-		for (const int32 Head : Heads)
-		{
-			const FNodeState& Join = Nodes[Head];
-			const TArray<int32>& JoinKey = Join.SliceKey;
-			int32 JoinScope = JoinKey.Num();
-			TArray<TPair<int32, int32>> WirePoints;
-			for (const int32 EdgeIndex : Join.ExecutionIn)
-			{
-				const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
-				const FNodeState& Source = Nodes[Edge.SourceNode];
-				if (Source.Component != Join.Component || Source.Rank >= Join.Rank) { continue; }
-				if (!EntersArmFromOutside(JoinKey, Source.SliceKey)) { continue; }
-				int32 Shared = 0;
-				while (Shared < JoinKey.Num() && Shared < Source.SliceKey.Num()
-					   && JoinKey[Shared] == Source.SliceKey[Shared])
-				{
-					++Shared;
-				}
-				JoinScope = FMath::Min(JoinScope, Shared);
-				for (int32 ChainIndex = 1; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
-				{
-					WirePoints.Add(TPair<int32, int32>(Edge.Chain[ChainIndex], Shared));
-				}
-			}
-			const int32 Side = OuterSliceSide(JoinKey, JoinScope);
-			if (Side == 0) { continue; }
-			JoinLaneHeads.Add(Head);
-			Points.Add(FLanePoint{ Join.Vertex, TArray<int32>(JoinKey.GetData(), JoinScope), Side });
-			PointVertices.Add(Join.Vertex);
-			for (const TPair<int32, int32>& Wire : WirePoints)
-			{
-				Points.Add(FLanePoint{ Wire.Key, TArray<int32>(JoinKey.GetData(), Wire.Value), Side });
-				PointVertices.Add(Wire.Key);
-			}
-		}
+		if (!HasExecutionParticipant(Component)) { continue; }
+		const FJoinLanePoints Lanes = CollectJoinLanePoints(Component);
+		JoinLaneHeads.Append(Lanes.Heads);
+		AppendAcyclicJoinLanes(Component, JoinLaneConstraintsByRank(Component, Lanes));
+	}
+}
 
-		TMap<int32, TArray<FOrderConstraint>> ByRank;
-		for (const FLanePoint& Point : Points)
+TArray<int32> FLayoutBuilder::SortedSliceJoinHeads(const FComponentState& Component) const
+{
+	TArray<int32> Heads;
+	for (const TPair<int32, int32>& Pair : BuildSliceJoins(Component))
+	{
+		if (Pair.Key == Pair.Value) { Heads.Add(Pair.Key); }
+	}
+	Heads.Sort([this](const int32 A, const int32 B)
+			   { return StableLess(Nodes[A].Snapshot.Key.Value, Nodes[B].Snapshot.Key.Value); });
+	return Heads;
+}
+
+FJoinEntryWires FLayoutBuilder::JoinEntryWires(const FNodeState& Join) const
+{
+	FJoinEntryWires Entry;
+	Entry.Scope = Join.SliceKey.Num();
+	for (const int32 EdgeIndex : Join.ExecutionIn)
+	{
+		const FExecutionEdgeState& Edge = ExecutionEdges[EdgeIndex];
+		const FNodeState& Source = Nodes[Edge.SourceNode];
+		if (Source.Component != Join.Component || Source.Rank >= Join.Rank) { continue; }
+		if (!EntersArmFromOutside(Join.SliceKey, Source.SliceKey)) { continue; }
+		const int32 Shared = SharedPrefixLength(Join.SliceKey, Source.SliceKey);
+		Entry.Scope = FMath::Min(Entry.Scope, Shared);
+		for (int32 ChainIndex = 1; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
 		{
-			const int32 Rank = Vertices[Point.Vertex].Rank;
-			for (const int32 Other : Component.Layers[Rank])
+			Entry.WirePoints.Add(TPair<int32, int32>(Edge.Chain[ChainIndex], Shared));
+		}
+	}
+	return Entry;
+}
+
+FJoinLanePoints FLayoutBuilder::CollectJoinLanePoints(const FComponentState& Component) const
+{
+	FJoinLanePoints Lanes;
+	for (const int32 Head : SortedSliceJoinHeads(Component))
+	{
+		const FNodeState& Join = Nodes[Head];
+		const FJoinEntryWires Entry = JoinEntryWires(Join);
+		const int32 Side = OuterSliceSide(Join.Component, Join.SliceKey, Entry.Scope);
+		if (Side == 0) { continue; }
+		Lanes.Heads.Add(Head);
+		Lanes.Add(FJoinLanePoint{ Join.Vertex, TArray<int32>(Join.SliceKey.GetData(), Entry.Scope), Side });
+		for (const TPair<int32, int32>& Wire : Entry.WirePoints)
+		{
+			Lanes.Add(FJoinLanePoint{ Wire.Key, TArray<int32>(Join.SliceKey.GetData(), Wire.Value), Side });
+		}
+	}
+	return Lanes;
+}
+
+TMap<int32, TArray<FOrderConstraint>> FLayoutBuilder::JoinLaneConstraintsByRank(
+	const FComponentState& Component, const FJoinLanePoints& Lanes
+) const
+{
+	TMap<int32, TArray<FOrderConstraint>> ByRank;
+	for (const FJoinLanePoint& Point : Lanes.Points)
+	{
+		const int32 Rank = Vertices[Point.Vertex].Rank;
+		for (const int32 Other : Component.Layers[Rank])
+		{
+			if (TOptional<FOrderConstraint> Constraint = JoinLaneConstraint(Point, Other, Lanes.PointVertices))
 			{
-				if (PointVertices.Contains(Other) || Vertices[Other].bVirtual) { continue; }
-				const TArray<int32>& OtherKey = Nodes[Vertices[Other].Node].SliceKey;
-				if (!SliceKeyHasPrefix(OtherKey, Point.Scope)) { continue; }
-				const int32 OtherSide = OuterSliceSide(OtherKey, Point.Scope.Num());
-				if (OtherSide == -Point.Side) { continue; }
-				// Same-side arm nodes stay outside the lane; spine nodes stay on its far side.
-				const bool bOtherFirst = (OtherSide == Point.Side) == (Point.Side > 0);
-				const FString& Subject = Vertices[Point.Vertex].StableKey;
-				ByRank.FindOrAdd(Rank).Add(
-					bOtherFirst ? FOrderConstraint{ Other, Point.Vertex, Subject }
-								: FOrderConstraint{ Point.Vertex, Other, Subject }
-				);
+				ByRank.FindOrAdd(Rank).Add(MoveTemp(*Constraint));
 			}
 		}
-		// A column whose lane order would contradict its branch order keeps the branch order only.
-		for (int32 Rank = 0; Rank < Component.Layers.Num(); ++Rank)
+	}
+	return ByRank;
+}
+
+TOptional<FOrderConstraint> FLayoutBuilder::JoinLaneConstraint(
+	const FJoinLanePoint& Point, const int32 Other, const TSet<int32>& PointVertices
+) const
+{
+	if (PointVertices.Contains(Other) || Vertices[Other].bVirtual) { return {}; }
+	const FNodeState& OtherNode = Nodes[Vertices[Other].Node];
+	if (!SliceKeyHasPrefix(OtherNode.SliceKey, Point.Scope)) { return {}; }
+	const int32 OtherSide = OuterSliceSide(OtherNode.Component, OtherNode.SliceKey, Point.Scope.Num());
+	if (OtherSide == -Point.Side) { return {}; }
+	const FString& Subject = Vertices[Point.Vertex].StableKey;
+	if (IsOtherFirstOnLane(OtherSide, Point.Side)) { return FOrderConstraint{ Other, Point.Vertex, Subject }; }
+	return FOrderConstraint{ Point.Vertex, Other, Subject };
+}
+
+FSparseOrderGraph FLayoutBuilder::LayerOrderGraph(const TArray<int32>& Layer, const TArray<FOrderConstraint>& Lane) const
+{
+	FSparseOrderGraph Graph;
+	for (const int32 VertexIndex : Layer)
+	{
+		Graph.InDegree.Add(VertexIndex, 0);
+	}
+	for (const TArray<FOrderConstraint>* Set : { &BranchConstraints, &Lane })
+	{
+		for (const FOrderConstraint& Constraint : *Set)
 		{
-			const TArray<FOrderConstraint>* Lane = ByRank.Find(Rank);
-			if (Lane == nullptr) { continue; }
-			const TArray<int32>& Layer = Component.Layers[Rank];
-			TMap<int32, int32> InDegree;
-			TMap<int32, TArray<int32>> Out;
-			for (const int32 VertexIndex : Layer)
-			{
-				InDegree.Add(VertexIndex, 0);
-			}
-			const TArray<FOrderConstraint>* Branch = &BranchConstraints;
-			for (const TArray<FOrderConstraint>* Set : { Branch, Lane })
-			{
-				for (const FOrderConstraint& Constraint : *Set)
-				{
-					if (!InDegree.Contains(Constraint.Before) || !InDegree.Contains(Constraint.After)) { continue; }
-					Out.FindOrAdd(Constraint.Before).Add(Constraint.After);
-					++InDegree.FindChecked(Constraint.After);
-				}
-			}
-			TArray<int32> Ready;
-			for (const int32 VertexIndex : Layer)
-			{
-				if (InDegree.FindChecked(VertexIndex) == 0) { Ready.Add(VertexIndex); }
-			}
-			int32 Visited = 0;
-			while (!Ready.IsEmpty())
-			{
-				const int32 VertexIndex = Ready.Pop();
-				++Visited;
-				if (const TArray<int32>* Targets = Out.Find(VertexIndex))
-				{
-					for (const int32 Target : *Targets)
-					{
-						if (--InDegree.FindChecked(Target) == 0) { Ready.Add(Target); }
-					}
-				}
-			}
-			if (Visited == Layer.Num()) { JoinLaneConstraints.Append(*Lane); }
+			if (!Graph.InDegree.Contains(Constraint.Before) || !Graph.InDegree.Contains(Constraint.After)) { continue; }
+			Graph.Out.FindOrAdd(Constraint.Before).Add(Constraint.After);
+			++Graph.InDegree.FindChecked(Constraint.After);
+		}
+	}
+	return Graph;
+}
+
+void FLayoutBuilder::AppendAcyclicJoinLanes(const FComponentState& Component, const TMap<int32, TArray<FOrderConstraint>>& LanesByRank)
+{
+	for (int32 Rank = 0; Rank < Component.Layers.Num(); ++Rank)
+	{
+		const TArray<FOrderConstraint>* Lane = LanesByRank.Find(Rank);
+		if (Lane == nullptr) { continue; }
+		const TArray<int32>& Layer = Component.Layers[Rank];
+		if (CountTopologicallyVisited(Layer, LayerOrderGraph(Layer, *Lane)) == Layer.Num())
+		{
+			JoinLaneConstraints.Append(*Lane);
 		}
 	}
 }
 
-bool FLayoutBuilder::IsSliceAbove(const TArray<int32>& Key) const
+bool FLayoutBuilder::IsSliceAbove(const int32 Component, const TArray<int32>& Key) const
 {
-	// The deepest branching level decides: slots 1..Above sit above that level's spine.
 	for (int32 Depth = Key.Num() - 1; Depth >= 1; --Depth)
 	{
 		if (Key[Depth] == 0) { continue; }
-		const int32* AboveCount = AboveSliceCounts.Find(SliceKeyString(TArray<int32>(Key.GetData(), Depth)));
+		const int32* AboveCount = AboveSliceCounts.Find(SliceKeyString(Component, TArray<int32>(Key.GetData(), Depth)));
 		return AboveCount != nullptr && Key[Depth] <= *AboveCount;
 	}
 	return false;
@@ -4514,9 +7747,6 @@ void FLayoutBuilder::PlaceDataNodesAndSlices()
 {
 	PlacePureDataNodes();
 	if (!UsesBranchSlices()) { return; }
-	// Slices move providers with their consumers, but a stack displaced by a neighbouring lane
-	// keeps that displacement. Re-place every provider against the separated slices, then
-	// separate once more for any stack that grew.
 	SeparateBranchSlices();
 	for (FNodeState& Node : Nodes)
 	{
@@ -4586,7 +7816,6 @@ FRect FLayoutBuilder::CalculateComponentBounds(const FComponentState& Component)
 
 void FLayoutBuilder::OffsetComponent(FComponentState& Component, const FVector2D& Offset)
 {
-	Component.PackedOffset = Offset;
 	for (const int32 NodeIndex : Component.Nodes)
 	{
 		Nodes[NodeIndex].Position += Offset;
@@ -4599,433 +7828,450 @@ void FLayoutBuilder::OffsetComponent(FComponentState& Component, const FVector2D
 
 void FLayoutBuilder::TuckCommentDataIslands()
 {
-	// A data-only island whose nodes all belong to one comment is drawn beside that comment's members
-	// in its leading subsection, where the comment can enclose it without enclosing anything else.
-	// Without such a place it keeps its own slice and the adapter reports any capture.
 	if (IsPreserveMode() || Snapshot.CommentGroups.IsEmpty()) { return; }
-	const double Cell = LayoutCell();
-	const auto NodeRect = [this](const int32 NodeIndex)
-	{
-		const FNodeState& Node = Nodes[NodeIndex];
-		return FRect{ Node.Position.X,
-					  Node.Position.Y,
-					  Node.Position.X + Node.Snapshot.Size.X,
-					  Node.Position.Y + Node.Snapshot.Size.Y };
-	};
-	const auto Unite = [](const FRect& A, const FRect& B)
-	{
-		return FRect{ FMath::Min(A.Left, B.Left),
-					  FMath::Min(A.Top, B.Top),
-					  FMath::Max(A.Right, B.Right),
-					  FMath::Max(A.Bottom, B.Bottom) };
-	};
-	const auto Inflate = [](const FRect& Rect, const double Amount)
-	{ return FRect{ Rect.Left - Amount, Rect.Top - Amount, Rect.Right + Amount, Rect.Bottom + Amount }; };
-
 	for (const FCommentGroupSnapshot& Group : Snapshot.CommentGroups)
 	{
-		TSet<int32> Members;
-		for (const FNodeKey& Key : Group.Members)
-		{
-			if (const int32* NodeIndex = NodeByKey.Find(Key)) { Members.Add(*NodeIndex); }
-		}
-		int32 Leader = INDEX_NONE;
-		TArray<int32> Islands;
-		for (const int32 NodeIndex : Members)
-		{
-			const int32 ComponentIndex = Nodes[NodeIndex].Component;
-			if (!Components.IsValidIndex(ComponentIndex)) { continue; }
-			if (IsExecutionParticipant(Nodes[NodeIndex]))
-			{
-				Leader = Leader == INDEX_NONE ? ComponentIndex : FMath::Min(Leader, ComponentIndex);
-			}
-			else
-			{
-				Islands.AddUnique(ComponentIndex);
-			}
-		}
-		if (Leader == INDEX_NONE) { continue; }
-		Islands.Sort();
-		for (const int32 IslandIndex : Islands)
-		{
-			if (IslandIndex == Leader) { continue; }
-			FComponentState& Island = Components[IslandIndex];
-			const bool bOnlyCommentData =
-				!Island.Nodes.IsEmpty() && Island.Vertices.IsEmpty()
-				&& !Island.Nodes.ContainsByPredicate(
-					[this, &Members](const int32 NodeIndex)
-					{ return !Members.Contains(NodeIndex) || IsExecutionParticipant(Nodes[NodeIndex]); }
-				);
-			const bool bLinkedOutside = DataEdges.ContainsByPredicate(
-				[this, IslandIndex](const FDataEdgeState& Edge)
-				{
-					return (Nodes[Edge.SourceNode].Component == IslandIndex)
-						!= (Nodes[Edge.TargetNode].Component == IslandIndex);
-				}
-			);
-			if (!bOnlyCommentData || bLinkedOutside) { continue; }
+		TuckGroupIslands(Group);
+	}
+}
 
-			FComponentState& Host = Components[Leader];
-			TOptional<FRect> MemberBounds;
-			for (const int32 NodeIndex : Host.Nodes)
-			{
-				if (!Members.Contains(NodeIndex)) { continue; }
-				MemberBounds = MemberBounds.IsSet() ? Unite(*MemberBounds, NodeRect(NodeIndex)) : NodeRect(NodeIndex);
-			}
-			if (!MemberBounds.IsSet()) { continue; }
-			const FRect IslandBounds = CalculateComponentBounds(Island);
-			const double Height = IslandBounds.Bottom - IslandBounds.Top;
-			const FVector2D Candidates[] = {
-				{ SnapUp(MemberBounds->Left,         Cell), SnapUp(MemberBounds->Bottom + Cell,         Cell) },
-				{ SnapUp(MemberBounds->Right + Cell, Cell), SnapUp(MemberBounds->Top,                   Cell) },
-				{ SnapUp(MemberBounds->Left,         Cell), SnapDown(MemberBounds->Top - Cell - Height, Cell) },
-			};
-			for (const FVector2D& Candidate : Candidates)
-			{
-				const FVector2D Delta = Candidate - FVector2D{ IslandBounds.Left, IslandBounds.Top };
-				const FRect Placed{ IslandBounds.Left + Delta.X,
-									IslandBounds.Top + Delta.Y,
-									IslandBounds.Right + Delta.X,
-									IslandBounds.Bottom + Delta.Y };
-				const FRect Enclosure = Inflate(Unite(*MemberBounds, Placed), Cell);
-				const FRect Clearance = Inflate(Placed, Cell);
-				const bool bBlocked = Host.Nodes.ContainsByPredicate(
-					[&](const int32 NodeIndex)
-					{ return RectsOverlap(NodeRect(NodeIndex), Members.Contains(NodeIndex) ? Clearance : Enclosure); }
-				);
-				if (bBlocked) { continue; }
-				for (const int32 NodeIndex : Island.Nodes)
-				{
-					Nodes[NodeIndex].Position += Delta;
-					Nodes[NodeIndex].Component = Leader;
-				}
-				Host.Nodes.Append(Island.Nodes);
-				Island.Nodes.Reset();
-				MemberBounds = Unite(*MemberBounds, Placed);
-				break;
-			}
+void FLayoutBuilder::TuckGroupIslands(const FCommentGroupSnapshot& Group)
+{
+	const TSet<int32> Members = CommentMemberNodes(Group);
+	const FCommentIslands Found = CommentIslandsOf(Members);
+	if (Found.Leader == INDEX_NONE) { return; }
+	for (const int32 IslandIndex : Found.Islands)
+	{
+		if (IslandIndex == Found.Leader || !IsTuckableIsland(IslandIndex, Members)) { continue; }
+		TuckIsland(IslandIndex, Found.Leader, Members);
+	}
+}
+
+TSet<int32> FLayoutBuilder::CommentMemberNodes(const FCommentGroupSnapshot& Group) const
+{
+	TSet<int32> Members;
+	for (const FNodeKey& Key : Group.Members)
+	{
+		if (const int32* NodeIndex = NodeByKey.Find(Key)) { Members.Add(*NodeIndex); }
+	}
+	return Members;
+}
+
+FCommentIslands FLayoutBuilder::CommentIslandsOf(const TSet<int32>& Members) const
+{
+	FCommentIslands Found;
+	for (const int32 NodeIndex : Members)
+	{
+		const int32 ComponentIndex = Nodes[NodeIndex].Component;
+		if (!Components.IsValidIndex(ComponentIndex)) { continue; }
+		if (IsExecutionParticipant(Nodes[NodeIndex]))
+		{
+			Found.Leader = Found.Leader == INDEX_NONE ? ComponentIndex : FMath::Min(Found.Leader, ComponentIndex);
+		}
+		else
+		{
+			Found.Islands.AddUnique(ComponentIndex);
 		}
 	}
+	Found.Islands.Sort();
+	return Found;
+}
+
+bool FLayoutBuilder::IsTuckableIsland(const int32 IslandIndex, const TSet<int32>& Members) const
+{
+	const FComponentState& Island = Components[IslandIndex];
+	if (Island.Nodes.IsEmpty() || !Island.Vertices.IsEmpty()) { return false; }
+	const bool bHasNodeOutsideComment = Island.Nodes.ContainsByPredicate(
+		[this, &Members](const int32 NodeIndex)
+		{ return !Members.Contains(NodeIndex) || IsExecutionParticipant(Nodes[NodeIndex]); }
+	);
+	return !bHasNodeOutsideComment && !IsLinkedOutsideComponent(IslandIndex);
+}
+
+bool FLayoutBuilder::IsLinkedOutsideComponent(const int32 ComponentIndex) const
+{
+	return DataEdges.ContainsByPredicate(
+		[this, ComponentIndex](const FDataEdgeState& Edge)
+		{
+			return (Nodes[Edge.SourceNode].Component == ComponentIndex)
+				!= (Nodes[Edge.TargetNode].Component == ComponentIndex);
+		}
+	);
+}
+
+void FLayoutBuilder::TuckIsland(const int32 IslandIndex, const int32 Leader, const TSet<int32>& Members)
+{
+	const FComponentState& Host = Components[Leader];
+	const TOptional<FRect> MemberBounds = HostMemberBounds(Host, Members);
+	if (!MemberBounds.IsSet()) { return; }
+	const TOptional<FVector2D> Delta = FirstFreeTuckDelta(Components[IslandIndex], Host, *MemberBounds, Members);
+	if (Delta.IsSet()) { MergeIslandInto(IslandIndex, Leader, *Delta); }
+}
+
+FRect FLayoutBuilder::PlacedNodeRect(const int32 NodeIndex) const
+{
+	const FNodeState& Node = Nodes[NodeIndex];
+	return FRect{
+		Node.Position.X, Node.Position.Y, Node.Position.X + Node.Snapshot.Size.X, Node.Position.Y + Node.Snapshot.Size.Y
+	};
+}
+
+TOptional<FRect> FLayoutBuilder::HostMemberBounds(const FComponentState& Host, const TSet<int32>& Members) const
+{
+	TOptional<FRect> Bounds;
+	for (const int32 NodeIndex : Host.Nodes)
+	{
+		if (!Members.Contains(NodeIndex)) { continue; }
+		Bounds = Bounds.IsSet() ? UnionRect(*Bounds, PlacedNodeRect(NodeIndex)) : PlacedNodeRect(NodeIndex);
+	}
+	return Bounds;
+}
+
+TOptional<FVector2D> FLayoutBuilder::FirstFreeTuckDelta(
+	const FComponentState& Island, const FComponentState& Host, const FRect& MemberBounds, const TSet<int32>& Members
+) const
+{
+	const double Cell = LayoutCell();
+	const FRect IslandBounds = CalculateComponentBounds(Island);
+	const double Height = IslandBounds.Bottom - IslandBounds.Top;
+	const FVector2D Candidates[] = {
+		{ SnapUp(MemberBounds.Left,         Cell), SnapUp(MemberBounds.Bottom + Cell,         Cell) },
+		{ SnapUp(MemberBounds.Right + Cell, Cell), SnapUp(MemberBounds.Top,                   Cell) },
+		{ SnapUp(MemberBounds.Left,         Cell), SnapDown(MemberBounds.Top - Cell - Height, Cell) },
+	};
+	for (const FVector2D& Candidate : Candidates)
+	{
+		const FVector2D Delta = Candidate - FVector2D{ IslandBounds.Left, IslandBounds.Top };
+		const FRect Placed{ IslandBounds.Left + Delta.X,
+							IslandBounds.Top + Delta.Y,
+							IslandBounds.Right + Delta.X,
+							IslandBounds.Bottom + Delta.Y };
+		if (!IsTuckBlocked(Host, Members, MemberBounds, Placed)) { return Delta; }
+	}
+	return {};
+}
+
+bool FLayoutBuilder::IsTuckBlocked(
+	const FComponentState& Host, const TSet<int32>& Members, const FRect& MemberBounds, const FRect& Placed
+) const
+{
+	const FRect Enclosure = PadRect(UnionRect(MemberBounds, Placed), LayoutCell());
+	const FRect Clearance = PadRect(Placed, LayoutCell());
+	return Host.Nodes.ContainsByPredicate(
+		[&](const int32 NodeIndex)
+		{ return RectsOverlap(PlacedNodeRect(NodeIndex), Members.Contains(NodeIndex) ? Clearance : Enclosure); }
+	);
+}
+
+void FLayoutBuilder::MergeIslandInto(const int32 IslandIndex, const int32 Leader, const FVector2D& Delta)
+{
+	FComponentState& Island = Components[IslandIndex];
+	for (const int32 NodeIndex : Island.Nodes)
+	{
+		Nodes[NodeIndex].Position += Delta;
+		Nodes[NodeIndex].Component = Leader;
+	}
+	Components[Leader].Nodes.Append(Island.Nodes);
+	Island.Nodes.Reset();
 }
 
 void FLayoutBuilder::PackComponents()
 {
 	if (IsPreserveMode())
 	{
-		const double BandGap = SnapUp(FMath::Max(Settings.ComponentSpacing.Y, LayoutCell()), LayoutCell());
-		double PreviousBandBottom = 0.0;
-		bool bHasPreviousBand = false;
-		for (FComponentState& Component : Components)
-		{
-			const FRect Bounds = CalculateComponentBounds(Component);
-			FVector2D Offset{ FVector2D::ZeroVector };
-			if (Component.bHasAuthoredAnchor && Component.AnchorNode != INDEX_NONE)
-			{
-				const FVector2D PlannedAnchor = Nodes[Component.AnchorNode].Position;
-				const FVector2D SnappedAnchor{
-					SnapNearest(Component.AuthoredAnchor.X, LayoutCell()),
-					SnapNearest(Component.AuthoredAnchor.Y, LayoutCell()),
-				};
-				Offset = SnappedAnchor - PlannedAnchor;
-			}
-			else
-			{
-				Offset.X = SnapNearest(Bounds.Left, LayoutCell()) - Bounds.Left;
-				Offset.Y = bHasPreviousBand ? PreviousBandBottom + BandGap - Bounds.Top : -Bounds.Top;
-			}
-			const double ShiftedTop = Bounds.Top + Offset.Y;
-			if (bHasPreviousBand && ShiftedTop < PreviousBandBottom + BandGap)
-			{
-				Offset.Y += SnapUp(PreviousBandBottom + BandGap - ShiftedTop, LayoutCell());
-			}
-			OffsetComponent(Component, Offset);
-			PreviousBandBottom = Bounds.Bottom + Offset.Y;
-			bHasPreviousBand = true;
-		}
+		PackAuthoredComponents();
 		return;
 	}
-
-	// Canonical reflow uses one document-wide root column and only advances downward.
-	// The first subsection root is local (0, 0); every later root is snapped to the
-	// subsection-gutter cadence after the complete previous bounds.
-	const double BandGap = SnapUp(FMath::Max(Settings.ComponentSpacing.Y, LayoutCell()), LayoutCell());
-	double PreviousBandBottom = 0.0;
-	bool bHasPreviousBand = false;
 	if (Settings.bAlignSubsectionBoundsToCell)
 	{
-		// Each complete subsection, providers included, starts on the document's left edge and on
-		// a whole cell at least one gutter below the previous slice; the first starts at (0, 0).
-		const auto IsUnwired = [this](const FComponentState& Component)
-		{
-			for (const int32 NodeIndex : Component.Nodes)
-			{
-				const FNodeState& Node = Nodes[NodeIndex];
-				if (!Node.ExecutionIn.IsEmpty() || !Node.ExecutionOut.IsEmpty() || !Node.DataIn.IsEmpty()
-					|| !Node.DataOut.IsEmpty())
-				{
-					return false;
-				}
-			}
-			return !Component.Nodes.IsEmpty();
-		};
-		const bool bShareRow = UsesDocumentRule(Settings.bUnwiredNodesShareRow);
-		const double RowGap = SnapUp(LayoutCell() + 2.0 * Settings.CommentPadding, LayoutCell());
-		double DocumentRight = 0.0;
-		double RowTop = 0.0;
-		double RowRight = 0.0;
-		bool bRowOpen = false;
-		for (FComponentState& Component : Components)
-		{
-			if (Component.Nodes.IsEmpty() && Component.Vertices.IsEmpty()) { continue; }
-			const FRect Bounds = CalculateComponentBounds(Component);
-			const bool bUnwired = bShareRow && IsUnwired(Component);
-			const double Width = Bounds.Right - Bounds.Left;
-			if (bUnwired && bRowOpen && RowRight + RowGap + Width <= FMath::Max(DocumentRight, 8.0 * LayoutCell()))
-			{
-				const double Left = SnapUp(RowRight + RowGap, LayoutCell());
-				const FVector2D Offset{ Left - Bounds.Left, RowTop - Bounds.Top };
-				OffsetComponent(Component, Offset);
-				RowRight = Bounds.Right + Offset.X;
-				PreviousBandBottom = FMath::Max(PreviousBandBottom, Bounds.Bottom + Offset.Y);
-				continue;
-			}
-			const double Top = bHasPreviousBand ? SnapUp(PreviousBandBottom + BandGap, LayoutCell()) : 0.0;
-			const FVector2D Offset{ -Bounds.Left, Top - Bounds.Top };
-			OffsetComponent(Component, Offset);
-			PreviousBandBottom = Bounds.Bottom + Offset.Y;
-			DocumentRight = FMath::Max(DocumentRight, Bounds.Right + Offset.X);
-			bHasPreviousBand = true;
-			bRowOpen = bUnwired;
-			RowTop = Top;
-			RowRight = Bounds.Right + Offset.X;
-		}
+		PackCellAlignedComponents();
 		return;
 	}
+	PackAnchoredComponents();
+}
+
+double FLayoutBuilder::ComponentBandGap() const
+{ return SnapUp(FMath::Max(Settings.ComponentSpacing.Y, LayoutCell()), LayoutCell()); }
+
+void FLayoutBuilder::PackAuthoredComponents()
+{
+	const double BandGap = ComponentBandGap();
+	TOptional<double> PreviousBandBottom;
 	for (FComponentState& Component : Components)
 	{
-		if (Component.Nodes.IsEmpty() && Component.Vertices.IsEmpty()) { continue; }
+		const FRect Bounds = CalculateComponentBounds(Component);
+		const FVector2D Offset = AuthoredComponentOffset(Component, Bounds, PreviousBandBottom, BandGap);
+		OffsetComponent(Component, Offset);
+		PreviousBandBottom = Bounds.Bottom + Offset.Y;
+	}
+}
+
+FVector2D FLayoutBuilder::AuthoredComponentOffset(
+	const FComponentState& Component, const FRect& Bounds, const TOptional<double> PreviousBandBottom, const double BandGap
+) const
+{
+	FVector2D Offset{ FVector2D::ZeroVector };
+	if (Component.bHasAuthoredAnchor && Component.AnchorNode != INDEX_NONE)
+	{
+		const FVector2D PlannedAnchor = Nodes[Component.AnchorNode].Position;
+		const FVector2D SnappedAnchor{
+			SnapNearest(Component.AuthoredAnchor.X, LayoutCell()),
+			SnapNearest(Component.AuthoredAnchor.Y, LayoutCell()),
+		};
+		Offset = SnappedAnchor - PlannedAnchor;
+	}
+	else
+	{
+		Offset.X = SnapNearest(Bounds.Left, LayoutCell()) - Bounds.Left;
+		Offset.Y = PreviousBandBottom.IsSet() ? *PreviousBandBottom + BandGap - Bounds.Top : -Bounds.Top;
+	}
+	if (!PreviousBandBottom.IsSet()) { return Offset; }
+	const double ShiftedTop = Bounds.Top + Offset.Y;
+	if (ShiftedTop < *PreviousBandBottom + BandGap)
+	{
+		Offset.Y += SnapUp(*PreviousBandBottom + BandGap - ShiftedTop, LayoutCell());
+	}
+	return Offset;
+}
+
+bool FLayoutBuilder::IsUnwiredComponent(const FComponentState& Component) const
+{
+	if (Component.Nodes.IsEmpty()) { return false; }
+	return Algo::NoneOf(Component.Nodes, [this](const int32 NodeIndex) { return HasAnyWire(Nodes[NodeIndex]); });
+}
+
+void FLayoutBuilder::PackCellAlignedComponents()
+{
+	const double BandGap = ComponentBandGap();
+	const bool bShareRow = UsesDocumentRule(EDocumentRule::UnwiredNodesShareRow);
+	const double RowGap = SnapUp(LayoutCell() + 2.0 * Settings.CommentPadding, LayoutCell());
+	FCellPackState State;
+	for (FComponentState& Component : Components)
+	{
+		if (IsEmptyComponent(Component)) { continue; }
+		const FRect Bounds = CalculateComponentBounds(Component);
+		const bool bUnwired = bShareRow && IsUnwiredComponent(Component);
+		if (bUnwired && FitsOpenUnwiredRow(State, Bounds, RowGap))
+		{
+			PlaceInOpenUnwiredRow(Component, Bounds, RowGap, State);
+			continue;
+		}
+		PlaceNewCellBand(Component, Bounds, BandGap, State);
+		State.bRowOpen = bUnwired;
+	}
+}
+
+bool FLayoutBuilder::FitsOpenUnwiredRow(const FCellPackState& State, const FRect& Bounds, const double RowGap) const
+{
+	const double Width = Bounds.Right - Bounds.Left;
+	const double RowLimit = FMath::Max(State.DocumentRight, MinimumSharedRowWidthCells * LayoutCell());
+	return State.bRowOpen && State.RowRight + RowGap + Width <= RowLimit;
+}
+
+void FLayoutBuilder::PlaceInOpenUnwiredRow(
+	FComponentState& Component, const FRect& Bounds, const double RowGap, FCellPackState& State
+)
+{
+	const double Left = SnapUp(State.RowRight + RowGap, LayoutCell());
+	const FVector2D Offset{ Left - Bounds.Left, State.RowTop - Bounds.Top };
+	OffsetComponent(Component, Offset);
+	State.RowRight = Bounds.Right + Offset.X;
+	State.PreviousBandBottom = FMath::Max(State.PreviousBandBottom, Bounds.Bottom + Offset.Y);
+}
+
+void FLayoutBuilder::PlaceNewCellBand(FComponentState& Component, const FRect& Bounds, const double BandGap, FCellPackState& State)
+{
+	const double Top = CellBandTop(State, BandGap);
+	const FVector2D Offset{ -Bounds.Left, Top - Bounds.Top };
+	OffsetComponent(Component, Offset);
+	State.PreviousBandBottom = Bounds.Bottom + Offset.Y;
+	State.DocumentRight = FMath::Max(State.DocumentRight, Bounds.Right + Offset.X);
+	State.bHasPreviousBand = true;
+	State.RowTop = Top;
+	State.RowRight = Bounds.Right + Offset.X;
+}
+
+double FLayoutBuilder::CellBandTop(const FCellPackState& State, const double BandGap) const
+{
+	if (!State.bHasPreviousBand) { return 0.0; }
+	if (Settings.EventGroupMinGapCells > 0)
+	{
+		const double MinimumGap = LayoutCell() * static_cast<double>(Settings.EventGroupMinGapCells);
+		return SnapUp(State.PreviousBandBottom + MinimumGap, BandGap);
+	}
+	return SnapUp(State.PreviousBandBottom + BandGap, LayoutCell());
+}
+
+void FLayoutBuilder::PackAnchoredComponents()
+{
+	const double BandGap = ComponentBandGap();
+	TOptional<double> PreviousBandBottom;
+	for (FComponentState& Component : Components)
+	{
+		if (IsEmptyComponent(Component)) { continue; }
 		const FRect Bounds = CalculateComponentBounds(Component);
 		const FVector2D AnchorPosition = Component.AnchorNode != INDEX_NONE ? Nodes[Component.AnchorNode].Position
 																			: FVector2D{ Bounds.Left, Bounds.Top };
 		const double BoundsTopFromAnchor = Bounds.Top - AnchorPosition.Y;
-		const double RequiredAnchorY = bHasPreviousBand ? PreviousBandBottom + BandGap - BoundsTopFromAnchor : 0.0;
-		const double AnchorY = bHasPreviousBand ? SnapUp(RequiredAnchorY, BandGap) : 0.0;
+		const double AnchorY =
+			PreviousBandBottom.IsSet() ? SnapUp(*PreviousBandBottom + BandGap - BoundsTopFromAnchor, BandGap) : 0.0;
 		const FVector2D Offset{ -AnchorPosition.X, AnchorY - AnchorPosition.Y };
 		OffsetComponent(Component, Offset);
 		PreviousBandBottom = Bounds.Bottom + Offset.Y;
-		bHasPreviousBand = true;
 	}
 }
 
 void FLayoutBuilder::ShiftSubsectionsForDataFlow()
 {
-	if (!UsesDocumentRule(Settings.bShiftSubsectionsForDataFlow) || Components.Num() < 2) { return; }
-	const int32 Count = Components.Num();
-	struct FRequirement
+	if (!UsesDocumentRule(EDocumentRule::ShiftSubsectionsForDataFlow) || Components.Num() < 2) { return; }
+	const TArray<FDataFlowRequirement> Requirements = CollectDataFlowConstraints();
+	if (Requirements.IsEmpty()) { return; }
+	TArray<FShiftConstraint> Constraints;
+	Algo::Transform(Requirements, Constraints, &FDataFlowRequirement::Constraint);
+	const FShiftSolution Solved = SolveShiftConstraints(Constraints, Components.Num(), LayoutCell());
+	if (Solved.State == EShiftSolveState::NotSettled)
 	{
-		int32 Source{ INDEX_NONE };
-		int32 Target{ INDEX_NONE };
-		double Distance{ 0.0 };
-		int32 SourceNode{ INDEX_NONE };
-		int32 TargetNode{ INDEX_NONE };
-	};
-	TArray<FRequirement> Requirements;
-	TArray<TArray<int32>> Successors;
-	Successors.SetNum(Count);
-	// Bound events, by event subsection: the subsections that bind them.
-	TArray<TArray<int32>> Binders;
-	Binders.SetNum(Count);
-	if (Settings.bBoundEventsFollowBinder)
-	{
-		for (const FDataEdgeState& Edge : DataEdges)
-		{
-			if (IsBoundEventEdge(Edge))
-			{
-				Binders[Nodes[Edge.SourceNode].Component].AddUnique(Nodes[Edge.TargetNode].Component);
-			}
-		}
+		ReportUnsettledDataFlowShift();
+		return;
 	}
-	// The event hangs under its binder only when every subsection between them is another event it binds.
-	const auto HangsUnder = [&Binders](const int32 Event, const int32 Binder)
+	for (const int32 DroppedIndex : Solved.Dropped)
 	{
-		if (Event <= Binder) { return false; }
-		for (int32 Between = Binder + 1; Between < Event; ++Between)
-		{
-			if (!Binders[Between].Contains(Binder)) { return false; }
-		}
-		return true;
-	};
+		ReportDroppedDataFlowConstraint(Requirements[DroppedIndex]);
+	}
+	ApplyDataFlowShifts(Requirements, Solved);
+}
+
+void FLayoutBuilder::ApplyDataFlowShifts(const TConstArrayView<FDataFlowRequirement> Requirements, const FShiftSolution& Solved)
+{
+	for (int32 ComponentIndex = 0; ComponentIndex < Components.Num(); ++ComponentIndex)
+	{
+		const double Shift = Solved.Shifts[ComponentIndex];
+		if (Shift <= 0.0) { continue; }
+		const int32 Reason = Solved.Binding[ComponentIndex];
+		if (Reason != INDEX_NONE) { ReportDataFlowShift(ComponentIndex, Shift, Requirements[Reason]); }
+		OffsetComponent(Components[ComponentIndex], FVector2D{ Shift, 0.0 });
+	}
+}
+
+void FLayoutBuilder::ReportDroppedDataFlowConstraint(const FDataFlowRequirement& Dropped)
+{
+	AddDiagnostic(
+		EDiagnosticSeverity::Information,
+		EDiagnosticCode::DataFlowShiftConstraintDropped,
+		Nodes[Dropped.TargetNode].Snapshot.Key.Value,
+		FString::Printf(
+			TEXT("Data-flow shift skipped: '%s' reading '%s' would close a cycle between subsections."),
+			*Nodes[Dropped.TargetNode].Snapshot.Key.Value,
+			*Nodes[Dropped.SourceNode].Snapshot.Key.Value
+		)
+	);
+}
+
+void FLayoutBuilder::ReportUnsettledDataFlowShift()
+{
+	AddDiagnostic(
+		EDiagnosticSeverity::Warning,
+		EDiagnosticCode::DataFlowShiftNotSettled,
+		TEXT("<subsections>"),
+		TEXT("Data-flow shifts did not settle within the pass limit; subsections were left unshifted.")
+	);
+}
+
+TArray<FDataFlowRequirement> FLayoutBuilder::CollectDataFlowConstraints() const
+{
+	const TArray<TArray<int32>> Binders = BoundEventBinders();
+	TArray<FDataFlowRequirement> Requirements;
 	for (const FDataEdgeState& Edge : DataEdges)
 	{
-		const FNodeState& Source = Nodes[Edge.SourceNode];
-		const FNodeState& Target = Nodes[Edge.TargetNode];
-		if (!Components.IsValidIndex(Source.Component) || !Components.IsValidIndex(Target.Component)
-			|| Source.Component == Target.Component)
+		const int32 SourceComponent = Nodes[Edge.SourceNode].Component;
+		const int32 TargetComponent = Nodes[Edge.TargetNode].Component;
+		if (!Components.IsValidIndex(SourceComponent) || !Components.IsValidIndex(TargetComponent)
+			|| SourceComponent == TargetComponent)
 		{
 			continue;
 		}
-		// A bound event read after its binder moves right until it ends one cell left of the Bind node.
-		if (Settings.bBoundEventsFollowBinder && IsBoundEventEdge(Edge) && HangsUnder(Source.Component, Target.Component))
+		if (!Settings.bBoundEventsBeforeBinder && IsBoundEventEdge(Edge)) { continue; }
+		if (Settings.bBoundEventsFollowBinder && IsBoundEventEdge(Edge)
+			&& HangsUnderBinder(Binders, SourceComponent, TargetComponent))
 		{
-			Requirements.Add(
-				FRequirement{
-					Target.Component,
-					Source.Component,
-					Target.Position.X - LayoutCell() - (Source.Position.X + Source.Snapshot.Size.X),
-					Edge.TargetNode,
-					Edge.SourceNode,
-				}
-			);
+			Requirements.Add(BinderRequirement(Edge));
 			continue;
 		}
-		Requirements.Add(
-			FRequirement{
-				Source.Component,
-				Target.Component,
-				Source.Position.X + Source.Snapshot.Size.X + LayoutCell() - Target.Position.X,
-				Edge.SourceNode,
-				Edge.TargetNode,
-			}
-		);
-		Successors[Source.Component].AddUnique(Target.Component);
+		Requirements.Add(ForwardRequirement(Edge));
 	}
-	if (Requirements.IsEmpty()) { return; }
+	return Requirements;
+}
 
-	TArray<TBitArray<>> Reaches;
-	Reaches.SetNum(Count);
-	for (int32 Start = 0; Start < Count; ++Start)
+TArray<TArray<int32>> FLayoutBuilder::BoundEventBinders() const
+{
+	TArray<TArray<int32>> Binders;
+	Binders.SetNum(Components.Num());
+	if (!Settings.bBoundEventsFollowBinder) { return Binders; }
+	for (const FDataEdgeState& Edge : DataEdges)
 	{
-		Reaches[Start].Init(false, Count);
-		TArray<int32> Pending = Successors[Start];
-		while (!Pending.IsEmpty())
+		if (IsBoundEventEdge(Edge))
 		{
-			const int32 Next = Pending.Pop(EAllowShrinking::No);
-			if (Reaches[Start][Next]) { continue; }
-			Reaches[Start][Next] = true;
-			Pending.Append(Successors[Next]);
+			Binders[Nodes[Edge.SourceNode].Component].AddUnique(Nodes[Edge.TargetNode].Component);
 		}
 	}
-	// A wire between subsections that reach each other closes a loop when it points up the page;
-	// dropping exactly those leaves an acyclic set, so longest-path relaxation settles in Count passes.
-	TArray<double> Shifts;
-	Shifts.Init(0.0, Count);
-	TArray<const FRequirement*> Binding;
-	Binding.Init(nullptr, Count);
-	for (int32 Pass = 0; Pass < Count; ++Pass)
+	return Binders;
+}
+
+bool FLayoutBuilder::HangsUnderBinder(const TArray<TArray<int32>>& Binders, const int32 Event, const int32 Binder)
+{
+	if (Event <= Binder) { return false; }
+	for (int32 Between = Binder + 1; Between < Event; ++Between)
 	{
-		bool bChanged = false;
-		for (const FRequirement& Requirement : Requirements)
-		{
-			if (Requirement.Source > Requirement.Target && Reaches[Requirement.Target][Requirement.Source])
-			{
-				continue;
-			}
-			const double Required = SnapUp(Shifts[Requirement.Source] + Requirement.Distance, LayoutCell());
-			if (Required > Shifts[Requirement.Target] + UE_DOUBLE_KINDA_SMALL_NUMBER)
-			{
-				Shifts[Requirement.Target] = Required;
-				Binding[Requirement.Target] = &Requirement;
-				bChanged = true;
-			}
-		}
-		if (!bChanged) { break; }
+		if (!Binders[Between].Contains(Binder)) { return false; }
 	}
-	for (int32 ComponentIndex = 0; ComponentIndex < Count; ++ComponentIndex)
-	{
-		if (Shifts[ComponentIndex] <= 0.0) { continue; }
-		FComponentState& Component = Components[ComponentIndex];
-		if (const FRequirement* Reason = Binding[ComponentIndex])
-		{
-			const FString& Root = Component.AnchorNode != INDEX_NONE ? Nodes[Component.AnchorNode].Snapshot.Key.Value
-																	 : Component.StableKey;
-			AddDiagnostic(
-				EDiagnosticSeverity::Information,
-				EDiagnosticCode::SubsectionShiftedForDataFlow,
-				Root,
-				FString::Printf(
-					TEXT("Data-flow shift: subsection %d (%s) moved right %.0f so '%s' reads '%s' from subsection %d forward."),
-					ComponentIndex,
-					*Root,
-					Shifts[ComponentIndex],
-					*Nodes[Reason->TargetNode].Snapshot.Key.Value,
-					*Nodes[Reason->SourceNode].Snapshot.Key.Value,
-					Reason->Source
-				)
-			);
-		}
-		for (const int32 NodeIndex : Component.Nodes)
-		{
-			Nodes[NodeIndex].Position.X += Shifts[ComponentIndex];
-		}
-		for (const int32 VertexIndex : Component.Vertices)
-		{
-			Vertices[VertexIndex].Position.X += Shifts[ComponentIndex];
-		}
-		Component.PackedOffset.X += Shifts[ComponentIndex];
-	}
+	return true;
+}
+
+FDataFlowRequirement FLayoutBuilder::BinderRequirement(const FDataEdgeState& Edge) const
+{
+	const FNodeState& Source = Nodes[Edge.SourceNode];
+	const FNodeState& Target = Nodes[Edge.TargetNode];
+	const double Distance = Target.Position.X - LayoutCell() - (Source.Position.X + Source.Snapshot.Size.X);
+	const FShiftConstraint Constraint{ Target.Component, Source.Component, Distance };
+	return FDataFlowRequirement{ Constraint, Edge.TargetNode, Edge.SourceNode };
+}
+
+FDataFlowRequirement FLayoutBuilder::ForwardRequirement(const FDataEdgeState& Edge) const
+{
+	const FNodeState& Source = Nodes[Edge.SourceNode];
+	const FNodeState& Target = Nodes[Edge.TargetNode];
+	const double Distance = Source.Position.X + Source.Snapshot.Size.X + LayoutCell() - Target.Position.X;
+	const FShiftConstraint Constraint{ Source.Component, Target.Component, Distance };
+	return FDataFlowRequirement{ Constraint, Edge.SourceNode, Edge.TargetNode };
+}
+
+void FLayoutBuilder::ReportDataFlowShift(const int32 ComponentIndex, const double Shift, const FDataFlowRequirement& Reason)
+{
+	const FComponentState& Component = Components[ComponentIndex];
+	const FString& Root = Component.AnchorNode != INDEX_NONE ? Nodes[Component.AnchorNode].Snapshot.Key.Value
+															 : Component.StableKey;
+	AddDiagnostic(
+		EDiagnosticSeverity::Information,
+		EDiagnosticCode::SubsectionShiftedForDataFlow,
+		Root,
+		FString::Printf(
+			TEXT("Data-flow shift: subsection %d (%s) moved right %.0f so '%s' reads '%s' from subsection %d forward."),
+			ComponentIndex,
+			*Root,
+			Shift,
+			*Nodes[Reason.TargetNode].Snapshot.Key.Value,
+			*Nodes[Reason.SourceNode].Snapshot.Key.Value,
+			Reason.Constraint.Source
+		)
+	);
 }
 
 void FLayoutBuilder::BuildResult()
 {
-	for (const FNodeState& Node : Nodes)
-	{
-		Plan.Nodes.Add(FPlannedNodePosition{ Node.Snapshot.Key, Node.Position, Node.Component, Node.Rank, Node.Order });
-		if (Node.Snapshot.bHasOriginalPosition)
-		{
-			Plan.Statistics.TotalNodeDisplacement += (Node.Position - Node.Snapshot.OriginalPosition).Size();
-		}
-	}
-	const bool bColumnEdges = UsesDocumentRule(Settings.bColumnEdgeRouteWaypoints);
-	if (bColumnEdges)
-	{
-		for (int32 ComponentIndex = 0; ComponentIndex < Components.Num(); ++ComponentIndex)
-		{
-			const FComponentState& Component = Components[ComponentIndex];
-			for (int32 Rank = 0; Rank < Component.Layers.Num(); ++Rank)
-			{
-				FPlannedColumn Column;
-				Column.ComponentIndex = ComponentIndex;
-				Column.Rank = Rank;
-				bool bHasNode = false;
-				for (const int32 VertexIndex : Component.Layers[Rank])
-				{
-					const FVertexState& Vertex = Vertices[VertexIndex];
-					if (Vertex.bVirtual) { continue; }
-					Column.Left = bHasNode ? FMath::Min(Column.Left, Vertex.Position.X) : Vertex.Position.X;
-					Column.Right = bHasNode ? FMath::Max(Column.Right, Vertex.Position.X + Vertex.Size.X)
-											: Vertex.Position.X + Vertex.Size.X;
-					bHasNode = true;
-				}
-				if (bHasNode) { Plan.Columns.Add(Column); }
-			}
-		}
-	}
-	for (const FExecutionEdgeState& Edge : ExecutionEdges)
-	{
-		FPlannedEdgeRoute Route;
-		Route.Edge = Edge.Snapshot.Key;
-		for (int32 ChainIndex = 1; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
-		{
-			const FVertexState& Virtual = Vertices[Edge.Chain[ChainIndex]];
-			Route.Waypoints.Add(Virtual.Position);
-			if (!bColumnEdges) { continue; }
-			// The first waypoint already sits on the spanned column's input edge; add its output
-			// edge so a reroute frames every node the wire passes.
-			double ColumnWidth = 0.0;
-			for (const int32 VertexIndex : Components[Virtual.Component].Layers[Virtual.Rank])
-			{
-				if (!Vertices[VertexIndex].bVirtual)
-				{
-					ColumnWidth = FMath::Max(ColumnWidth, Vertices[VertexIndex].Size.X);
-				}
-			}
-			if (ColumnWidth > 0.0)
-			{
-				Route.Waypoints.Add(FVector2D{ Virtual.Position.X + ColumnWidth, Virtual.Position.Y });
-			}
-		}
-		if (!Route.Waypoints.IsEmpty()) { Plan.ExecutionRoutes.Add(MoveTemp(Route)); }
-	}
+	AddPlannedNodes();
+	if (UsesDocumentRule(EDocumentRule::ColumnEdgeRouteWaypoints)) { AddPlannedColumns(); }
+	AddExecutionRoutes();
+	if (UsesDataVirtualChains()) { AddDataRoutes(); }
 	Plan.Diagnostics.Sort(
 		[](const FLayoutDiagnostic& A, const FLayoutDiagnostic& B)
 		{
@@ -5035,6 +8281,115 @@ void FLayoutBuilder::BuildResult()
 			return StableLess(A.Message, B.Message);
 		}
 	);
+	RecordPlanCounts();
+}
+
+void FLayoutBuilder::AddPlannedNodes()
+{
+	for (int32 NodeIndex = 0; NodeIndex < Nodes.Num(); ++NodeIndex)
+	{
+		const FNodeState& Node = Nodes[NodeIndex];
+		FPlannedNodePosition& Planned = Plan.Nodes.Add_GetRef(
+			FPlannedNodePosition{ Node.Snapshot.Key, Node.Position, Node.Component, Node.Rank, Node.Order }
+		);
+		const int32 SliceOwner = UsesBranchSlices() ? ResolveSliceOwner(NodeIndex) : INDEX_NONE;
+		if (SliceOwner != INDEX_NONE) { Planned.SliceKey = Nodes[SliceOwner].SliceKey; }
+		if (Node.Snapshot.bHasOriginalPosition)
+		{
+			Plan.Statistics.TotalNodeDisplacement += (Node.Position - Node.Snapshot.OriginalPosition).Size();
+		}
+	}
+}
+
+void FLayoutBuilder::AddPlannedColumns()
+{
+	for (int32 ComponentIndex = 0; ComponentIndex < Components.Num(); ++ComponentIndex)
+	{
+		for (int32 Rank = 0; Rank < Components[ComponentIndex].Layers.Num(); ++Rank)
+		{
+			if (const TOptional<FPlannedColumn> Column = PlannedColumnOf(ComponentIndex, Rank))
+			{
+				Plan.Columns.Add(*Column);
+			}
+		}
+	}
+}
+
+TOptional<FPlannedColumn> FLayoutBuilder::PlannedColumnOf(const int32 ComponentIndex, const int32 Rank) const
+{
+	FPlannedColumn Column;
+	Column.ComponentIndex = ComponentIndex;
+	Column.Rank = Rank;
+	bool bHasNode = false;
+	for (const int32 VertexIndex : Components[ComponentIndex].Layers[Rank])
+	{
+		const FVertexState& Vertex = Vertices[VertexIndex];
+		if (Vertex.bVirtual) { continue; }
+		Column.Left = bHasNode ? FMath::Min(Column.Left, Vertex.Position.X) : Vertex.Position.X;
+		Column.Right = bHasNode ? FMath::Max(Column.Right, Vertex.Position.X + Vertex.Size.X)
+								: Vertex.Position.X + Vertex.Size.X;
+		bHasNode = true;
+	}
+	if (!bHasNode) { return {}; }
+	return Column;
+}
+
+void FLayoutBuilder::AddExecutionRoutes()
+{
+	for (const FExecutionEdgeState& Edge : ExecutionEdges)
+	{
+		FPlannedEdgeRoute Route = ExecutionRouteOf(Edge);
+		if (!Route.Waypoints.IsEmpty()) { Plan.ExecutionRoutes.Add(MoveTemp(Route)); }
+	}
+}
+
+FPlannedEdgeRoute FLayoutBuilder::ExecutionRouteOf(const FExecutionEdgeState& Edge) const
+{
+	const bool bColumnEdges = UsesDocumentRule(EDocumentRule::ColumnEdgeRouteWaypoints);
+	FPlannedEdgeRoute Route;
+	Route.Edge = Edge.Snapshot.Key;
+	for (int32 ChainIndex = 1; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
+	{
+		const FVertexState& Virtual = Vertices[Edge.Chain[ChainIndex]];
+		Route.Waypoints.Add(Virtual.Position);
+		if (!bColumnEdges) { continue; }
+		const double ColumnWidth = RealColumnWidth(Virtual);
+		if (ColumnWidth > 0.0)
+		{
+			Route.Waypoints.Add(FVector2D{ Virtual.Position.X + ColumnWidth, Virtual.Position.Y });
+		}
+	}
+	return Route;
+}
+
+double FLayoutBuilder::RealColumnWidth(const FVertexState& Virtual) const
+{
+	double ColumnWidth = 0.0;
+	for (const int32 VertexIndex : Components[Virtual.Component].Layers[Virtual.Rank])
+	{
+		if (!Vertices[VertexIndex].bVirtual) { ColumnWidth = FMath::Max(ColumnWidth, Vertices[VertexIndex].Size.X); }
+	}
+	return ColumnWidth;
+}
+
+void FLayoutBuilder::AddDataRoutes()
+{
+	for (const FDataEdgeState& Edge : DataEdges)
+	{
+		if (Edge.Chain.Num() < 3) { continue; }
+		FPlannedEdgeRoute Route;
+		Route.Edge = Edge.Snapshot.Key;
+		for (int32 ChainIndex = 1; ChainIndex + 1 < Edge.Chain.Num(); ++ChainIndex)
+		{
+			const FVertexState& Virtual = Vertices[Edge.Chain[ChainIndex]];
+			Route.Waypoints.Add(Virtual.Position + Virtual.Size * 0.5);
+		}
+		Plan.DataRoutes.Add(MoveTemp(Route));
+	}
+}
+
+void FLayoutBuilder::RecordPlanCounts()
+{
 	Plan.Statistics.AcceptedNodeCount = Nodes.Num();
 	Plan.Statistics.AcceptedExecutionEdgeCount = ExecutionEdges.Num();
 	Plan.Statistics.AcceptedDataEdgeCount = DataEdges.Num();
@@ -5045,8 +8400,22 @@ void FLayoutBuilder::BuildResult()
 	}
 }
 
+ELayoutCellCheck FLayoutBuilder::CheckLayoutCell()
+{
+	const double Cell = Settings.LayoutCellSize;
+	if (FMath::IsFinite(Cell) && Cell > 0.0) { return ELayoutCellCheck::Valid; }
+	AddDiagnostic(
+		EDiagnosticSeverity::Error,
+		EDiagnosticCode::InvalidLayoutCell,
+		TEXT("<settings>"),
+		FString::Printf(TEXT("Layout cell size %f is not a positive finite number; no layout was planned."), Cell)
+	);
+	return ELayoutCellCheck::Rejected;
+}
+
 FLayoutPlan FLayoutBuilder::Build()
 {
+	if (CheckLayoutCell() == ELayoutCellCheck::Rejected) { return MoveTemp(Plan); }
 	SanitizeSettings();
 	BuildNodes();
 	BuildEdges();
@@ -5080,13 +8449,63 @@ double ResolveMajorGridAlignedCellSize(const double RequestedCellSize, const dou
 	return Private::SnapUp(SafeRequestedCellSize, SafeFineGridSize * SafeRulePeriod);
 }
 
+bool ProviderTieLess(const FProviderTieKey& Left, const FProviderTieKey& Right)
+{
+	if (Left.AuthoredY.IsSet() != Right.AuthoredY.IsSet()) { return Left.AuthoredY.IsSet(); }
+	if (Left.AuthoredY.IsSet() && *Left.AuthoredY != *Right.AuthoredY) { return *Left.AuthoredY < *Right.AuthoredY; }
+	return Left.StableKey.Compare(Right.StableKey, ESearchCase::CaseSensitive) < 0;
+}
+
+FShiftSolution SolveShiftConstraints(const TConstArrayView<FShiftConstraint> Constraints, const int32 GroupCount, const double Cell)
+{
+	const TArray<TBitArray<>> Reaches =
+		Private::GroupReachability(Private::ShiftConstraintSuccessors(Constraints, GroupCount));
+	FShiftSolution Solution;
+	Solution.Shifts.Init(0.0, GroupCount);
+	Solution.Binding.Init(INDEX_NONE, GroupCount);
+	for (int32 Index = 0; Index < Constraints.Num(); ++Index)
+	{
+		if (Private::ShiftConstraintUse(Constraints[Index], Reaches) == Private::EShiftConstraintUse::SkipClosesCycle)
+		{
+			Solution.Dropped.Add(Index);
+		}
+	}
+	// WHY: a chain through every group needs GroupCount - 1 changing passes and one pass that changes nothing.
+	const int32 PassLimit = GroupCount + 1;
+	for (int32 Pass = 0; Pass < PassLimit && Solution.State == EShiftSolveState::NotSettled; ++Pass)
+	{
+		if (Private::RelaxShiftConstraints(Constraints, Reaches, Cell, Solution) == Private::EShiftRelax::Settled)
+		{
+			Solution.State = EShiftSolveState::Settled;
+		}
+	}
+	return Solution;
+}
+
+int64 CountLayerCrossings(const TConstArrayView<FLayerSegment> Segments)
+{
+	TArray<Private::FCrossingSegment> Keyed;
+	Keyed.Reserve(Segments.Num());
+	for (int32 Index = 0; Index < Segments.Num(); ++Index)
+	{
+		const FLayerSegment& Segment = Segments[Index];
+		Keyed.Add(
+			Private::FCrossingSegment{
+				Private::CrossingEndpointKey(Segment.SourceOrder, Segment.SourcePort),
+				Private::CrossingEndpointKey(Segment.TargetOrder, Segment.TargetPort),
+				Index,
+			}
+		);
+	}
+	Keyed.Sort(&Private::CrossingSegmentLess);
+	return Private::CountSortedSegmentCrossings(Keyed);
+}
+
 int32 ResolveEntryPointPriority(const EEntryPointKind Kind, const FStringView MemberName)
 {
 	if (Kind == EEntryPointKind::FunctionEntry) { return EntryPointPriority::FunctionEntry; }
 	if (Kind != EEntryPointKind::OverrideEvent) { return EntryPointPriority::Event; }
 
-	// Native BlueprintImplementableEvent names (AActor, UActorComponent, UUserWidget, UAnimInstance),
-	// listed in runtime order within each band. Member names are FNames, so matching ignores case.
 	struct FLifecycleEvent
 	{
 		const TCHAR* Name;

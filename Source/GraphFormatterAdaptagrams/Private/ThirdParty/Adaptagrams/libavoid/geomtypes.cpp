@@ -20,6 +20,9 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
  *
  * Author(s):  Michael Wybrow
+ *
+ * Modified by GraphFormatter contributors on 2026-12-12: a local in the
+ * ReferencingPolygon constructor no longer hides the 'poly' parameter.
 */
 
 
@@ -144,8 +147,7 @@ ReferencingPolygon::ReferencingPolygon(const Polygon& poly, const Router *router
             {
                 if ((*sh)->id() == poly.ps[i].id)
                 {
-                    const Polygon& poly = (*sh)->polygon();
-                    polyPtr = &poly;
+                    polyPtr = &(*sh)->polygon();
                     break;
                 }
             }

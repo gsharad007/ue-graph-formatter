@@ -24,11 +24,11 @@ This document distinguishes three things:
 - **Implemented** means the behavior exists in this fork's K2 path.
 - **Validation target** means the invariant is required and has some automated or manual coverage,
   but should not be read as a proof for every Blueprint and custom graph policy.
-- **Roadmap** means the feature is part of the proposed “god mode” formatter, not a current claim.
+- **Roadmap** means the feature is part of the proposed "god mode" formatter, not a current claim.
 
 The short version is: the current K2 formatter is a large architectural improvement over the legacy
-generic path, while the final step from “good deterministic formatter” to “human-quality global
-optimizer” still requires richer crossing-driven routing, incremental stability, and a representative
+generic path, while the final step from "good deterministic formatter" to "human-quality global
+optimizer" still requires richer crossing-driven routing, incremental stability, and a representative
 visual regression corpus.
 
 ## What failed in the legacy formatter
@@ -95,7 +95,7 @@ never buy their score by violating a higher-priority invariant.
 9. Minimize unnecessary movement and produce the same answer on a repeated run.
 10. Remain responsive and provide a safe unchanged result when a bounded search cannot find a route.
 
-“Compact” is intentionally last. A larger graph that reads like a careful human layout is preferable to
+"Compact" is intentionally last. A larger graph that reads like a careful human layout is preferable to
 a dense graph with ambiguous wires.
 
 ## Ecosystem and license decision matrix
@@ -351,7 +351,7 @@ For an accepted route:
    relationship, and verify it.
 
 The router deliberately calls the schema's transaction-neutral base operations inside the formatter's
-outer transaction. This avoids a stack of “Break Link” and “Create Node” undo entries while retaining K2
+outer transaction. This avoids a stack of "Break Link" and "Create Node" undo entries while retaining K2
 connection validation and pin notifications. If even verified restoration fails, the outer transaction
 is retained so the user still has one immediate Undo escape hatch.
 
@@ -514,7 +514,7 @@ exits zero with failed automation is not reported as a pass.
 The implemented [authored Blueprint regression corpus](BLUEPRINT_CORPUS.md) formats transient copies of
 14 frequently/recently edited production Blueprints in both project layout modes. It enforces exact topology, source immutability,
 bounded root/movement preservation, non-regressing readability metrics, routed logical endpoints, and
-second-pass stability. Algorithm and headless asset tests still cannot completely judge “looks human,”
+second-pass stability. Algorithm and headless asset tests still cannot completely judge "looks human,"
 so the complementary screenshot/Slate-geometry corpus should cover:
 
 - a linear event flow with differently sized nodes;
@@ -602,7 +602,7 @@ The current architecture intentionally does not promise the following:
   separately noticed, and launched out of process. Neither is part of the production formatter. Any
   backend must pass the same topology, determinism, integration, and distribution gates.
 
-## Roadmap to “god mode”
+## Roadmap to "god mode"
 
 ### Phase 0: complete integration validation
 
@@ -668,7 +668,7 @@ incremental scope selection, and interactive preview rather than basic mental-ma
 
 ## Definition of ultimate
 
-The formatter earns “ultimate” when it can make and sustain these claims on a representative corpus:
+The formatter earns "ultimate" when it can make and sustain these claims on a representative corpus:
 
 - topology is provably unchanged except for collapsible, owned presentation reroutes;
 - every semantic node is non-overlapping and grid-consistent;
@@ -683,7 +683,7 @@ The formatter earns “ultimate” when it can make and sustain these claims on 
   safely;
 - limitations and skipped routes are surfaced rather than hidden behind a success toast.
 
-That is a higher bar than “the nodes moved.” It is also the bar required for a graph formatter that
+That is a higher bar than "the nodes moved." It is also the bar required for a graph formatter that
 developers can trust on production Blueprints.
 
 ## Primary references

@@ -6,13 +6,15 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "FormatterGraph.h"
 #include "IPositioningStrategy.h"
 
 class FEvenlyPlaceStrategy : public IPositioningStrategy
 {
-	FBox2D PlaceNodeInLayer(TArray<FFormatterNode*>& Layer, const FBox2D& PreBound);
-	FFormatterNode* FindFirstNodeInLayeredList(TArray<TArray<FFormatterNode*>>& InLayeredNodes);
+	FFormatterLayoutSettings Settings;
+
+	FBox2D PlaceNodeInLayer(TArray<FFormatterNode*>& Layer, const FBox2D& PreBound) const;
 
 public:
-	explicit FEvenlyPlaceStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes);
+	FEvenlyPlaceStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes, const FFormatterLayoutSettings& InSettings);
 };

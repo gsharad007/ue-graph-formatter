@@ -52,17 +52,12 @@ struct FGraphFormatterAdaptagramsResult
 	FString Diagnostic;
 };
 
-/** LGPL implementation boundary for Adaptagrams/libavoid. */
 class IGraphFormatterAdaptagramsModule : public IModuleInterface
 {
 public:
 	[[nodiscard]]
-	static IGraphFormatterAdaptagramsModule& Get()
-	{ return FModuleManager::LoadModuleChecked<IGraphFormatterAdaptagramsModule>(TEXT("GraphFormatterAdaptagrams")); }
-
-	[[nodiscard]]
-	static bool IsAvailable()
-	{ return FModuleManager::Get().IsModuleLoaded(TEXT("GraphFormatterAdaptagrams")); }
+	static IGraphFormatterAdaptagramsModule* TryLoad()
+	{ return FModuleManager::LoadModulePtr<IGraphFormatterAdaptagramsModule>(TEXT("GraphFormatterAdaptagrams")); }
 
 	[[nodiscard]]
 	virtual FGraphFormatterAdaptagramsResult RouteOrthogonal(

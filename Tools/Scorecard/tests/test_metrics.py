@@ -211,12 +211,90 @@ class TestCrossings:
         ]
         assert m.measure(state([], wires))["crossings_data_data"] == 0
 
+    def test_given_wires_from_one_pin_through_a_common_reroute_then_no_crossing(self):
+        first = wire("A", "B", [(0, 0), (100, 50), (200, 0)], exec_=False)
+        second = wire("A", "C", [(0, 0), (100, 50), (150, 100), (200, 0)], exec_=False)
+        for record, logical in ((first, [(0, 0), (100, 50), (200, 0)]), (second, [(0, 0), (100, 50), (200, 0)])):
+            record["from_pin"] = "Out"
+            record["logical"] = [list(p) for p in logical]
+        assert m.measure(state([], [first, second]))["crossings_data_data"] == 0
+
+    def test_given_one_lone_crossing_then_no_tangle(self):
+        wires = [
+            wire("A", "B", [(0, 0), (100, 100)], exec_=False),
+            wire("C", "D", [(0, 100), (100, 0)], exec_=False),
+        ]
+        r = m.measure(state([], wires))
+        assert (r["crossings_total"], r["crossing_clusters"], r["crossing_tangle"]) == (1, 0, 0)
+
+    def test_given_three_wires_crossing_in_one_place_then_tangle_counts_pairs(self):
+        wires = [
+            wire("A", "B", [(0, 40), (100, 60)], exec_=False),
+            wire("C", "D", [(40, 0), (60, 100)], exec_=False),
+            wire("E", "F", [(0, 0), (100, 100)], exec_=False),
+        ]
+        r = m.measure(state([], wires))
+        assert (r["crossings_total"], r["crossing_clusters"], r["crossing_tangle"]) == (3, 1, 3)
+
+    def test_given_wires_of_one_source_pin_crossing_then_counted_apart_and_no_tangle(self):
+        wires = [
+            wire("A", "B", [(0, 40), (100, 60)], exec_=False),
+            wire("A", "C", [(40, 0), (60, 100)], exec_=False),
+            wire("A", "D", [(0, 0), (100, 100)], exec_=False),
+        ]
+        for record in wires:
+            record["from_pin"] = "Out"
+        r = m.measure(state([], wires))
+        assert (r["crossings_total"], r["crossings_same_source"], r["crossing_tangle"]) == (3, 3, 0)
+
+    def test_given_the_same_crossings_spread_out_then_no_tangle(self):
+        wires = [
+            wire("A", "B", [(0, 0), (100, 100)], exec_=False),
+            wire("C", "D", [(0, 100), (100, 0)], exec_=False),
+            wire("E", "F", [(1000, 0), (1100, 100)], exec_=False),
+            wire("G", "H", [(1000, 100), (1100, 0)], exec_=False),
+        ]
+        r = m.measure(state([], wires))
+        assert (r["crossings_total"], r["crossing_clusters"], r["crossing_tangle"]) == (2, 0, 0)
+
     def test_given_perpendicular_crossing_then_angle_is_ninety(self):
         wires = [
             wire("A", "B", [(0, 50), (100, 50)], exec_=False),
             wire("C", "D", [(50, 0), (50, 100)], exec_=False),
         ]
         assert m.measure(state([], wires))["crossing_angle_mean_deg"] == pytest.approx(90.0)
+
+
+EXEC_A = wire("A", "B", [(0, 0), (100, 100)])
+CROSSING = [(0, 100), (100, 0)]
+AWAY = [(500, 100), (600, 0)]
+
+
+class TestCrossingPairs:
+    """K2GraphFormatter.cpp EvaluateCrossingTradeoff charges each crossing pair the original did not have."""
+
+    def test_given_two_crossing_wires_then_their_pair_is_recorded(self):
+        r = m.measure(state([], [EXEC_A, wire("C", "D", CROSSING, exec_=False)]))
+        assert r["crossing_pairs"] == {frozenset({("A", None, "B", None), ("C", None, "D", None)})}
+
+    def test_given_a_weave_then_no_crossing_pair(self):
+        straight = wire("A", "B", [(0, 0), (400, 0)], exec_=False)
+        weave = wire("C", "D", [(0, 10), (100, -10), (200, 10), (400, 10)], exec_=False)
+        assert m.measure(state([], [straight, weave]))["crossing_pairs"] == frozenset()
+
+    def test_given_one_crossing_pair_replaced_by_another_at_equal_count_then_rejected(self):
+        before = m.measure(state([], [EXEC_A, wire("C", "D", CROSSING, exec_=False), wire("E", "F", AWAY, exec_=False)]))
+        after = m.measure(state([], [EXEC_A, wire("C", "D", AWAY, exec_=False), wire("E", "F", CROSSING, exec_=False)]))
+        assert before["crossings_total"] == after["crossings_total"] == 1
+        tradeoff = m.crossing_tradeoff(before, after)
+        assert (tradeoff["added_crossings"], tradeoff["new_crossing_pairs"]) == (0, 1)
+        assert tradeoff["applies"] and not tradeoff["accepted"]
+
+    def test_given_the_same_crossing_pair_at_a_new_place_then_the_tradeoff_does_not_apply(self):
+        before = m.measure(state([], [EXEC_A, wire("C", "D", CROSSING, exec_=False)]))
+        moved = wire("C", "D", [(0, 80), (100, 20)], exec_=False)
+        tradeoff = m.crossing_tradeoff(before, m.measure(state([], [EXEC_A, moved])))
+        assert not tradeoff["applies"] and tradeoff["accepted"]
 
 
 class TestFlow:
@@ -320,25 +398,54 @@ class TestReadabilityPenalty:
     def test_given_one_crossing_more_then_penalty_is_higher(self):
         assert m.readability_penalty(terms(crossings_exec_data=4)) > m.readability_penalty(terms())
 
+    def test_given_no_crossing_change_then_the_tradeoff_does_not_apply(self):
+        tradeoff = m.crossing_tradeoff(terms(), terms(backward_data=3), new_pairs=0)
+        assert not tradeoff["applies"] and tradeoff["accepted"]
+
     def test_given_one_added_crossing_that_removes_a_backward_data_wire_then_accepted(self):
         after = terms(crossings_exec_data=4, backward_data=1, backward_data_distance=3 * 128.0)
-        assert m.crossing_tradeoff(terms(), after)["accepted"]
+        tradeoff = m.crossing_tradeoff(terms(), after, new_pairs=1)
+        assert tradeoff["applies"] and tradeoff["crossing_cost"] > 0.0 and tradeoff["accepted"]
 
     def test_given_a_crossing_that_buys_nothing_then_rejected(self):
-        assert not m.crossing_tradeoff(terms(), terms(crossings_exec_data=4))["accepted"]
+        assert not m.crossing_tradeoff(terms(), terms(crossings_exec_data=4), new_pairs=1)["accepted"]
 
     def test_given_many_crossings_for_one_fix_then_rejected(self):
         after = terms(crossings_exec_data=9, backward_data=1, backward_data_distance=3 * 128.0)
-        assert not m.crossing_tradeoff(terms(), after)["accepted"]
+        assert not m.crossing_tradeoff(terms(), after, new_pairs=6)["accepted"]
 
     def test_given_more_added_crossings_then_cost_grows_faster_than_linear(self):
-        one = m.crossing_tradeoff(terms(), terms(crossings_exec_data=4))["crossing_cost"]
-        six = m.crossing_tradeoff(terms(), terms(crossings_exec_data=9))["crossing_cost"]
+        one = m.crossing_tradeoff(terms(), terms(crossings_exec_data=4), new_pairs=1)["crossing_cost"]
+        six = m.crossing_tradeoff(terms(), terms(crossings_exec_data=9), new_pairs=6)["crossing_cost"]
         assert six > 6 * one
+
+    def test_given_each_crossing_kind_then_exec_over_exec_costs_most_and_data_over_data_least(self):
+        def cost(**added):
+            return m.crossing_tradeoff(terms(), terms(**added), new_pairs=1)["crossing_cost"]
+
+        assert cost(crossings_exec_exec=1) > cost(crossings_exec_data=4) > cost(crossings_data_data=3)
 
     def test_given_a_crossing_that_clears_a_wire_under_a_node_then_accepted(self):
         after = terms(crossings_exec_exec=1, wire_through_node=0)
-        assert m.crossing_tradeoff(terms(wire_through_node=1), after)["accepted"]
+        assert m.crossing_tradeoff(terms(wire_through_node=1), after, new_pairs=1)["accepted"]
+
+    def test_given_a_crossing_swapped_for_another_at_equal_count_then_it_needs_a_real_gain(self):
+        neutral = m.crossing_tradeoff(terms(), terms(), new_pairs=1)
+        assert neutral["applies"] and not neutral["accepted"]
+        gain = terms(backward_data=1, backward_data_distance=5 * 128.0)
+        assert m.crossing_tradeoff(terms(), gain, new_pairs=1)["accepted"]
+
+    def test_given_crossings_removed_then_the_change_is_a_net_gain(self):
+        tradeoff = m.crossing_tradeoff(terms(), terms(crossings_exec_data=1), new_pairs=0)
+        assert tradeoff["crossing_cost"] < 0.0 and tradeoff["accepted"]
+
+    def test_given_no_pair_identities_then_the_tradeoff_refuses_to_guess(self):
+        with pytest.raises(ValueError):
+            m.crossing_tradeoff(terms(), terms())
+
+    def test_given_a_zero_cell_then_distance_is_priced_per_unit_like_the_gate(self):
+        after = terms(backward_data_distance=6 * 128.0 - 4.0)
+        assert m.crossing_tradeoff(terms(), after, cell=0.0, new_pairs=0)["other_cost"] == pytest.approx(-1.0)
 
     def test_given_a_wider_layout_then_penalty_ignores_area(self):
         assert m.readability_penalty(terms(bbox_area=1e9)) == m.readability_penalty(terms())
@@ -353,7 +460,7 @@ class TestReadabilityPenalty:
     def test_given_long_wires_and_far_inputs_then_the_crossing_tradeoff_ignores_them(self):
         after = terms(crossings_exec_data=4, long_wires=0, input_wire_excess=0.0)
         before = terms(long_wires=10, input_wire_excess=100 * 128.0)
-        assert not m.crossing_tradeoff(before, after)["accepted"]
+        assert not m.crossing_tradeoff(before, after, new_pairs=1)["accepted"]
 
     def test_given_an_input_within_slack_then_it_costs_nothing(self):
         nodes = [node("I", 0, 200, kind="pure"), node("R", 0, 0)]

@@ -2,17 +2,23 @@
 
 A state is {"nodes": [...], "wires": [...]} as written by the GraphFormatter.Scorecard console
 command. Nodes carry x, y, w, h and kind (entry, exec, pure, knot, comment); wires carry their
-rendered polyline "points" (Kismet spline approximation, through generated reroutes), "exec",
-"primary" and "knots". Every metric is computed independently of the formatter's own gate.
+rendered polyline "points" (Kismet spline approximation, through generated reroutes), their
+"logical" path (pin anchors and reroute centres), "exec", "primary" and "knots". measure() judges
+wire geometry on WIRE_SHAPE. Every metric is computed independently of the formatter's own gate.
 """
 
 from __future__ import annotations
 
 import math
+from collections import Counter
 from typing import Iterable
 
 EPS = 1.0
 SEMANTIC_KINDS = {"entry", "exec", "pure"}
+# Owner decision: wires are judged as straight runs between pins and reroute centres ("logical"); the drawn
+# spline changes with wire styles and plugins. "spline" measures the drawn "points" instead.
+WIRE_SHAPE = "straight"
+WIRE_SHAPES = ("straight", "spline")
 
 # Direction of improvement; metrics not listed are informational.
 LOWER_IS_BETTER = {
@@ -23,6 +29,11 @@ LOWER_IS_BETTER = {
     "crossings_exec_data",
     "crossings_data_data",
     "crossings_total",
+    "crossings_raw_total",
+    "crossings_weave",
+    "crossings_same_source",
+    "crossing_clusters",
+    "crossing_tangle",
     "backward_exec",
     "backward_exec_distance",
     "backward_data",
@@ -42,7 +53,7 @@ LOWER_IS_BETTER = {
     "displacement_mean",
     "displacement_max",
     "moved_ratio",
-    "second_pass_moved",
+    "second_pass_changes",
     # Owner conventions (conventions()); counts of violations, not part of readability_penalty.
     "self_input_not_above",
     "self_upstream_not_above",
@@ -92,8 +103,11 @@ WEIGHTS = {
     "backward_data": 1.5,
 }
 CROSSING_KEYS = ("crossings_exec_exec", "crossings_exec_data", "crossings_data_data")
+# tmp_renders/weave_stats.py: hit separations fall off smoothly over 0-96 (no gap); a quarter cell, about one pin pitch.
+WEAVE_DISTANCE = 32.0
 BACKWARD_DATA_PER_CELL = 0.25
 ADDED_CROSSING_GROWTH = 0.25
+NEW_CROSSING_PAIR = 0.05
 # Penalty-only terms; the crossing trade-off does not use them (ReadabilityWeights::LongWire...).
 LONG_WIRE_CELLS = 12.0
 LONG_WIRE = 1.0
@@ -115,23 +129,37 @@ def readability_penalty(values: dict, cell: float = 128.0) -> float:
     )
 
 
-def crossing_tradeoff(before: dict, after: dict, cell: float = 128.0) -> dict:
-    """Same rule as the formatter gate: added crossings must be paid for by other gains."""
+def new_crossing_pairs(before: dict, after: dict) -> int:
+    """Crossing wire pairs of after that before lacks (CountNewKeys in K2GraphFormatter.cpp)."""
+    if "crossing_pairs" not in before or "crossing_pairs" not in after:
+        raise ValueError("crossing_tradeoff needs 'crossing_pairs' from measure() in both states, or new_pairs")
+    return len(set(after["crossing_pairs"]) - set(before["crossing_pairs"]))
+
+
+def crossing_tradeoff(before: dict, after: dict, cell: float = 128.0, new_pairs: int | None = None) -> dict:
+    """The formatter gate's rule (EvaluateCrossingTradeoff in K2ReadabilityScore.cpp): added crossings, and crossing
+    pairs before lacks even at an equal count, must be paid for by other gains. new_pairs replaces the count taken
+    from the states' crossing_pairs, as the gate's callers pass it in."""
+    pairs = max(0, new_crossing_pairs(before, after) if new_pairs is None else new_pairs)
     deltas = {k: (after.get(k) or 0) - (before.get(k) or 0) for k in CROSSING_KEYS}
     added_count = sum(max(0, d) for d in deltas.values())
     added = sum(WEIGHTS[k] * max(0, d) for k, d in deltas.items())
     removed = sum(WEIGHTS[k] * max(0, -d) for k, d in deltas.items())
-    crossing_cost = added * (1.0 + ADDED_CROSSING_GROWTH * added_count) - removed
+    crossing_cost = added * (1.0 + ADDED_CROSSING_GROWTH * added_count) - removed + NEW_CROSSING_PAIR * pairs
     other_keys = [k for k in WEIGHTS if k not in CROSSING_KEYS]
     other = sum(WEIGHTS[k] * ((after.get(k) or 0) - (before.get(k) or 0)) for k in other_keys)
-    other += BACKWARD_DATA_PER_CELL * ((after.get("backward_data_distance") or 0) - (before.get("backward_data_distance") or 0)) / cell
+    distance = (after.get("backward_data_distance") or 0) - (before.get("backward_data_distance") or 0)
+    other += BACKWARD_DATA_PER_CELL * distance / max(1.0, cell)
     net = crossing_cost + other
+    applies = added_count > 0 or pairs > 0
     return {
         "added_crossings": added_count,
+        "new_crossing_pairs": pairs,
+        "applies": applies,
         "crossing_cost": crossing_cost,
         "other_cost": other,
         "net": net,
-        "accepted": added_count == 0 or net < 0.0,
+        "accepted": not applies or net < 0.0,
     }
 
 
@@ -225,16 +253,157 @@ def _percentile(values: list[float], fraction: float) -> float:
     return ordered[index]
 
 
-def _crossings(wires: list[dict]) -> dict:
+def _wire_path(wire: dict, wire_shape: str = WIRE_SHAPE) -> list:
+    """The measured path of a wire: "logical" joined straight, or the drawn "points". Dumps without "logical"
+    fall back to "points"."""
+    if wire_shape == "straight" and len(wire.get("logical") or []) >= 2:
+        return wire["logical"]
+    return wire.get("points") or []
+
+
+def _same_lane_net(first: dict, second: dict) -> bool:
+    """Wires from one source pin that pass through a common reroute are one wire up to where they split."""
+    if first.get("from") != second.get("from") or first.get("from_pin") != second.get("from_pin"):
+        return False
+    knots = {tuple(p) for p in (first.get("logical") or [])[1:-1]}
+    return any(tuple(p) in knots for p in (second.get("logical") or [])[1:-1])
+
+
+def _crossing_clusters(points: list[tuple], cell: float) -> tuple[int, int]:
+    """Crossings closer than one cell, chained, form a cluster. Returns (clusters of 2+, sum of pairs per cluster).
+
+    One lone crossing costs nothing; c crossings in one cluster cost c*(c-1)/2, so a criss-cross of several wires
+    costs much more than the same crossings spread out.
+    """
+    parent = list(range(len(points)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(points)):
+        for j in range(i + 1, len(points)):
+            if math.dist(points[i], points[j]) <= cell:
+                parent[root(i)] = root(j)
+    sizes: dict[int, int] = {}
+    for i in range(len(points)):
+        sizes[root(i)] = sizes.get(root(i), 0) + 1
+    clusters = sum(1 for size in sizes.values() if size >= 2)
+    return clusters, sum(size * (size - 1) // 2 for size in sizes.values())
+
+
+def _wire_key(wire: dict) -> tuple:
+    """Stable endpoints of a wire; generated reroutes are never endpoints, so their ids do not appear."""
+    return wire.get("from"), wire.get("from_pin"), wire.get("to"), wire.get("to_pin")
+
+
+def _same_source(first: dict, second: dict) -> bool:
+    return first.get("from_pin") is not None and (first.get("from"), first.get("from_pin")) == (
+        second.get("from"),
+        second.get("from_pin"),
+    )
+
+
+def _hit_parameter(start, hit) -> float:
+    (x, y), (dx, dy) = hit[0], hit[1]
+    return ((x - start[0]) * dx + (y - start[1]) * dy) / (dx * dx + dy * dy)
+
+
+def _capsule_span(p, q, a, b, radius: float):
+    """Parameters t in [0, 1] where p + t(q - p) lies within radius of segment ab, as (lo, hi), or None.
+
+    The capsule around ab is convex, so its two end discs and its body together cut one interval."""
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    spans = []
+    for c in (a, b):
+        ox, oy = p[0] - c[0], p[1] - c[1]
+        qa, qb, qc = dx * dx + dy * dy, 2.0 * (dx * ox + dy * oy), ox * ox + oy * oy - radius * radius
+        if qa < 1e-12:
+            spans.append((0.0, 1.0) if qc <= 0.0 else (1.0, 0.0))
+            continue
+        disc = qb * qb - 4.0 * qa * qc
+        if disc >= 0.0:
+            root = math.sqrt(disc)
+            spans.append(((-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)))
+    length = math.dist(a, b)
+    if length > 1e-12:
+        ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+        lo, hi = 0.0, 1.0
+        for start, delta, low, high in (
+            ((p[0] - a[0]) * ux + (p[1] - a[1]) * uy, dx * ux + dy * uy, 0.0, length),
+            ((p[1] - a[1]) * ux - (p[0] - a[0]) * uy, dy * ux - dx * uy, -radius, radius),
+        ):
+            if abs(delta) < 1e-12:
+                if not low <= start <= high:
+                    lo, hi = 1.0, 0.0
+                continue
+            t0, t1 = (low - start) / delta, (high - start) / delta
+            lo, hi = max(lo, min(t0, t1)), min(hi, max(t0, t1))
+        spans.append((lo, hi))
+    spans = [(max(0.0, lo), min(1.0, hi)) for lo, hi in spans]
+    spans = [s for s in spans if s[0] <= s[1]]
+    return (min(s[0] for s in spans), max(s[1] for s in spans)) if spans else None
+
+
+def _path_within(path: list, polyline: list, radius: float) -> bool:
+    """Whether every point of the polyline path, not only its vertices, lies within radius of polyline."""
+    segments = [(polyline[k - 1], polyline[k]) for k in range(1, len(polyline))]
+    for k in range(1, len(path)):
+        p, q = path[k - 1], path[k]
+        x0, y0, x1, y1 = _bbox((p, q))
+        reach_box = (x0 - radius, y0 - radius, x1 + radius, y1 + radius)
+        candidates = (_capsule_span(p, q, a, b, radius) for a, b in segments if _bboxes_touch(reach_box, _bbox((a, b))))
+        reach = 0.0
+        for lo, hi in sorted(span for span in candidates if span is not None):
+            if lo > reach + 1e-9:
+                return False
+            reach = max(reach, hi)
+        if reach < 1.0 - 1e-9:
+            return False
+    return True
+
+
+def _counted_hits(hits: list, first: list, second: list, distance: float) -> list:
+    """The weave rule for one wire pair. Hits are (segment index on first, parameter on it, intersection), sorted
+    along first; consecutive hits join one group while first's path between them stays within distance of second.
+    A group of k hits is k mod 2 crossings (an even group weaves back to the same order), kept as its last hit."""
+    hits = sorted(hits, key=lambda h: (h[0], h[1]))
+    # A crossing on a polyline vertex is found once per adjacent segment; it is one crossing.
+    hits = [h for k, h in enumerate(hits) if k == 0 or not _near(h[2][0], hits[k - 1][2][0], 0.5)]
+    counted = []
+    size = 1
+    for (a1, _, h1), (a2, _, h2) in zip(hits, hits[1:]):
+        if _path_within([h1[0], *first[a1:a2], h2[0]], second, distance):
+            size += 1
+            continue
+        if size % 2:
+            counted.append(h1)
+        size = 1
+    if size % 2:
+        counted.append(hits[-1][2])
+    return counted
+
+
+def _crossings(wires: list[dict], cell: float = 128.0, weave: float = WEAVE_DISTANCE) -> dict:
+    """Crossings_total and the per-kind counts leave out weaving (_counted_hits); crossings_raw_total counts every
+    hit and crossings_weave the difference. Crossings between wires of one source pin (one net crossing itself)
+    are also counted in crossings_same_source and left out of the clusters and the tangle. crossing_pairs holds
+    the wire pairs (as _wire_key sets) with at least one counted crossing, for crossing_tradeoff."""
     counts = {"exec_exec": 0, "exec_data": 0, "data_data": 0}
+    raw = 0
+    same_source = 0
+    pairs: set[frozenset] = set()
     angles: list[float] = []
+    points: list[tuple] = []
     boxes = [_bbox(w["points"]) if len(w["points"]) >= 2 else None for w in wires]
     for i, first in enumerate(wires):
         if boxes[i] is None:
             continue
         for j in range(i + 1, len(wires)):
             second = wires[j]
-            if boxes[j] is None or not _bboxes_touch(boxes[i], boxes[j]):
+            if boxes[j] is None or not _bboxes_touch(boxes[i], boxes[j]) or _same_lane_net(first, second):
                 continue
             terminals = [
                 t
@@ -242,6 +411,7 @@ def _crossings(wires: list[dict]) -> dict:
                 if any(_near(t, s) for s in (second["points"][0], second["points"][-1]))
             ]
             pa, pb = first["points"], second["points"]
+            hits = []
             for a in range(1, len(pa)):
                 seg_a = (pa[a - 1], pa[a])
                 box_a = _bbox(seg_a)
@@ -252,27 +422,54 @@ def _crossings(wires: list[dict]) -> dict:
                     hit = _segment_intersection(seg_a[0], seg_a[1], seg_b[0], seg_b[1])
                     if hit is None or any(_near(hit[0], t) for t in terminals):
                         continue
-                    kind = (
-                        "exec_exec"
-                        if first["exec"] and second["exec"]
-                        else ("data_data" if not first["exec"] and not second["exec"] else "exec_data")
-                    )
-                    counts[kind] += 1
-                    (ux, uy), (vx, vy) = hit[1], hit[2]
-                    cosine = abs(ux * vx + uy * vy) / max(1e-12, math.hypot(ux, uy) * math.hypot(vx, vy))
-                    angles.append(math.degrees(math.acos(min(1.0, cosine))))
+                    hits.append((a, _hit_parameter(seg_a[0], hit), hit))
+            if not hits:
+                continue
+            raw += len(hits)
+            kind = (
+                "exec_exec"
+                if first["exec"] and second["exec"]
+                else ("data_data" if not first["exec"] and not second["exec"] else "exec_data")
+            )
+            counted = _counted_hits(hits, pa, pb, weave)
+            if counted:
+                pairs.add(frozenset((_wire_key(first), _wire_key(second))))
+            for hit in counted:
+                counts[kind] += 1
+                if _same_source(first, second):
+                    same_source += 1
+                else:
+                    points.append(hit[0])
+                (ux, uy), (vx, vy) = hit[1], hit[2]
+                cosine = abs(ux * vx + uy * vy) / max(1e-12, math.hypot(ux, uy) * math.hypot(vx, vy))
+                angles.append(math.degrees(math.acos(min(1.0, cosine))))
+    clusters, tangle = _crossing_clusters(points, cell)
+    total = sum(counts.values())
     return {
         "crossings_exec_exec": counts["exec_exec"],
         "crossings_exec_data": counts["exec_data"],
         "crossings_data_data": counts["data_data"],
-        "crossings_total": sum(counts.values()),
+        "crossings_total": total,
+        "crossings_raw_total": raw,
+        "crossings_weave": raw - total,
         "crossing_angle_mean_deg": sum(angles) / len(angles) if angles else None,
+        "crossings_same_source": same_source,
+        "crossing_clusters": clusters,
+        "crossing_tangle": tangle,
+        "crossing_pairs": frozenset(pairs),
     }
 
 
-def measure(state: dict, cell: float = 128.0, long_wire_cells: float = LONG_WIRE_CELLS) -> dict:
+def measure(
+    state: dict, cell: float = 128.0, long_wire_cells: float = LONG_WIRE_CELLS, wire_shape: str = WIRE_SHAPE
+) -> dict:
+    """Every wire metric below reads w["points"], which here is the wire_shape path (_wire_path). conventions()
+    reads the state itself; it uses only pin anchors and reroute centres."""
+    if wire_shape not in WIRE_SHAPES:
+        raise ValueError(f"wire_shape must be one of {WIRE_SHAPES}, not {wire_shape!r}")
     nodes = state.get("nodes", [])
-    wires = [w for w in state.get("wires", []) if len(w.get("points", [])) >= 2]
+    paths = [(w, _wire_path(w, wire_shape)) for w in state.get("wires", [])]
+    wires = [dict(w, points=path) for w, path in paths if len(path) >= 2]
     semantic = _semantic(nodes)
     result: dict = {"nodes": len(semantic), "wires": len(wires)}
 
@@ -310,7 +507,7 @@ def measure(state: dict, cell: float = 128.0, long_wire_cells: float = LONG_WIRE
             if any(_segment_hits_rect(pts[k - 1], pts[k], rect) for k in range(1, len(pts))):
                 hits += 1
     result["wire_through_node"] = hits
-    result.update(_crossings(wires))
+    result.update(_crossings(wires, cell))
 
     backward = {"exec": [0, 0.0], "data": [0, 0.0]}
     forward = 0
@@ -562,6 +759,79 @@ def compare_states(before: dict, after: dict) -> dict:
         "displacement_max": max(moves, default=0.0),
         "orthogonal_order_preserved": preserved / pairs if pairs else 1.0,
     }
+
+
+def _is_state(state: object) -> bool:
+    return isinstance(state, dict) and isinstance(state.get("nodes"), list) and isinstance(state.get("wires"), list)
+
+
+def _route(wire: dict) -> tuple[int, tuple]:
+    """Knot count and ordered waypoints between the pins; dumps without "logical" have no waypoints."""
+    return int(wire.get("knots", 0)), tuple(tuple(p) for p in (wire.get("logical") or [])[1:-1])
+
+
+def _same_route(a: tuple[int, tuple], b: tuple[int, tuple]) -> bool:
+    return a[0] == b[0] and len(a[1]) == len(b[1]) and all(_near(p, q, EPS) for p, q in zip(a[1], b[1]))
+
+
+def _unmatched(routes: list, others: list) -> int:
+    """Routes with no equal route in others, each of others matched at most once."""
+    remaining = list(others)
+    count = 0
+    for route in routes:
+        match = next((i for i, other in enumerate(remaining) if _same_route(route, other)), None)
+        if match is None:
+            count += 1
+        else:
+            del remaining[match]
+    return count
+
+
+def _routes_by_wire(state: dict) -> dict[tuple, list]:
+    grouped: dict[tuple, list] = {}
+    for wire in state["wires"]:
+        grouped.setdefault(_wire_key(wire), []).append(_route(wire))
+    return grouped
+
+
+def _rerouted_wires(after: dict, second: dict) -> int:
+    """Per endpoint pair: routes removed plus routes added, so a changed route counts 2."""
+    old, new = _routes_by_wire(after), _routes_by_wire(second)
+    return sum(
+        _unmatched(old.get(key, []), new.get(key, [])) + _unmatched(new.get(key, []), old.get(key, []))
+        for key in old.keys() | new.keys()
+    )
+
+
+def second_pass_changes(after: dict | None, second: dict | None) -> int | None:
+    """Changes between two presses, or None when either state is missing (not evaluated, never equal)."""
+    if not _is_state(after) or not _is_state(second):
+        return None
+
+    def generated_knot(node: dict) -> bool:
+        return node.get("kind") == "knot" and bool(node.get("generated"))
+
+    # WHY: authored knots keep their ids, so a swap of two hand-placed knots shows as two moves.
+    def boxes(state: dict) -> dict:
+        return {
+            n["id"]: (n["x"], n["y"], n.get("w") or 0.0, n.get("h") or 0.0)
+            for n in state["nodes"]
+            if not generated_knot(n)
+        }
+
+    def same(a: tuple | None, b: tuple | None) -> bool:
+        return a is not None and b is not None and all(abs(p - q) <= EPS for p, q in zip(a, b))
+
+    # WHY: generated knots are matched by position, because a second press may recreate one under a new id.
+    def knots(state: dict) -> Counter:
+        return Counter((n["x"], n["y"]) for n in state["nodes"] if generated_knot(n))
+
+    def difference(a: Counter, b: Counter) -> int:
+        return sum(((a - b) + (b - a)).values())
+
+    old, new = boxes(after), boxes(second)
+    moved = sum(1 for key in old.keys() | new.keys() if not same(old.get(key), new.get(key)))
+    return moved + difference(knots(after), knots(second)) + _rerouted_wires(after, second)
 
 
 def compare_metrics(before: dict, after: dict, tolerance: float = 1e-9) -> dict:

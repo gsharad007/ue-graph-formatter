@@ -13,17 +13,22 @@
 #include "EdGraphSchema_K2.h"
 #include "FormatterSettings.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "Interfaces/IPluginManager.h"
 #include "K2/GraphGeometrySnapshot.h"
 #include "K2/K2RerouteRouter.h"
 #include "K2Node_Knot.h"
+
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "Templates/ValueOrError.h"
 
 namespace GraphFormatter::Benchmark
 {
@@ -34,8 +39,37 @@ constexpr double FallbackNodeHeight = 80.0;
 constexpr double FallbackPinTop = 32.0;
 constexpr double FallbackPinPitch = 24.0;
 constexpr double PortExtent = 1.0;
+constexpr double PointTolerance = 0.5;
 constexpr int32 ExecutionEdgePriority = 1000;
 constexpr int32 DataEdgePriority = 1;
+constexpr int32 MinimumElkNodes = 2;
+// WHY: estimate, not measured; it only has to exceed a normal elkjs run by a wide margin.
+constexpr double DefaultElkTimeoutSeconds = 60.0;
+constexpr float BoundedProcessPollSeconds = 0.01f;
+
+TAutoConsoleVariable<float> CVarElkTimeoutSeconds(
+	TEXT("GraphFormatter.ElkTimeoutSeconds"),
+	static_cast<float>(DefaultElkTimeoutSeconds),
+	TEXT("Seconds the Compare window waits for the elkjs Node.js process before stopping it. Values <= 0 use the default.")
+);
+
+enum class EPinOffsetSource : uint8
+{
+	Estimated,
+	Measured,
+};
+
+enum class EElkFileLifetime : uint8
+{
+	DeleteAfterRun,
+	Keep,
+};
+
+struct FElkPinOffset
+{
+	FVector2D Offset = FVector2D::ZeroVector;
+	EPinOffsetSource Source = EPinOffsetSource::Estimated;
+};
 
 struct FElkNodeBinding
 {
@@ -68,7 +102,41 @@ struct FElkFiles
 	FString Input;
 	FString Output;
 	FString ProcessLog;
-	bool bPersistent = false;
+	EElkFileLifetime Lifetime = EElkFileLifetime::DeleteAfterRun;
+};
+
+struct FElkResources
+{
+	FString Script;
+	FString WorkingDirectory;
+};
+
+struct FElkSpacing
+{
+	double NodeNode = 0.0;
+	double BetweenLayers = 0.0;
+	double Components = 0.0;
+	double EdgeNode = 0.0;
+	double EdgeEdge = 0.0;
+};
+
+struct FElkOutputPositions
+{
+	TMap<FString, FVector2D> ById;
+	FVector2D Minimum = FVector2D(TNumericLimits<double>::Max(), TNumericLimits<double>::Max());
+};
+
+struct FElkNodePlacement
+{
+	FVector2D Translation = FVector2D::ZeroVector;
+	int32 PositionedNodes = 0;
+};
+
+struct FElkRoutePlan
+{
+	K2::FReroutePlan Plan;
+	int32 EdgesWithRoutes = 0;
+	int32 KnotLimitRejections = 0;
 };
 
 [[nodiscard]]
@@ -104,17 +172,16 @@ int32 DirectionOrdinal(const UEdGraphPin& Pin)
 }
 
 [[nodiscard]]
-FVector2D ResolvePinOffset(
-	const UEdGraphPin& Pin, const FVector2D NodeSize, const K2::FGraphGeometrySnapshot& Geometry, bool& bOutMeasured
-)
+bool IsKnotPin(const UEdGraphPin& Pin)
 {
-	bOutMeasured = false;
-	if (const K2::FGraphPinGeometrySnapshot* PinGeometry = Geometry.FindPin(&Pin))
-	{
-		bOutMeasured = true;
-		return PinGeometry->NodeOffset;
-	}
-	if (Pin.GetOwningNodeUnchecked() && Pin.GetOwningNodeUnchecked()->IsA<UK2Node_Knot>()) { return NodeSize * 0.5; }
+	const UEdGraphNode* Owner = Pin.GetOwningNodeUnchecked();
+	return Owner != nullptr && Owner->IsA<UK2Node_Knot>();
+}
+
+[[nodiscard]]
+FVector2D EstimatePinOffset(const UEdGraphPin& Pin, const FVector2D NodeSize)
+{
+	if (IsKnotPin(Pin)) { return NodeSize * 0.5; }
 	const double MaximumY = FMath::Max(FallbackPinTop, NodeSize.Y - FallbackPinPitch * 0.5);
 	const double Y = FMath::Clamp(
 		FallbackPinTop + static_cast<double>(DirectionOrdinal(Pin)) * FallbackPinPitch, FallbackPinTop, MaximumY
@@ -123,13 +190,22 @@ FVector2D ResolvePinOffset(
 }
 
 [[nodiscard]]
+FElkPinOffset ResolvePinOffset(const UEdGraphPin& Pin, const FVector2D NodeSize, const K2::FGraphGeometrySnapshot& Geometry)
+{
+	if (const K2::FGraphPinGeometrySnapshot* PinGeometry = Geometry.FindPin(&Pin))
+	{
+		return FElkPinOffset{ PinGeometry->NodeOffset, EPinOffsetSource::Measured };
+	}
+	return FElkPinOffset{ EstimatePinOffset(Pin, NodeSize), EPinOffsetSource::Estimated };
+}
+
+[[nodiscard]]
 FVector2D ResolvePinAnchor(const UEdGraphPin& Pin, const K2::FGraphGeometrySnapshot& Geometry)
 {
 	const UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
 	if (Node == nullptr) { return FVector2D::ZeroVector; }
-	bool bMeasured = false;
 	return FVector2D(Node->NodePosX, Node->NodePosY)
-		 + ResolvePinOffset(Pin, ResolveNodeSize(*Node, Geometry), Geometry, bMeasured);
+		 + ResolvePinOffset(Pin, ResolveNodeSize(*Node, Geometry), Geometry).Offset;
 }
 
 [[nodiscard]]
@@ -160,19 +236,29 @@ double RoundUpToGrid(const double Value, const double GridSize) noexcept
 { return FMath::CeilToDouble(Value / GridSize) * GridSize; }
 
 [[nodiscard]]
-TSharedRef<FJsonObject> MakeRootOptions(const UFormatterSettings& Settings)
-{
-	const double GridSize = FMath::Max(1.0, static_cast<double>(Settings.K2LayoutCellSize));
-	const double HorizontalSpacing =
-		RoundUpToGrid(FMath::Max(static_cast<double>(Settings.K2HorizontalSpacing), GridSize) + GridSize, GridSize);
-	const double VerticalSpacing =
-		RoundUpToGrid(FMath::Max(static_cast<double>(Settings.K2VerticalSpacing), GridSize) + GridSize, GridSize);
-	const double ComponentSpacing =
-		RoundUpToGrid(FMath::Max(static_cast<double>(Settings.K2ComponentSpacing), GridSize * 2.0) + GridSize, GridSize);
-	const double EdgeNodeSpacing = FMath::Max(static_cast<double>(Settings.K2ObstacleClearance), GridSize * 0.5);
-	const double EdgeEdgeSpacing = FMath::Max(static_cast<double>(Settings.K2RoutingChannelSpacing), GridSize * 0.25);
+double Snap(const double Value, const double GridSize) noexcept
+{ return FMath::RoundToDouble(Value / GridSize) * GridSize; }
 
-	const TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
+[[nodiscard]]
+double ElkGridSize(const UFormatterSettings& Settings)
+{ return FMath::Max(1.0, static_cast<double>(Settings.K2LayoutCellSize)); }
+
+[[nodiscard]]
+FElkSpacing ElkSpacingFor(const UFormatterSettings& Settings)
+{
+	const double GridSize = ElkGridSize(Settings);
+	FElkSpacing Spacing;
+	Spacing.BetweenLayers =
+		RoundUpToGrid(FMath::Max(static_cast<double>(Settings.K2HorizontalSpacing), GridSize) + GridSize, GridSize);
+	Spacing.NodeNode = RoundUpToGrid(GridSize + GridSize, GridSize);
+	Spacing.Components = RoundUpToGrid(GridSize * 2.0 + GridSize, GridSize);
+	Spacing.EdgeNode = FMath::Max(static_cast<double>(Settings.K2ObstacleClearance), GridSize * 0.5);
+	Spacing.EdgeEdge = FMath::Max(static_cast<double>(Settings.K2RoutingChannelSpacing), GridSize * 0.25);
+	return Spacing;
+}
+
+void AddLayeredStrategyOptions(const TSharedRef<FJsonObject>& Options)
+{
 	AddStringOption(Options, TEXT("org.eclipse.elk.algorithm"), TEXT("layered"));
 	AddStringOption(Options, TEXT("org.eclipse.elk.direction"), TEXT("RIGHT"));
 	AddStringOption(Options, TEXT("org.eclipse.elk.edgeRouting"), TEXT("ORTHOGONAL"));
@@ -192,184 +278,241 @@ TSharedRef<FJsonObject> MakeRootOptions(const UFormatterSettings& Settings)
 	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.considerModelOrder.crossingCounterNodeInfluence"), 0.001);
 	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.considerModelOrder.crossingCounterPortInfluence"), 0.001);
 	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.thoroughness"), 20.0);
-	AddNumberOption(Options, TEXT("org.eclipse.elk.spacing.nodeNode"), VerticalSpacing);
-	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.spacing.nodeNodeBetweenLayers"), HorizontalSpacing);
-	AddNumberOption(Options, TEXT("org.eclipse.elk.spacing.componentComponent"), ComponentSpacing);
-	AddNumberOption(Options, TEXT("org.eclipse.elk.spacing.edgeNode"), EdgeNodeSpacing);
-	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.spacing.edgeNodeBetweenLayers"), EdgeNodeSpacing);
-	AddNumberOption(Options, TEXT("org.eclipse.elk.spacing.edgeEdge"), EdgeEdgeSpacing);
-	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.spacing.edgeEdgeBetweenLayers"), EdgeEdgeSpacing);
+}
+
+void AddSpacingOptions(const TSharedRef<FJsonObject>& Options, const FElkSpacing& Spacing)
+{
+	AddNumberOption(Options, TEXT("org.eclipse.elk.spacing.nodeNode"), Spacing.NodeNode);
+	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.spacing.nodeNodeBetweenLayers"), Spacing.BetweenLayers);
+	AddNumberOption(Options, TEXT("org.eclipse.elk.spacing.componentComponent"), Spacing.Components);
+	AddNumberOption(Options, TEXT("org.eclipse.elk.spacing.edgeNode"), Spacing.EdgeNode);
+	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.spacing.edgeNodeBetweenLayers"), Spacing.EdgeNode);
+	AddNumberOption(Options, TEXT("org.eclipse.elk.spacing.edgeEdge"), Spacing.EdgeEdge);
+	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.spacing.edgeEdgeBetweenLayers"), Spacing.EdgeEdge);
+}
+
+[[nodiscard]]
+TSharedRef<FJsonObject> MakeRootOptions(const UFormatterSettings& Settings)
+{
+	const TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
+	AddLayeredStrategyOptions(Options);
+	AddSpacingOptions(Options, ElkSpacingFor(Settings));
 	AddStringOption(Options, TEXT("org.eclipse.elk.padding"), TEXT("[top=0,left=0,bottom=0,right=0]"));
 	return Options;
 }
 
 [[nodiscard]]
-TSharedRef<FJsonObject> MakeNodeJson(
-	const FElkNodeBinding& Binding,
-	const K2::FGraphGeometrySnapshot& Geometry,
-	TMap<const UEdGraphPin*, FString>& OutPortIds,
-	int32& OutSubmittedPorts,
-	int32& OutMeasuredPorts
-)
+TSharedRef<FJsonObject> MakeNodeOptions(const UEdGraphNode& Node)
 {
-	const TSharedRef<FJsonObject> NodeJson = MakeShared<FJsonObject>();
-	NodeJson->SetStringField(TEXT("id"), Binding.Id);
-	NodeJson->SetNumberField(TEXT("x"), Binding.Node->NodePosX);
-	NodeJson->SetNumberField(TEXT("y"), Binding.Node->NodePosY);
-	NodeJson->SetNumberField(TEXT("width"), Binding.Size.X);
-	NodeJson->SetNumberField(TEXT("height"), Binding.Size.Y);
-
+	const TCHAR* LayerConstraintKey = TEXT("org.eclipse.elk.layered.layering.layerConstraint");
 	const TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
 	AddStringOption(Options, TEXT("org.eclipse.elk.portConstraints"), TEXT("FIXED_POS"));
-	const bool bHasIncomingExecution = HasLinkedExecutionPin(*Binding.Node, EGPD_Input);
-	const bool bHasOutgoingExecution = HasLinkedExecutionPin(*Binding.Node, EGPD_Output);
+	const bool bHasIncomingExecution = HasLinkedExecutionPin(Node, EGPD_Input);
+	const bool bHasOutgoingExecution = HasLinkedExecutionPin(Node, EGPD_Output);
 	if (!bHasIncomingExecution && bHasOutgoingExecution)
 	{
-		AddStringOption(Options, TEXT("org.eclipse.elk.layered.layering.layerConstraint"), TEXT("FIRST"));
+		AddStringOption(Options, LayerConstraintKey, TEXT("FIRST"));
 	}
 	else if (bHasIncomingExecution && !bHasOutgoingExecution)
 	{
-		AddStringOption(Options, TEXT("org.eclipse.elk.layered.layering.layerConstraint"), TEXT("LAST"));
+		AddStringOption(Options, LayerConstraintKey, TEXT("LAST"));
 	}
-	NodeJson->SetObjectField(TEXT("layoutOptions"), Options);
-
-	TArray<TSharedPtr<FJsonValue>> Ports;
-	for (UEdGraphPin* Pin : Binding.Node->Pins)
-	{
-		if (Pin == nullptr || Pin->LinkedTo.IsEmpty()) { continue; }
-		bool bMeasured = false;
-		const FVector2D Offset = ResolvePinOffset(*Pin, Binding.Size, Geometry, bMeasured);
-		const FString PortId = FString::Printf(TEXT("%s_p%d"), *Binding.Id, Ports.Num());
-		OutPortIds.Add(Pin, PortId);
-
-		const TSharedRef<FJsonObject> PortJson = MakeShared<FJsonObject>();
-		PortJson->SetStringField(TEXT("id"), PortId);
-		PortJson->SetNumberField(
-			TEXT("x"), Pin->Direction == EGPD_Input ? -PortExtent * 0.5 : Binding.Size.X - PortExtent * 0.5
-		);
-		PortJson->SetNumberField(
-			TEXT("y"), FMath::Clamp(Offset.Y - PortExtent * 0.5, -PortExtent * 0.5, Binding.Size.Y - PortExtent * 0.5)
-		);
-		PortJson->SetNumberField(TEXT("width"), PortExtent);
-		PortJson->SetNumberField(TEXT("height"), PortExtent);
-		const TSharedRef<FJsonObject> PortOptions = MakeShared<FJsonObject>();
-		AddStringOption(
-			PortOptions, TEXT("org.eclipse.elk.port.side"), Pin->Direction == EGPD_Input ? TEXT("WEST") : TEXT("EAST")
-		);
-		AddNumberOption(PortOptions, TEXT("org.eclipse.elk.port.index"), DirectionOrdinal(*Pin));
-		PortJson->SetObjectField(TEXT("layoutOptions"), PortOptions);
-		Ports.Add(MakeShared<FJsonValueObject>(PortJson));
-		++OutSubmittedPorts;
-		OutMeasuredPorts += bMeasured ? 1 : 0;
-	}
-	NodeJson->SetArrayField(TEXT("ports"), Ports);
-	return NodeJson;
+	return Options;
 }
 
 [[nodiscard]]
-FElkProblem BuildProblem(UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry, const UFormatterSettings& Settings)
+TSharedRef<FJsonObject> MakePortOptions(const UEdGraphPin& Pin)
 {
-	FElkProblem Problem;
-	TArray<UEdGraphNode*> OrderedNodes;
+	const TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
+	AddStringOption(Options, TEXT("org.eclipse.elk.port.side"), Pin.Direction == EGPD_Input ? TEXT("WEST") : TEXT("EAST"));
+	AddNumberOption(Options, TEXT("org.eclipse.elk.port.index"), DirectionOrdinal(Pin));
+	return Options;
+}
+
+[[nodiscard]]
+TSharedRef<FJsonObject> MakePortJson(
+	const UEdGraphPin& Pin, const FElkNodeBinding& Binding, const FString& PortId, const double OffsetY
+)
+{
+	const double HalfPort = PortExtent * 0.5;
+	const TSharedRef<FJsonObject> PortJson = MakeShared<FJsonObject>();
+	PortJson->SetStringField(TEXT("id"), PortId);
+	PortJson->SetNumberField(TEXT("x"), Pin.Direction == EGPD_Input ? -HalfPort : Binding.Size.X - HalfPort);
+	PortJson->SetNumberField(TEXT("y"), FMath::Clamp(OffsetY - HalfPort, -HalfPort, Binding.Size.Y - HalfPort));
+	PortJson->SetNumberField(TEXT("width"), PortExtent);
+	PortJson->SetNumberField(TEXT("height"), PortExtent);
+	PortJson->SetObjectField(TEXT("layoutOptions"), MakePortOptions(Pin));
+	return PortJson;
+}
+
+[[nodiscard]]
+TSharedRef<FJsonObject> MakeEdgeJson(const FElkEdgeBinding& Binding, const FString& SourcePort, const FString& TargetPort)
+{
+	const double Priority = Binding.bExecution ? ExecutionEdgePriority : DataEdgePriority;
+	const TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
+	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.priority.direction"), Priority);
+	AddNumberOption(Options, TEXT("org.eclipse.elk.layered.priority.straightness"), Priority);
+	const TSharedRef<FJsonObject> EdgeJson = MakeShared<FJsonObject>();
+	EdgeJson->SetStringField(TEXT("id"), Binding.Id);
+	EdgeJson->SetArrayField(TEXT("sources"), { MakeShared<FJsonValueString>(SourcePort) });
+	EdgeJson->SetArrayField(TEXT("targets"), { MakeShared<FJsonValueString>(TargetPort) });
+	EdgeJson->SetObjectField(TEXT("layoutOptions"), Options);
+	return EdgeJson;
+}
+
+[[nodiscard]]
+bool IsBeforeInModelOrder(const UEdGraphNode& Left, const UEdGraphNode& Right)
+{
+	if (Left.NodePosY != Right.NodePosY) { return Left.NodePosY < Right.NodePosY; }
+	if (Left.NodePosX != Right.NodePosX) { return Left.NodePosX < Right.NodePosX; }
+	return NodeStableKey(Left) < NodeStableKey(Right);
+}
+
+[[nodiscard]]
+TArray<UEdGraphNode*> CollectNodesInModelOrder(UEdGraph& Graph)
+{
+	TArray<UEdGraphNode*> Nodes;
 	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
 	{
 		UEdGraphNode* Node = NodePointer.Get();
-		if (Node != nullptr && !Node->IsA<UEdGraphNode_Comment>()) { OrderedNodes.Add(Node); }
+		if (Node != nullptr && !Node->IsA<UEdGraphNode_Comment>()) { Nodes.Add(Node); }
 	}
-	OrderedNodes.Sort(
-		[](const UEdGraphNode& Left, const UEdGraphNode& Right)
-		{
-			if (Left.NodePosY != Right.NodePosY) { return Left.NodePosY < Right.NodePosY; }
-			if (Left.NodePosX != Right.NodePosX) { return Left.NodePosX < Right.NodePosX; }
-			return NodeStableKey(Left) < NodeStableKey(Right);
-		}
-	);
+	Nodes.Sort([](const UEdGraphNode& Left, const UEdGraphNode& Right) { return IsBeforeInModelOrder(Left, Right); });
+	return Nodes;
+}
 
-	TMap<const UEdGraphNode*, FString> NodeIds;
-	TArray<TSharedPtr<FJsonValue>> Children;
-	TMap<const UEdGraphPin*, FString> PortIds;
-	for (int32 Index = 0; Index < OrderedNodes.Num(); ++Index)
+class FElkProblemBuilder
+{
+public:
+	explicit FElkProblemBuilder(const K2::FGraphGeometrySnapshot& InGeometry)
+		: Geometry(InGeometry)
+	{
+	}
+
+	[[nodiscard]]
+	FElkProblem Build(UEdGraph& Graph, const UFormatterSettings& Settings)
+	{
+		for (UEdGraphNode* Node : CollectNodesInModelOrder(Graph))
+		{
+			AddNode(*Node);
+		}
+		for (const FElkNodeBinding& Binding : Problem.Nodes)
+		{
+			AddNodeEdges(Binding);
+		}
+		Problem.Json->SetStringField(TEXT("id"), TEXT("root"));
+		Problem.Json->SetObjectField(TEXT("layoutOptions"), MakeRootOptions(Settings));
+		Problem.Json->SetArrayField(TEXT("children"), Children);
+		Problem.Json->SetArrayField(TEXT("edges"), EdgeValues);
+		return MoveTemp(Problem);
+	}
+
+private:
+	void AddNode(UEdGraphNode& Node)
 	{
 		FElkNodeBinding& Binding = Problem.Nodes.AddDefaulted_GetRef();
-		Binding.Id = FString::Printf(TEXT("n%d"), Index);
-		Binding.Node = OrderedNodes[Index];
-		Binding.Size = ResolveNodeSize(*Binding.Node, Geometry);
-		NodeIds.Add(Binding.Node, Binding.Id);
-		Children.Add(
-			MakeShared<FJsonValueObject>(MakeNodeJson(Binding, Geometry, PortIds, Problem.SubmittedPorts, Problem.MeasuredPorts))
-		);
+		Binding.Id = FString::Printf(TEXT("n%d"), Problem.Nodes.Num() - 1);
+		Binding.Node = &Node;
+		Binding.Size = ResolveNodeSize(Node, Geometry);
+		NodeIds.Add(&Node, Binding.Id);
+		Children.Add(MakeShared<FJsonValueObject>(MakeNodeJson(Binding)));
 	}
 
-	TArray<TSharedPtr<FJsonValue>> Edges;
-	for (FElkNodeBinding& NodeBinding : Problem.Nodes)
+	[[nodiscard]]
+	TSharedRef<FJsonObject> MakeNodeJson(const FElkNodeBinding& Binding)
 	{
-		for (UEdGraphPin* OutputPin : NodeBinding.Node->Pins)
+		const TSharedRef<FJsonObject> NodeJson = MakeShared<FJsonObject>();
+		NodeJson->SetStringField(TEXT("id"), Binding.Id);
+		NodeJson->SetNumberField(TEXT("x"), Binding.Node->NodePosX);
+		NodeJson->SetNumberField(TEXT("y"), Binding.Node->NodePosY);
+		NodeJson->SetNumberField(TEXT("width"), Binding.Size.X);
+		NodeJson->SetNumberField(TEXT("height"), Binding.Size.Y);
+		NodeJson->SetObjectField(TEXT("layoutOptions"), MakeNodeOptions(*Binding.Node));
+		NodeJson->SetArrayField(TEXT("ports"), MakePorts(Binding));
+		return NodeJson;
+	}
+
+	[[nodiscard]]
+	TArray<TSharedPtr<FJsonValue>> MakePorts(const FElkNodeBinding& Binding)
+	{
+		TArray<TSharedPtr<FJsonValue>> Ports;
+		for (const UEdGraphPin* Pin : Binding.Node->Pins)
+		{
+			if (Pin == nullptr || Pin->LinkedTo.IsEmpty()) { continue; }
+			const FElkPinOffset Offset = ResolvePinOffset(*Pin, Binding.Size, Geometry);
+			const FString PortId = FString::Printf(TEXT("%s_p%d"), *Binding.Id, Ports.Num());
+			PortIds.Add(Pin, PortId);
+			Ports.Add(MakeShared<FJsonValueObject>(MakePortJson(*Pin, Binding, PortId, Offset.Offset.Y)));
+			++Problem.SubmittedPorts;
+			Problem.MeasuredPorts += Offset.Source == EPinOffsetSource::Measured ? 1 : 0;
+		}
+		return Ports;
+	}
+
+	[[nodiscard]]
+	bool IsSubmittedEdge(const UEdGraphPin& OutputPin, const UEdGraphPin& InputPin) const
+	{
+		return InputPin.Direction == EGPD_Input && NodeIds.Contains(InputPin.GetOwningNodeUnchecked())
+			&& PortIds.Contains(&OutputPin) && PortIds.Contains(&InputPin);
+	}
+
+	void AddNodeEdges(const FElkNodeBinding& Binding)
+	{
+		for (UEdGraphPin* OutputPin : Binding.Node->Pins)
 		{
 			if (OutputPin == nullptr || OutputPin->Direction != EGPD_Output) { continue; }
 			for (UEdGraphPin* InputPin : OutputPin->LinkedTo)
 			{
-				if (InputPin == nullptr || InputPin->Direction != EGPD_Input
-					|| !NodeIds.Contains(InputPin->GetOwningNodeUnchecked()))
-				{
-					continue;
-				}
-				const FString* SourcePort = PortIds.Find(OutputPin);
-				const FString* TargetPort = PortIds.Find(InputPin);
-				if (SourcePort == nullptr || TargetPort == nullptr) { continue; }
-
-				FElkEdgeBinding& EdgeBinding = Problem.Edges.AddDefaulted_GetRef();
-				EdgeBinding.Id = FString::Printf(TEXT("e%d"), Problem.Edges.Num() - 1);
-				EdgeBinding.OutputPin = OutputPin;
-				EdgeBinding.InputPin = InputPin;
-				EdgeBinding.bExecution = IsExecutionPin(*OutputPin) && IsExecutionPin(*InputPin);
-
-				const TSharedRef<FJsonObject> EdgeJson = MakeShared<FJsonObject>();
-				EdgeJson->SetStringField(TEXT("id"), EdgeBinding.Id);
-				EdgeJson->SetArrayField(TEXT("sources"), { MakeShared<FJsonValueString>(*SourcePort) });
-				EdgeJson->SetArrayField(TEXT("targets"), { MakeShared<FJsonValueString>(*TargetPort) });
-				const TSharedRef<FJsonObject> EdgeOptions = MakeShared<FJsonObject>();
-				AddNumberOption(
-					EdgeOptions,
-					TEXT("org.eclipse.elk.layered.priority.direction"),
-					EdgeBinding.bExecution ? ExecutionEdgePriority : DataEdgePriority
-				);
-				AddNumberOption(
-					EdgeOptions,
-					TEXT("org.eclipse.elk.layered.priority.straightness"),
-					EdgeBinding.bExecution ? ExecutionEdgePriority : DataEdgePriority
-				);
-				EdgeJson->SetObjectField(TEXT("layoutOptions"), EdgeOptions);
-				Edges.Add(MakeShared<FJsonValueObject>(EdgeJson));
+				if (InputPin != nullptr && IsSubmittedEdge(*OutputPin, *InputPin)) { AddEdge(*OutputPin, *InputPin); }
 			}
 		}
 	}
 
-	Problem.Json->SetStringField(TEXT("id"), TEXT("root"));
-	Problem.Json->SetObjectField(TEXT("layoutOptions"), MakeRootOptions(Settings));
-	Problem.Json->SetArrayField(TEXT("children"), Children);
-	Problem.Json->SetArrayField(TEXT("edges"), Edges);
-	return Problem;
-}
+	void AddEdge(UEdGraphPin& OutputPin, UEdGraphPin& InputPin)
+	{
+		FElkEdgeBinding& Binding = Problem.Edges.AddDefaulted_GetRef();
+		Binding.Id = FString::Printf(TEXT("e%d"), Problem.Edges.Num() - 1);
+		Binding.OutputPin = &OutputPin;
+		Binding.InputPin = &InputPin;
+		Binding.bExecution = IsExecutionPin(OutputPin) && IsExecutionPin(InputPin);
+		const TSharedRef<FJsonObject> EdgeJson =
+			MakeEdgeJson(Binding, PortIds.FindChecked(&OutputPin), PortIds.FindChecked(&InputPin));
+		EdgeValues.Add(MakeShared<FJsonValueObject>(EdgeJson));
+	}
+
+	const K2::FGraphGeometrySnapshot& Geometry;
+	FElkProblem Problem;
+	TMap<const UEdGraphNode*, FString> NodeIds;
+	TMap<const UEdGraphPin*, FString> PortIds;
+	TArray<TSharedPtr<FJsonValue>> Children;
+	TArray<TSharedPtr<FJsonValue>> EdgeValues;
+};
 
 [[nodiscard]]
-bool SerializeJson(const TSharedRef<FJsonObject>& Json, FString& OutPayload)
+TValueOrError<FString, FString> SerializeProblem(const FElkProblem& Problem)
 {
-	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&OutPayload);
-	return FJsonSerializer::Serialize(Json, Writer);
+	FString Payload;
+	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Payload);
+	if (!FJsonSerializer::Serialize(Problem.Json, Writer))
+	{
+		return MakeError(TEXT("Could not serialize the ELK input graph."));
+	}
+	return MakeValue(MoveTemp(Payload));
 }
 
 [[nodiscard]]
 FElkFiles MakeFiles(const FString& ArtifactDirectory)
 {
 	FElkFiles Files;
-	Files.bPersistent = !ArtifactDirectory.IsEmpty();
+	Files.Lifetime = ArtifactDirectory.IsEmpty() ? EElkFileLifetime::DeleteAfterRun : EElkFileLifetime::Keep;
+	const bool bKeepFiles = Files.Lifetime == EElkFileLifetime::Keep;
 	const FString RequestedDirectory =
-		Files.bPersistent ? ArtifactDirectory
-						  : FPaths::Combine(FPaths::ProjectIntermediateDir(), TEXT("GraphFormatter"), TEXT("Elk"));
+		bKeepFiles ? ArtifactDirectory
+				   : FPaths::Combine(FPaths::ProjectIntermediateDir(), TEXT("GraphFormatter"), TEXT("Elk"));
 	Files.Directory = FPaths::ConvertRelativePathToFull(RequestedDirectory);
 	FPaths::NormalizeDirectoryName(Files.Directory);
 	IFileManager::Get().MakeDirectory(*Files.Directory, true);
-	const FString Stem = Files.bPersistent ? TEXT("elk") : TEXT("elk-") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	const FString Stem = bKeepFiles ? TEXT("elk") : TEXT("elk-") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	Files.Input = FPaths::Combine(Files.Directory, Stem + TEXT("_input.json"));
 	Files.Output = FPaths::Combine(Files.Directory, Stem + TEXT("_output.json"));
 	Files.ProcessLog = FPaths::Combine(Files.Directory, Stem + TEXT("_process.txt"));
@@ -378,33 +521,41 @@ FElkFiles MakeFiles(const FString& ArtifactDirectory)
 
 void CleanupDisposableFiles(const FElkFiles& Files)
 {
-	if (Files.bPersistent) { return; }
+	if (Files.Lifetime == EElkFileLifetime::Keep) { return; }
 	IFileManager::Get().Delete(*Files.Input, false, true);
 	IFileManager::Get().Delete(*Files.Output, false, true);
 	IFileManager::Get().Delete(*Files.ProcessLog, false, true);
 }
 
 [[nodiscard]]
-bool FindElkResources(FString& OutScript, FString& OutWorkingDirectory, FString& OutError)
+TValueOrError<void, FString> SaveInput(const FString& Payload, const FElkFiles& Files)
+{
+	if (!FFileHelper::SaveStringToFile(Payload, *Files.Input, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{
+		return MakeError(FString::Printf(TEXT("Could not write ELK input '%s'."), *Files.Input));
+	}
+	return MakeValue();
+}
+
+[[nodiscard]]
+TValueOrError<FElkResources, FString> FindElkResources()
 {
 	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("GraphFormatter"));
-	if (!Plugin.IsValid())
-	{
-		OutError = TEXT("The GraphFormatter plugin directory could not be resolved.");
-		return false;
-	}
-	OutWorkingDirectory =
+	if (!Plugin.IsValid()) { return MakeError(TEXT("The GraphFormatter plugin directory could not be resolved.")); }
+	FElkResources Resources;
+	Resources.WorkingDirectory =
 		FPaths::ConvertRelativePathToFull(FPaths::Combine(Plugin->GetBaseDir(), TEXT("Resources"), TEXT("ElkJs")));
-	FPaths::NormalizeDirectoryName(OutWorkingDirectory);
-	OutScript = FPaths::Combine(OutWorkingDirectory, TEXT("run-layout.cjs"));
-	const FString Bundle = FPaths::Combine(OutWorkingDirectory, TEXT("package"), TEXT("lib"), TEXT("elk.bundled.js"));
-	if (!FPaths::FileExists(OutScript) || !FPaths::FileExists(Bundle))
+	FPaths::NormalizeDirectoryName(Resources.WorkingDirectory);
+	Resources.Script = FPaths::Combine(Resources.WorkingDirectory, TEXT("run-layout.cjs"));
+	const FString Bundle =
+		FPaths::Combine(Resources.WorkingDirectory, TEXT("package"), TEXT("lib"), TEXT("elk.bundled.js"));
+	if (!FPaths::FileExists(Resources.Script) || !FPaths::FileExists(Bundle))
 	{
-		OutError =
-			FString::Printf(TEXT("elkjs %s resources are incomplete beneath '%s'."), ElkJsVersion, *OutWorkingDirectory);
-		return false;
+		return MakeError(
+			FString::Printf(TEXT("elkjs %s resources are incomplete beneath '%s'."), ElkJsVersion, *Resources.WorkingDirectory)
+		);
 	}
-	return true;
+	return MakeValue(MoveTemp(Resources));
 }
 
 [[nodiscard]]
@@ -415,166 +566,365 @@ FString ResolveNodeExecutable()
 	return Executable.IsEmpty() ? TEXT("node") : Executable;
 }
 
+enum class EBoundedPipeState : uint8
+{
+	Open,
+	Unavailable,
+};
+
+class FBoundedChildPipe final
+{
+public:
+	FBoundedChildPipe()
+	{
+		if (!FPlatformProcess::CreatePipe(Read, Write)) { Close(); }
+	}
+
+	~FBoundedChildPipe() { Close(); }
+
+	FBoundedChildPipe(const FBoundedChildPipe&) = delete;
+	FBoundedChildPipe& operator=(const FBoundedChildPipe&) = delete;
+
+	[[nodiscard]]
+	EBoundedPipeState GetState() const noexcept
+	{ return Read != nullptr && Write != nullptr ? EBoundedPipeState::Open : EBoundedPipeState::Unavailable; }
+
+	[[nodiscard]]
+	void* GetChildEnd() const noexcept
+	{ return Write; }
+
+	void Drain()
+	{
+		TArray<uint8> Chunk;
+		if (FPlatformProcess::ReadPipeToArray(Read, Chunk)) { Bytes.Append(Chunk); }
+	}
+
+	[[nodiscard]]
+	FString ToText() const
+	{ return FString::ConstructFromPtrSize(reinterpret_cast<const UTF8CHAR*>(Bytes.GetData()), Bytes.Num()); }
+
+private:
+	void Close()
+	{
+		FPlatformProcess::ClosePipe(Read, Write);
+		Read = nullptr;
+		Write = nullptr;
+	}
+
+	void* Read = nullptr;
+	void* Write = nullptr;
+	TArray<uint8> Bytes;
+};
+
 [[nodiscard]]
-bool RunProcess(
-	const FString& NodeExecutable, const FString& Script, const FElkFiles& Files, const FString& WorkingDirectory, FString& OutError
+FProcHandle LaunchBoundedProcess(
+	const FBoundedProcessRequest& Request, const FBoundedChildPipe& StdOut, const FBoundedChildPipe& StdErr, uint32& OutProcessId
 )
 {
-	const FString Arguments = FString::Printf(TEXT("\"%s\" \"%s\" \"%s\""), *Script, *Files.Input, *Files.Output);
-	int32 ReturnCode = INDEX_NONE;
-	FString StdOut;
-	FString StdErr;
-	const bool bLaunched =
-		FPlatformProcess::ExecProcess(*NodeExecutable, *Arguments, &ReturnCode, &StdOut, &StdErr, *WorkingDirectory, true);
-	const FString ProcessLog = FString::Printf(
-		TEXT("executable=%s\nreturn_code=%d\n\n[stdout]\n%s\n\n[stderr]\n%s\n"), *NodeExecutable, ReturnCode, *StdOut, *StdErr
+	constexpr bool bLaunchDetached = false;
+	constexpr bool bLaunchHidden = true;
+	constexpr bool bLaunchReallyHidden = true;
+	constexpr int32 NormalPriority = 0;
+	const TCHAR* WorkingDirectory = Request.WorkingDirectory.IsEmpty() ? nullptr : *Request.WorkingDirectory;
+	return FPlatformProcess::CreateProc(
+		*Request.Executable,
+		*Request.Arguments,
+		bLaunchDetached,
+		bLaunchHidden,
+		bLaunchReallyHidden,
+		&OutProcessId,
+		NormalPriority,
+		WorkingDirectory,
+		StdOut.GetChildEnd(),
+		nullptr,
+		StdErr.GetChildEnd()
 	);
-	FFileHelper::SaveStringToFile(ProcessLog, *Files.ProcessLog, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
-	if (!bLaunched)
-	{
-		OutError = FString::Printf(
-			TEXT("Could not launch '%s'. Install Node.js or set GRAPHFORMATTER_ELK_NODE to its executable path."), *NodeExecutable
-		);
-		return false;
-	}
-	if (ReturnCode != 0 || !FPaths::FileExists(Files.Output))
-	{
-		OutError = FString::Printf(
-			TEXT("elkjs %s exited with code %d%s%s."),
-			ElkJsVersion,
-			ReturnCode,
-			StdErr.IsEmpty() ? TEXT("") : TEXT(": "),
-			*StdErr.TrimStartAndEnd()
-		);
-		return false;
-	}
-	return true;
 }
 
 [[nodiscard]]
-bool LoadJson(const FString& Filename, TSharedPtr<FJsonObject>& OutJson, FString& OutError)
+EBoundedProcessStatus WaitForBoundedProcess(
+	FProcHandle& Process, const double TimeoutSeconds, FBoundedChildPipe& StdOut, FBoundedChildPipe& StdErr
+)
+{
+	const double Deadline = FPlatformTime::Seconds() + TimeoutSeconds;
+	while (FPlatformProcess::IsProcRunning(Process))
+	{
+		// WHY: a child blocks once a full pipe is not read, so both pipes are drained while waiting.
+		StdOut.Drain();
+		StdErr.Drain();
+		if (FPlatformTime::Seconds() >= Deadline) { return EBoundedProcessStatus::TimedOut; }
+		FPlatformProcess::Sleep(BoundedProcessPollSeconds);
+	}
+	StdOut.Drain();
+	StdErr.Drain();
+	return EBoundedProcessStatus::Exited;
+}
+
+void FinishBoundedProcess(FProcHandle& Process, FBoundedProcessResult& Result)
+{
+	constexpr bool bKillTree = true;
+	if (Result.Status == EBoundedProcessStatus::TimedOut) { FPlatformProcess::TerminateProc(Process, bKillTree); }
+	else if (!FPlatformProcess::GetProcReturnCode(Process, &Result.ReturnCode)) { Result.ReturnCode = INDEX_NONE; }
+	FPlatformProcess::CloseProc(Process);
+}
+
+[[nodiscard]]
+FString DescribeExitFailure(const int32 ReturnCode, const FString& StdErr)
+{
+	return FString::Printf(
+		TEXT("elkjs %s exited with code %d%s%s."),
+		ElkJsVersion,
+		ReturnCode,
+		StdErr.IsEmpty() ? TEXT("") : TEXT(": "),
+		*StdErr.TrimStartAndEnd()
+	);
+}
+
+[[nodiscard]]
+double ElkTimeoutSeconds()
+{
+	const float Configured = CVarElkTimeoutSeconds.GetValueOnAnyThread();
+	return Configured > 0.0f ? static_cast<double>(Configured) : DefaultElkTimeoutSeconds;
+}
+
+void SaveProcessLog(const FString& NodeExecutable, const FBoundedProcessResult& Process, const FString& Filename)
+{
+	const FString ProcessLog = FString::Printf(
+		TEXT("executable=%s\nstatus=%s\nreturn_code=%d\n\n[stdout]\n%s\n\n[stderr]\n%s\n"),
+		*NodeExecutable,
+		DescribeBoundedProcessStatus(Process.Status),
+		Process.ReturnCode,
+		*Process.StdOut,
+		*Process.StdErr
+	);
+	FFileHelper::SaveStringToFile(ProcessLog, *Filename, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+}
+
+[[nodiscard]]
+FString DescribeLaunchFailure(const FString& NodeExecutable)
+{
+	return FString::Printf(
+		TEXT("Could not launch '%s'. Install Node.js or set GRAPHFORMATTER_ELK_NODE to its executable path."), *NodeExecutable
+	);
+}
+
+[[nodiscard]]
+FString DescribeTimeout(const double TimeoutSeconds)
+{
+	return FString::Printf(
+		TEXT("elkjs %s did not finish within %.0f s and was stopped. Raise GraphFormatter.ElkTimeoutSeconds to allow more time."),
+		ElkJsVersion,
+		TimeoutSeconds
+	);
+}
+
+[[nodiscard]]
+TValueOrError<void, FString> RunProcess(const FString& NodeExecutable, const FElkResources& Resources, const FElkFiles& Files)
+{
+	FBoundedProcessRequest Request;
+	Request.Executable = NodeExecutable;
+	Request.Arguments = FString::Printf(TEXT("\"%s\" \"%s\" \"%s\""), *Resources.Script, *Files.Input, *Files.Output);
+	Request.WorkingDirectory = Resources.WorkingDirectory;
+	Request.TimeoutSeconds = ElkTimeoutSeconds();
+	const FBoundedProcessResult Process = RunBoundedProcess(Request);
+	SaveProcessLog(NodeExecutable, Process, Files.ProcessLog);
+	if (Process.Status == EBoundedProcessStatus::LaunchFailed)
+	{
+		return MakeError(DescribeLaunchFailure(NodeExecutable));
+	}
+	if (Process.Status == EBoundedProcessStatus::TimedOut)
+	{
+		return MakeError(DescribeTimeout(Request.TimeoutSeconds));
+	}
+	if (Process.ReturnCode != 0 || !FPaths::FileExists(Files.Output))
+	{
+		return MakeError(DescribeExitFailure(Process.ReturnCode, Process.StdErr));
+	}
+	return MakeValue();
+}
+
+[[nodiscard]]
+TValueOrError<TSharedRef<FJsonObject>, FString> LoadJson(const FString& Filename)
 {
 	FString Payload;
 	if (!FFileHelper::LoadFileToString(Payload, *Filename))
 	{
-		OutError = FString::Printf(TEXT("Could not read ELK output '%s'."), *Filename);
-		return false;
+		return MakeError(FString::Printf(TEXT("Could not read ELK output '%s'."), *Filename));
 	}
+	TSharedPtr<FJsonObject> Json;
 	const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Payload);
-	if (!FJsonSerializer::Deserialize(Reader, OutJson) || !OutJson.IsValid())
+	if (!FJsonSerializer::Deserialize(Reader, Json) || !Json.IsValid())
 	{
-		OutError = FString::Printf(TEXT("Could not parse ELK output '%s'."), *Filename);
-		return false;
+		return MakeError(FString::Printf(TEXT("Could not parse ELK output '%s'."), *Filename));
 	}
-	return true;
+	return MakeValue(Json.ToSharedRef());
 }
 
 [[nodiscard]]
-bool TryReadPoint(const TSharedPtr<FJsonObject>& Json, FVector2D& OutPoint)
-{
-	if (!Json.IsValid()) { return false; }
-	double X = 0.0;
-	double Y = 0.0;
-	if (!Json->TryGetNumberField(TEXT("x"), X) || !Json->TryGetNumberField(TEXT("y"), Y)) { return false; }
-	OutPoint = FVector2D(X, Y);
-	return true;
-}
-
-[[nodiscard]]
-double Snap(const double Value, const double GridSize) noexcept
-{ return FMath::RoundToDouble(Value / GridSize) * GridSize; }
-
-[[nodiscard]]
-bool ApplyNodePositions(
-	const TSharedPtr<FJsonObject>& Output,
-	TArray<FElkNodeBinding>& Bindings,
-	const double GridSize,
-	FVector2D& OutTranslation,
-	int32& OutPositionedNodes,
-	FString& OutError
+TValueOrError<TSharedRef<FJsonObject>, FString> RunElkOnInput(
+	const FString& InputPayload, const FElkFiles& Files, const FString& NodeExecutable
 )
 {
-	const TArray<TSharedPtr<FJsonValue>>* Children = nullptr;
-	if (!Output->TryGetArrayField(TEXT("children"), Children) || Children == nullptr)
-	{
-		OutError = TEXT("ELK output contains no child-node array.");
-		return false;
-	}
+	TValueOrError<void, FString> Saved = SaveInput(InputPayload, Files);
+	if (Saved.HasError()) { return MakeError(Saved.StealError()); }
+	TValueOrError<FElkResources, FString> Resources = FindElkResources();
+	if (Resources.HasError()) { return MakeError(Resources.StealError()); }
+	TValueOrError<void, FString> Ran = RunProcess(NodeExecutable, Resources.GetValue(), Files);
+	if (Ran.HasError()) { return MakeError(Ran.StealError()); }
+	return LoadJson(Files.Output);
+}
 
-	TMap<FString, FVector2D> Positions;
-	FVector2D MinimumOutput(TNumericLimits<double>::Max(), TNumericLimits<double>::Max());
+[[nodiscard]]
+TOptional<TPair<FString, FVector2D>> ReadChildPosition(const TSharedPtr<FJsonValue>& ChildValue)
+{
+	const TSharedPtr<FJsonObject> Child = ChildValue.IsValid() ? ChildValue->AsObject() : nullptr;
+	FString Id;
+	double X = 0.0;
+	double Y = 0.0;
+	if (!Child.IsValid() || !Child->TryGetStringField(TEXT("id"), Id) || !Child->TryGetNumberField(TEXT("x"), X)
+		|| !Child->TryGetNumberField(TEXT("y"), Y))
+	{
+		return {};
+	}
+	return TPair<FString, FVector2D>(MoveTemp(Id), FVector2D(X, Y));
+}
+
+[[nodiscard]]
+TValueOrError<FElkOutputPositions, FString> ReadOutputPositions(const FJsonObject& Output)
+{
+	const TArray<TSharedPtr<FJsonValue>>* Children = nullptr;
+	if (!Output.TryGetArrayField(TEXT("children"), Children) || Children == nullptr)
+	{
+		return MakeError(TEXT("ELK output contains no child-node array."));
+	}
+	FElkOutputPositions Positions;
 	for (const TSharedPtr<FJsonValue>& ChildValue : *Children)
 	{
-		const TSharedPtr<FJsonObject> Child = ChildValue.IsValid() ? ChildValue->AsObject() : nullptr;
-		if (!Child.IsValid()) { continue; }
-		FString Id;
-		double X = 0.0;
-		double Y = 0.0;
-		if (!Child->TryGetStringField(TEXT("id"), Id) || !Child->TryGetNumberField(TEXT("x"), X)
-			|| !Child->TryGetNumberField(TEXT("y"), Y))
-		{
-			continue;
-		}
-		Positions.Add(Id, FVector2D(X, Y));
-		MinimumOutput.X = FMath::Min(MinimumOutput.X, X);
-		MinimumOutput.Y = FMath::Min(MinimumOutput.Y, Y);
+		const TOptional<TPair<FString, FVector2D>> Child = ReadChildPosition(ChildValue);
+		if (!Child.IsSet()) { continue; }
+		Positions.ById.Add(Child->Key, Child->Value);
+		Positions.Minimum.X = FMath::Min(Positions.Minimum.X, Child->Value.X);
+		Positions.Minimum.Y = FMath::Min(Positions.Minimum.Y, Child->Value.Y);
 	}
-	if (Positions.Num() != Bindings.Num())
-	{
-		OutError =
-			FString::Printf(TEXT("ELK returned positions for %d/%d submitted nodes."), Positions.Num(), Bindings.Num());
-		return false;
-	}
+	return MakeValue(MoveTemp(Positions));
+}
 
-	FVector2D MinimumOriginal(TNumericLimits<double>::Max(), TNumericLimits<double>::Max());
+[[nodiscard]]
+FVector2D MinimumNodePosition(const TArray<FElkNodeBinding>& Bindings)
+{
+	FVector2D Minimum(TNumericLimits<double>::Max(), TNumericLimits<double>::Max());
 	for (const FElkNodeBinding& Binding : Bindings)
 	{
-		MinimumOriginal.X = FMath::Min(MinimumOriginal.X, static_cast<double>(Binding.Node->NodePosX));
-		MinimumOriginal.Y = FMath::Min(MinimumOriginal.Y, static_cast<double>(Binding.Node->NodePosY));
+		Minimum.X = FMath::Min(Minimum.X, static_cast<double>(Binding.Node->NodePosX));
+		Minimum.Y = FMath::Min(Minimum.Y, static_cast<double>(Binding.Node->NodePosY));
 	}
-	const FVector2D SnappedAnchor(Snap(MinimumOriginal.X, GridSize), Snap(MinimumOriginal.Y, GridSize));
-	OutTranslation = SnappedAnchor - MinimumOutput;
-	OutPositionedNodes = 0;
+	return Minimum;
+}
+
+[[nodiscard]]
+int32 MoveNodesToElkPositions(
+	TArray<FElkNodeBinding>& Bindings, const FElkOutputPositions& Positions, const FVector2D Translation, const double GridSize
+)
+{
+	int32 Positioned = 0;
 	for (FElkNodeBinding& Binding : Bindings)
 	{
-		const FVector2D* Position = Positions.Find(Binding.Id);
+		const FVector2D* Position = Positions.ById.Find(Binding.Id);
 		if (Position == nullptr) { continue; }
-		Binding.ElkPosition = *Position + OutTranslation;
+		Binding.ElkPosition = *Position + Translation;
 		Binding.Node->NodePosX = FMath::RoundToInt32(Snap(Binding.ElkPosition.X, GridSize));
 		Binding.Node->NodePosY = FMath::RoundToInt32(Snap(Binding.ElkPosition.Y, GridSize));
-		++OutPositionedNodes;
+		++Positioned;
 	}
-	return OutPositionedNodes == Bindings.Num();
+	return Positioned;
+}
+
+[[nodiscard]]
+TValueOrError<FElkNodePlacement, FString> ApplyNodePositions(
+	const FJsonObject& Output, TArray<FElkNodeBinding>& Bindings, const double GridSize
+)
+{
+	TValueOrError<FElkOutputPositions, FString> Read = ReadOutputPositions(Output);
+	if (Read.HasError()) { return MakeError(Read.StealError()); }
+	const FElkOutputPositions& Positions = Read.GetValue();
+	if (Positions.ById.Num() != Bindings.Num())
+	{
+		return MakeError(
+			FString::Printf(TEXT("ELK returned positions for %d/%d submitted nodes."), Positions.ById.Num(), Bindings.Num())
+		);
+	}
+	const FVector2D MinimumOriginal = MinimumNodePosition(Bindings);
+	const FVector2D SnappedAnchor(Snap(MinimumOriginal.X, GridSize), Snap(MinimumOriginal.Y, GridSize));
+	FElkNodePlacement Placement;
+	Placement.Translation = SnappedAnchor - Positions.Minimum;
+	Placement.PositionedNodes = MoveNodesToElkPositions(Bindings, Positions, Placement.Translation, GridSize);
+	if (Placement.PositionedNodes != Bindings.Num())
+	{
+		return MakeError(
+			FString::Printf(TEXT("ELK positions matched %d/%d submitted node ids."), Placement.PositionedNodes, Bindings.Num())
+		);
+	}
+	return MakeValue(Placement);
 }
 
 [[nodiscard]]
 bool IsHorizontal(const FVector2D First, const FVector2D Second) noexcept
-{ return FMath::IsNearlyEqual(First.Y, Second.Y, 0.5); }
+{ return FMath::IsNearlyEqual(First.Y, Second.Y, PointTolerance); }
 
 [[nodiscard]]
 bool IsVertical(const FVector2D First, const FVector2D Second) noexcept
-{ return FMath::IsNearlyEqual(First.X, Second.X, 0.5); }
+{ return FMath::IsNearlyEqual(First.X, Second.X, PointTolerance); }
 
 [[nodiscard]]
-TArray<FVector2D> SimplifyOrthogonalPolyline(TArray<FVector2D> Points)
+bool IsStraightThrough(const FVector2D First, const FVector2D Middle, const FVector2D Last) noexcept
+{
+	const bool bHorizontalRun = IsHorizontal(First, Middle) && IsHorizontal(Middle, Last);
+	const bool bVerticalRun = IsVertical(First, Middle) && IsVertical(Middle, Last);
+	return bHorizontalRun || bVerticalRun;
+}
+
+[[nodiscard]]
+TArray<FVector2D> SimplifyOrthogonalPolyline(const TArray<FVector2D>& Points)
 {
 	TArray<FVector2D> Result;
 	for (const FVector2D Point : Points)
 	{
-		if (!Result.IsEmpty() && Result.Last().Equals(Point, 0.5)) { continue; }
+		if (!Result.IsEmpty() && Result.Last().Equals(Point, PointTolerance)) { continue; }
 		Result.Add(Point);
-		while (Result.Num() >= 3)
+		while (Result.Num() >= 3 && IsStraightThrough(Result[Result.Num() - 3], Result[Result.Num() - 2], Result.Last()))
 		{
-			const int32 Last = Result.Num() - 1;
-			if ((!IsHorizontal(Result[Last - 2], Result[Last - 1]) || !IsHorizontal(Result[Last - 1], Result[Last]))
-				&& (!IsVertical(Result[Last - 2], Result[Last - 1]) || !IsVertical(Result[Last - 1], Result[Last])))
-			{
-				break;
-			}
-			Result.RemoveAt(Last - 1);
+			Result.RemoveAt(Result.Num() - 2);
 		}
 	}
 	return Result;
+}
+
+[[nodiscard]]
+TArray<FVector2D> MakeElbowRoute(const FVector2D OutputAnchor, const FVector2D InputAnchor, const double GridSize)
+{
+	const double ExactMiddleX = (OutputAnchor.X + InputAnchor.X) * 0.5;
+	const double SnappedMiddleX = Snap(ExactMiddleX, GridSize);
+	const bool bSnapReachesAnEnd = FMath::IsNearlyEqual(SnappedMiddleX, OutputAnchor.X, PointTolerance)
+								|| FMath::IsNearlyEqual(SnappedMiddleX, InputAnchor.X, PointTolerance);
+	const double MiddleX = bSnapReachesAnEnd ? ExactMiddleX : SnappedMiddleX;
+	return SimplifyOrthogonalPolyline(
+		{ OutputAnchor, FVector2D(MiddleX, OutputAnchor.Y), FVector2D(MiddleX, InputAnchor.Y), InputAnchor }
+	);
+}
+
+void AttachRouteEnds(TArray<FVector2D>& Points, const FVector2D OutputAnchor, const FVector2D InputAnchor)
+{
+	const int32 BeforeEnd = Points.Num() - 2;
+	const FVector2D OriginalStart = Points[0];
+	const FVector2D OriginalSecond = Points[1];
+	const FVector2D OriginalBeforeEnd = Points[BeforeEnd];
+	const FVector2D OriginalEnd = Points.Last();
+	Points[0] = OutputAnchor;
+	Points.Last() = InputAnchor;
+	if (IsHorizontal(OriginalStart, OriginalSecond)) { Points[1].Y = OutputAnchor.Y; }
+	else if (IsVertical(OriginalStart, OriginalSecond)) { Points[1].X = OutputAnchor.X; }
+	if (IsHorizontal(OriginalBeforeEnd, OriginalEnd)) { Points[BeforeEnd].Y = InputAnchor.Y; }
+	else if (IsVertical(OriginalBeforeEnd, OriginalEnd)) { Points[BeforeEnd].X = InputAnchor.X; }
 }
 
 [[nodiscard]]
@@ -583,220 +933,287 @@ TArray<FVector2D> RetargetRoute(
 )
 {
 	if (Points.Num() < 2) { return {}; }
-	if (Points.Num() == 2 && !FMath::IsNearlyEqual(OutputAnchor.Y, InputAnchor.Y, 0.5))
+	const bool bIsSingleSegment = Points.Num() == 2;
+	if (bIsSingleSegment && !FMath::IsNearlyEqual(OutputAnchor.Y, InputAnchor.Y, PointTolerance))
 	{
-		double MiddleX = Snap((OutputAnchor.X + InputAnchor.X) * 0.5, GridSize);
-		if (FMath::IsNearlyEqual(MiddleX, OutputAnchor.X, 0.5) || FMath::IsNearlyEqual(MiddleX, InputAnchor.X, 0.5))
-		{
-			MiddleX = (OutputAnchor.X + InputAnchor.X) * 0.5;
-		}
-		return SimplifyOrthogonalPolyline(
-			{ OutputAnchor, FVector2D(MiddleX, OutputAnchor.Y), FVector2D(MiddleX, InputAnchor.Y), InputAnchor }
-		);
+		return MakeElbowRoute(OutputAnchor, InputAnchor, GridSize);
 	}
+	AttachRouteEnds(Points, OutputAnchor, InputAnchor);
+	return SimplifyOrthogonalPolyline(Points);
+}
 
-	const FVector2D OriginalStart = Points[0];
-	const FVector2D OriginalSecond = Points[1];
-	const FVector2D OriginalBeforeEnd = Points[Points.Num() - 2];
-	const FVector2D OriginalEnd = Points.Last();
-	Points[0] = OutputAnchor;
-	Points.Last() = InputAnchor;
-	if (IsHorizontal(OriginalStart, OriginalSecond)) { Points[1].Y = OutputAnchor.Y; }
-	else if (IsVertical(OriginalStart, OriginalSecond)) { Points[1].X = OutputAnchor.X; }
-	if (IsHorizontal(OriginalBeforeEnd, OriginalEnd)) { Points[Points.Num() - 2].Y = InputAnchor.Y; }
-	else if (IsVertical(OriginalBeforeEnd, OriginalEnd)) { Points[Points.Num() - 2].X = InputAnchor.X; }
-	return SimplifyOrthogonalPolyline(MoveTemp(Points));
+[[nodiscard]]
+TOptional<FVector2D> ReadPoint(const TSharedPtr<FJsonObject>& Json)
+{
+	double X = 0.0;
+	double Y = 0.0;
+	if (!Json.IsValid() || !Json->TryGetNumberField(TEXT("x"), X) || !Json->TryGetNumberField(TEXT("y"), Y))
+	{
+		return {};
+	}
+	return FVector2D(X, Y);
+}
+
+[[nodiscard]]
+TOptional<FVector2D> ReadPointField(const FJsonObject& Section, const TCHAR* Field)
+{
+	const TSharedPtr<FJsonObject>* Point = nullptr;
+	if (!Section.TryGetObjectField(Field, Point) || Point == nullptr) { return {}; }
+	return ReadPoint(*Point);
+}
+
+void AppendBendPoints(const FJsonObject& Section, const FVector2D Translation, TArray<FVector2D>& Points)
+{
+	const TArray<TSharedPtr<FJsonValue>>* BendPoints = nullptr;
+	if (!Section.TryGetArrayField(TEXT("bendPoints"), BendPoints) || BendPoints == nullptr) { return; }
+	for (const TSharedPtr<FJsonValue>& BendValue : *BendPoints)
+	{
+		const TOptional<FVector2D> Bend = ReadPoint(BendValue.IsValid() ? BendValue->AsObject() : nullptr);
+		if (Bend.IsSet()) { Points.Add(*Bend + Translation); }
+	}
 }
 
 [[nodiscard]]
 TArray<FVector2D> ReadSectionPoints(const TSharedPtr<FJsonObject>& Section, const FVector2D Translation)
 {
-	TArray<FVector2D> Points;
-	if (!Section.IsValid()) { return Points; }
-	FVector2D Point;
-	const TSharedPtr<FJsonObject>* StartPoint = nullptr;
-	if (!Section->TryGetObjectField(TEXT("startPoint"), StartPoint) || StartPoint == nullptr
-		|| !TryReadPoint(*StartPoint, Point))
-	{
-		return {};
-	}
-	Points.Add(Point + Translation);
-	const TArray<TSharedPtr<FJsonValue>>* BendPoints = nullptr;
-	if (Section->TryGetArrayField(TEXT("bendPoints"), BendPoints) && BendPoints != nullptr)
-	{
-		for (const TSharedPtr<FJsonValue>& BendValue : *BendPoints)
-		{
-			if (TryReadPoint(BendValue.IsValid() ? BendValue->AsObject() : nullptr, Point))
-			{
-				Points.Add(Point + Translation);
-			}
-		}
-	}
-	const TSharedPtr<FJsonObject>* EndPoint = nullptr;
-	if (!Section->TryGetObjectField(TEXT("endPoint"), EndPoint) || EndPoint == nullptr || !TryReadPoint(*EndPoint, Point))
-	{
-		return {};
-	}
-	Points.Add(Point + Translation);
+	if (!Section.IsValid()) { return {}; }
+	const TOptional<FVector2D> Start = ReadPointField(*Section, TEXT("startPoint"));
+	const TOptional<FVector2D> End = ReadPointField(*Section, TEXT("endPoint"));
+	if (!Start.IsSet() || !End.IsSet()) { return {}; }
+	TArray<FVector2D> Points{ *Start + Translation };
+	AppendBendPoints(*Section, Translation, Points);
+	Points.Add(*End + Translation);
 	return Points;
 }
 
 [[nodiscard]]
-K2::FRerouteResult ApplyEdgeRoutes(
-	UEdGraph& Graph,
-	const TSharedPtr<FJsonObject>& Output,
-	const TArray<FElkEdgeBinding>& Bindings,
-	const K2::FGraphGeometrySnapshot& Geometry,
-	const UFormatterSettings& Settings,
-	const FVector2D Translation,
-	int32& OutEdgesWithRoutes,
-	int32& OutKnotLimitRejections
+TArray<FVector2D> ReadOnlySectionPoints(const FJsonObject& EdgeJson, const FVector2D Translation)
+{
+	const TArray<TSharedPtr<FJsonValue>>* Sections = nullptr;
+	if (!EdgeJson.TryGetArrayField(TEXT("sections"), Sections) || Sections == nullptr || Sections->Num() != 1)
+	{
+		return {};
+	}
+	const TSharedPtr<FJsonValue>& Section = (*Sections)[0];
+	return ReadSectionPoints(Section.IsValid() ? Section->AsObject() : nullptr, Translation);
+}
+
+[[nodiscard]]
+K2::FPlannedReroute MakePlannedReroute(
+	const FElkEdgeBinding& Binding, const FVector2D OutputAnchor, const FVector2D InputAnchor, const TArray<FVector2D>& Points
 )
 {
-	OutEdgesWithRoutes = 0;
-	OutKnotLimitRejections = 0;
-	TMap<FString, const FElkEdgeBinding*> BindingById;
-	for (const FElkEdgeBinding& Binding : Bindings)
-	{
-		BindingById.Add(Binding.Id, &Binding);
-	}
-
-	const TArray<TSharedPtr<FJsonValue>>* Edges = nullptr;
-	if (!Output->TryGetArrayField(TEXT("edges"), Edges) || Edges == nullptr) { return {}; }
-	K2::FReroutePlan Plan;
-	for (const TSharedPtr<FJsonValue>& EdgeValue : *Edges)
-	{
-		const TSharedPtr<FJsonObject> EdgeJson = EdgeValue.IsValid() ? EdgeValue->AsObject() : nullptr;
-		if (!EdgeJson.IsValid()) { continue; }
-		FString Id;
-		if (!EdgeJson->TryGetStringField(TEXT("id"), Id)) { continue; }
-		const FElkEdgeBinding* const* BindingPointer = BindingById.Find(Id);
-		if (BindingPointer == nullptr || *BindingPointer == nullptr) { continue; }
-		const FElkEdgeBinding& Binding = **BindingPointer;
-
-		const TArray<TSharedPtr<FJsonValue>>* Sections = nullptr;
-		if (!EdgeJson->TryGetArrayField(TEXT("sections"), Sections) || Sections == nullptr || Sections->Num() != 1)
-		{
-			continue;
-		}
-		TArray<FVector2D> Points = ReadSectionPoints((*Sections)[0]->AsObject(), Translation);
-		if (Points.Num() < 2) { continue; }
-		++OutEdgesWithRoutes;
-		const FVector2D OutputAnchor = ResolvePinAnchor(*Binding.OutputPin, Geometry);
-		const FVector2D InputAnchor = ResolvePinAnchor(*Binding.InputPin, Geometry);
-		Points = RetargetRoute(MoveTemp(Points), OutputAnchor, InputAnchor, Settings.K2LayoutCellSize);
-		if (Points.Num() <= 2) { continue; }
-		const int32 KnotCount = Points.Num() - 2;
-		if (KnotCount > Settings.K2MaxGeneratedKnots)
-		{
-			++OutKnotLimitRejections;
-			continue;
-		}
-
-		K2::FPlannedReroute& Route = Plan.Routes.AddDefaulted_GetRef();
-		Route.Edge.OutputPin = Binding.OutputPin;
-		Route.Edge.InputPin = Binding.InputPin;
-		Route.Edge.OutputAnchor = OutputAnchor;
-		Route.Edge.InputAnchor = InputAnchor;
-		Route.Edge.StableKey = TEXT("elk:") + Binding.Id;
-		Route.Edge.bExecution = Binding.bExecution;
-		Route.Waypoints.Append(&Points[1], KnotCount);
-		Route.OutputNode = Binding.OutputPin->GetOwningNodeUnchecked();
-		Route.InputNode = Binding.InputPin->GetOwningNodeUnchecked();
-		Route.OutputPinId = Binding.OutputPin->PinId;
-		Route.InputPinId = Binding.InputPin->PinId;
-	}
-	return K2::FK2RerouteRouter::ApplyPlan(Graph, Plan);
+	K2::FPlannedReroute Route;
+	Route.Edge.OutputPin = Binding.OutputPin;
+	Route.Edge.InputPin = Binding.InputPin;
+	Route.Edge.OutputAnchor = OutputAnchor;
+	Route.Edge.InputAnchor = InputAnchor;
+	Route.Edge.StableKey = TEXT("elk:") + Binding.Id;
+	Route.Edge.bExecution = Binding.bExecution;
+	Route.Waypoints.Append(&Points[1], Points.Num() - 2);
+	Route.OutputNode = Binding.OutputPin->GetOwningNodeUnchecked();
+	Route.InputNode = Binding.InputPin->GetOwningNodeUnchecked();
+	Route.OutputPinId = Binding.OutputPin->PinId;
+	Route.InputPinId = Binding.InputPin->PinId;
+	return Route;
 }
+
+class FElkRoutePlanner
+{
+public:
+	FElkRoutePlanner(
+		const TArray<FElkEdgeBinding>& Bindings,
+		const K2::FGraphGeometrySnapshot& InGeometry,
+		const UFormatterSettings& InSettings,
+		const FVector2D InTranslation
+	)
+		: Geometry(InGeometry)
+		, Settings(InSettings)
+		, Translation(InTranslation)
+	{
+		for (const FElkEdgeBinding& Binding : Bindings)
+		{
+			BindingById.Add(Binding.Id, &Binding);
+		}
+	}
+
+	[[nodiscard]]
+	TOptional<FElkRoutePlan> Plan(const FJsonObject& Output) const
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Edges = nullptr;
+		if (!Output.TryGetArrayField(TEXT("edges"), Edges) || Edges == nullptr) { return {}; }
+		FElkRoutePlan Result;
+		for (const TSharedPtr<FJsonValue>& EdgeValue : *Edges)
+		{
+			const TSharedPtr<FJsonObject> EdgeJson = EdgeValue.IsValid() ? EdgeValue->AsObject() : nullptr;
+			if (EdgeJson.IsValid()) { PlanEdge(*EdgeJson, Result); }
+		}
+		return Result;
+	}
+
+private:
+	[[nodiscard]]
+	const FElkEdgeBinding* FindBinding(const FJsonObject& EdgeJson) const
+	{
+		FString Id;
+		if (!EdgeJson.TryGetStringField(TEXT("id"), Id)) { return nullptr; }
+		const FElkEdgeBinding* const* Binding = BindingById.Find(Id);
+		return Binding != nullptr ? *Binding : nullptr;
+	}
+
+	void PlanEdge(const FJsonObject& EdgeJson, FElkRoutePlan& Result) const
+	{
+		const FElkEdgeBinding* Binding = FindBinding(EdgeJson);
+		if (Binding == nullptr) { return; }
+		TArray<FVector2D> Points = ReadOnlySectionPoints(EdgeJson, Translation);
+		if (Points.Num() < 2) { return; }
+		++Result.EdgesWithRoutes;
+		const FVector2D OutputAnchor = ResolvePinAnchor(*Binding->OutputPin, Geometry);
+		const FVector2D InputAnchor = ResolvePinAnchor(*Binding->InputPin, Geometry);
+		Points = RetargetRoute(MoveTemp(Points), OutputAnchor, InputAnchor, Settings.K2LayoutCellSize);
+		if (Points.Num() <= 2) { return; }
+		if (Points.Num() - 2 > Settings.K2MaxGeneratedKnots)
+		{
+			++Result.KnotLimitRejections;
+			return;
+		}
+		Result.Plan.Routes.Add(MakePlannedReroute(*Binding, OutputAnchor, InputAnchor, Points));
+	}
+
+	TMap<FString, const FElkEdgeBinding*> BindingById;
+	const K2::FGraphGeometrySnapshot& Geometry;
+	const UFormatterSettings& Settings;
+	FVector2D Translation;
+};
+
+class FElkLayoutRun
+{
+public:
+	FElkLayoutRun(UEdGraph& InGraph, const K2::FGraphGeometrySnapshot& InGeometry, const UFormatterSettings& InSettings)
+		: Graph(InGraph)
+		, Geometry(InGeometry)
+		, Settings(InSettings)
+		, Problem(FElkProblemBuilder(InGeometry).Build(InGraph, InSettings))
+	{
+		Result.SubmittedPorts = Problem.SubmittedPorts;
+		Result.MeasuredPorts = Problem.MeasuredPorts;
+		Result.SubmittedEdges = Problem.Edges.Num();
+	}
+
+	[[nodiscard]]
+	FElkLayoutResult Run(const FString& ArtifactDirectory)
+	{
+		TValueOrError<void, FString> LaidOut = LayOut(ArtifactDirectory);
+		if (LaidOut.HasError()) { Result.Diagnostics.Add(LaidOut.StealError()); }
+		return MoveTemp(Result);
+	}
+
+private:
+	[[nodiscard]]
+	TValueOrError<void, FString> LayOut(const FString& ArtifactDirectory)
+	{
+		if (Problem.Nodes.Num() < MinimumElkNodes)
+		{
+			return MakeError(TEXT("ELK needs at least two non-comment graph nodes."));
+		}
+		TValueOrError<FString, FString> Payload = SerializeProblem(Problem);
+		if (Payload.HasError()) { return MakeError(Payload.StealError()); }
+		const FElkFiles Files = MakeFiles(ArtifactDirectory);
+		ON_SCOPE_EXIT { CleanupDisposableFiles(Files); };
+		Result.NodeExecutable = ResolveNodeExecutable();
+		TValueOrError<TSharedRef<FJsonObject>, FString> Output =
+			RunElkOnInput(Payload.GetValue(), Files, Result.NodeExecutable);
+		if (Output.HasError()) { return MakeError(Output.StealError()); }
+		return ApplyOutput(*Output.GetValue());
+	}
+
+	[[nodiscard]]
+	TValueOrError<void, FString> ApplyOutput(const FJsonObject& Output)
+	{
+		TValueOrError<FElkNodePlacement, FString> Placement =
+			ApplyNodePositions(Output, Problem.Nodes, ElkGridSize(Settings));
+		if (Placement.HasError()) { return MakeError(Placement.StealError()); }
+		Result.PositionedNodes = Placement.GetValue().PositionedNodes;
+		ApplyRoutes(Output, Placement.GetValue().Translation);
+		AddSummary();
+		return MakeValue();
+	}
+
+	void ApplyRoutes(const FJsonObject& Output, const FVector2D Translation)
+	{
+		const TOptional<FElkRoutePlan> RoutePlan =
+			FElkRoutePlanner(Problem.Edges, Geometry, Settings, Translation).Plan(Output);
+		const K2::FRerouteResult Routes = RoutePlan.IsSet() ? K2::FK2RerouteRouter::ApplyPlan(Graph, RoutePlan->Plan)
+															: K2::FRerouteResult{};
+		Result.EdgesWithRoutes = RoutePlan.IsSet() ? RoutePlan->EdgesWithRoutes : 0;
+		Result.KnotLimitRejections = RoutePlan.IsSet() ? RoutePlan->KnotLimitRejections : 0;
+		Result.MaterializedRoutes = Routes.RoutedWires;
+		Result.CreatedKnots = Routes.CreatedKnots;
+		Result.Diagnostics.Append(Routes.Diagnostics);
+		Result.bSucceeded = Result.PositionedNodes == Problem.Nodes.Num() && !Routes.HasFatalError();
+	}
+
+	void AddSummary()
+	{
+		Result.Diagnostics.Add(
+			FString::Printf(
+				TEXT("elkjs %s positioned %d nodes with %d/%d measured linked ports; returned %d/%d edge routes and materialized %d routes (%d knots, %d over the knot cap)."),
+				ElkJsVersion,
+				Result.PositionedNodes,
+				Result.MeasuredPorts,
+				Result.SubmittedPorts,
+				Result.EdgesWithRoutes,
+				Result.SubmittedEdges,
+				Result.MaterializedRoutes,
+				Result.CreatedKnots,
+				Result.KnotLimitRejections
+			)
+		);
+	}
+
+	UEdGraph& Graph;
+	const K2::FGraphGeometrySnapshot& Geometry;
+	const UFormatterSettings& Settings;
+	FElkProblem Problem;
+	FElkLayoutResult Result;
+};
 } // namespace ElkLayoutAdapterPrivate
 
-using namespace ElkLayoutAdapterPrivate;
+const TCHAR* DescribeBoundedProcessStatus(const EBoundedProcessStatus Status) noexcept
+{
+	switch (Status)
+	{
+		case EBoundedProcessStatus::Exited:
+			return TEXT("exited");
+		case EBoundedProcessStatus::LaunchFailed:
+			return TEXT("launch_failed");
+		case EBoundedProcessStatus::TimedOut:
+			return TEXT("timed_out");
+	}
+	return TEXT("unknown");
+}
+
+FBoundedProcessResult RunBoundedProcess(const FBoundedProcessRequest& Request)
+{
+	using namespace ElkLayoutAdapterPrivate;
+	FBoundedProcessResult Result;
+	FBoundedChildPipe StdOut;
+	FBoundedChildPipe StdErr;
+	if (StdOut.GetState() == EBoundedPipeState::Unavailable || StdErr.GetState() == EBoundedPipeState::Unavailable)
+	{
+		return Result;
+	}
+	FProcHandle Process = LaunchBoundedProcess(Request, StdOut, StdErr, Result.ProcessId);
+	if (!Process.IsValid()) { return Result; }
+	Result.Status = WaitForBoundedProcess(Process, Request.TimeoutSeconds, StdOut, StdErr);
+	FinishBoundedProcess(Process, Result);
+	Result.StdOut = StdOut.ToText();
+	Result.StdErr = StdErr.ToText();
+	return Result;
+}
 
 FElkLayoutResult RunElkLayeredLayout(
 	UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry, const UFormatterSettings& Settings, const FString& ArtifactDirectory
 )
-{
-	FElkLayoutResult Result;
-	FElkProblem Problem = BuildProblem(Graph, Geometry, Settings);
-	Result.SubmittedPorts = Problem.SubmittedPorts;
-	Result.MeasuredPorts = Problem.MeasuredPorts;
-	Result.SubmittedEdges = Problem.Edges.Num();
-	if (Problem.Nodes.Num() < 2)
-	{
-		Result.Diagnostics.Add(TEXT("ELK needs at least two non-comment graph nodes."));
-		return Result;
-	}
-
-	FString InputPayload;
-	if (!SerializeJson(Problem.Json, InputPayload))
-	{
-		Result.Diagnostics.Add(TEXT("Could not serialize the ELK input graph."));
-		return Result;
-	}
-	const FElkFiles Files = MakeFiles(ArtifactDirectory);
-	if (!FFileHelper::SaveStringToFile(InputPayload, *Files.Input, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
-	{
-		Result.Diagnostics.Add(FString::Printf(TEXT("Could not write ELK input '%s'."), *Files.Input));
-		CleanupDisposableFiles(Files);
-		return Result;
-	}
-
-	FString Script;
-	FString WorkingDirectory;
-	FString Error;
-	if (!FindElkResources(Script, WorkingDirectory, Error))
-	{
-		Result.Diagnostics.Add(MoveTemp(Error));
-		CleanupDisposableFiles(Files);
-		return Result;
-	}
-	Result.NodeExecutable = ResolveNodeExecutable();
-	if (!RunProcess(Result.NodeExecutable, Script, Files, WorkingDirectory, Error))
-	{
-		Result.Diagnostics.Add(MoveTemp(Error));
-		CleanupDisposableFiles(Files);
-		return Result;
-	}
-
-	TSharedPtr<FJsonObject> Output;
-	if (!LoadJson(Files.Output, Output, Error))
-	{
-		Result.Diagnostics.Add(MoveTemp(Error));
-		CleanupDisposableFiles(Files);
-		return Result;
-	}
-	FVector2D Translation = FVector2D::ZeroVector;
-	if (!ApplyNodePositions(
-			Output, Problem.Nodes, FMath::Max(1.0, static_cast<double>(Settings.K2LayoutCellSize)), Translation, Result.PositionedNodes, Error
-		))
-	{
-		Result.Diagnostics.Add(MoveTemp(Error));
-		CleanupDisposableFiles(Files);
-		return Result;
-	}
-
-	const K2::FRerouteResult RouteResult = ApplyEdgeRoutes(
-		Graph, Output, Problem.Edges, Geometry, Settings, Translation, Result.EdgesWithRoutes, Result.KnotLimitRejections
-	);
-	Result.MaterializedRoutes = RouteResult.RoutedWires;
-	Result.CreatedKnots = RouteResult.CreatedKnots;
-	Result.Diagnostics.Append(RouteResult.Diagnostics);
-	Result.bSucceeded = Result.PositionedNodes == Problem.Nodes.Num() && !RouteResult.HasFatalError();
-	Result.Diagnostics.Add(
-		FString::Printf(
-			TEXT("elkjs %s positioned %d nodes with %d/%d measured linked ports; returned %d/%d edge routes and materialized %d routes (%d knots, %d over the knot cap)."),
-			ElkJsVersion,
-			Result.PositionedNodes,
-			Result.MeasuredPorts,
-			Result.SubmittedPorts,
-			Result.EdgesWithRoutes,
-			Result.SubmittedEdges,
-			Result.MaterializedRoutes,
-			Result.CreatedKnots,
-			Result.KnotLimitRejections
-		)
-	);
-	CleanupDisposableFiles(Files);
-	return Result;
-}
+{ return ElkLayoutAdapterPrivate::FElkLayoutRun(Graph, Geometry, Settings).Run(ArtifactDirectory); }
 } // namespace GraphFormatter::Benchmark

@@ -34,11 +34,36 @@ struct FElkLayoutResult
 	TArray<FString> Diagnostics;
 };
 
-/**
- * Runs the unmodified elkjs bundle out of process and applies its node positions and orthogonal
- * edge sections to a transient comparison graph. An empty artifact directory uses disposable
- * Intermediate files; a non-empty directory preserves elk_input.json/output/process artifacts.
- */
+enum class EBoundedProcessStatus : uint8
+{
+	Exited,
+	LaunchFailed,
+	TimedOut,
+};
+
+struct FBoundedProcessRequest
+{
+	FString Executable;
+	FString Arguments;
+	FString WorkingDirectory;
+	double TimeoutSeconds = 0.0;
+};
+
+struct FBoundedProcessResult
+{
+	EBoundedProcessStatus Status = EBoundedProcessStatus::LaunchFailed;
+	int32 ReturnCode = INDEX_NONE;
+	uint32 ProcessId = 0;
+	FString StdOut;
+	FString StdErr;
+};
+
+[[nodiscard]]
+const TCHAR* DescribeBoundedProcessStatus(EBoundedProcessStatus Status) noexcept;
+
+[[nodiscard]]
+FBoundedProcessResult RunBoundedProcess(const FBoundedProcessRequest& Request);
+
 [[nodiscard]]
 FElkLayoutResult RunElkLayeredLayout(
 	UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry, const UFormatterSettings& Settings, const FString& ArtifactDirectory

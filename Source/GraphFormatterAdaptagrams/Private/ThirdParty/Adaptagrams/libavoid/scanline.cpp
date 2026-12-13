@@ -20,6 +20,10 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
  *
  * Author(s):  Michael Wybrow
+ *
+ * Modified by GraphFormatter contributors on 2026-12-12: compare_events no
+ * longer subtracts unrelated Node pointers to break ties; events are sorted
+ * with std::stable_sort, so ties keep their insertion order.
 */
 
 #include <cfloat>
@@ -304,7 +308,15 @@ int compare_events(const void *a, const void *b)
         return ea->type - eb->type;
     }
     COLA_ASSERT(ea->v != eb->v);
-    return (int)(ea->v - eb->v);
+    return 0;
+}
+
+
+// Used for std::stable_sort, so events that compare equal keep the
+// deterministic order in which they were added.
+bool compare_events_less(const Event *a, const Event *b)
+{
+    return compare_events(&a, &b) < 0;
 }
 
 
@@ -510,7 +522,7 @@ void buildOrthogonalChannelInfo(Router *router,
         events[ctr++] = new Event(SegOpen, v, lowPt[altDim]);
         events[ctr++] = new Event(SegClose, v, highPt[altDim]);
     }
-    qsort((Event*)events, (size_t) totalEvents, sizeof(Event*), compare_events);
+    std::stable_sort(events, events + totalEvents, compare_events_less);
 
     // Process the sweep.
     // We do multiple passes over sections of the list so we can add relevant

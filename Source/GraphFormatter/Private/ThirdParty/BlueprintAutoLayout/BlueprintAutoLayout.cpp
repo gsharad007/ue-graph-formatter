@@ -1,8 +1,12 @@
 // Copyright (c) 2026 Alex Coulombe. Licensed under the MIT License.
 // BlueprintAutoLayout.cpp - Pin-aware Blueprint graph layout algorithm.
+// Modified by GraphFormatter contributors on 2026-12-12: exec output pin order moved to
+// BlueprintAutoLayoutExecPinPrecedes and made a strict weak order; includes the engine version header;
+// records when a layout finds no execution root.
 
 #include "BlueprintAutoLayout.h"
 #include "BPALLayeredLayout.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
@@ -31,6 +35,7 @@ int32 FBlueprintAutoLayout::LayoutGraph(UEdGraph* Graph, int32 StartX, int32 Sta
 	CommentMembers.Empty();
 	PendingLaneRoutes.Empty();
 	LiveGraphPanel = nullptr;
+	bLastRunHadNoRoots = false;
 
 	// Drop any long-edge knots a previous run materialized (reconnecting the wires) so layout sees
 	// the original topology and knots never accumulate. No-op if the feature was off.
@@ -50,6 +55,7 @@ int32 FBlueprintAutoLayout::LayoutGraph(UEdGraph* Graph, int32 StartX, int32 Sta
 
 	if (RootNodes.Num() == 0)
 	{
+		bLastRunHadNoRoots = true;
 		return 0;
 	}
 
@@ -112,6 +118,7 @@ int32 FBlueprintAutoLayout::LayoutSubtree(UEdGraph* Graph, const TArray<UEdGraph
 	CommentMembers.Empty();
 	PendingLaneRoutes.Empty();   // not materialized for selected-only layout, but keep state clean
 	LiveGraphPanel = nullptr;
+	bLastRunHadNoRoots = false;
 
 	ResolveLiveGraphPanel(Graph);
 	CaptureCommentMembership(Graph);
@@ -120,6 +127,7 @@ int32 FBlueprintAutoLayout::LayoutSubtree(UEdGraph* Graph, const TArray<UEdGraph
 
 	if (RootNodes.Num() == 0)
 	{
+		bLastRunHadNoRoots = true;
 		return 0;
 	}
 
@@ -195,12 +203,21 @@ int32 FBlueprintAutoLayout::LayoutGroupAndRouteGraph(UEdGraph* Graph, int32 Star
 
 void FBlueprintAutoLayout::BuildLayoutTree(UEdGraph* Graph, const TArray<UEdGraphNode*>* SpecificRoots)
 {
-	// First pass: Create info for all nodes and classify them
+	// First pass: Create info for all nodes. Adding to NodeInfoMap can move its existing
+	// entries, so no FLayoutNodeInfo pointer may be kept until every entry exists.
 	for (UEdGraphNode* Node : Graph->Nodes)
 	{
 		if (Node)
 		{
-			FLayoutNodeInfo* Info = GetOrCreateNodeInfo(Node);
+			GetOrCreateNodeInfo(Node);
+		}
+	}
+
+	// Second pass: Classify them
+	for (UEdGraphNode* Node : Graph->Nodes)
+	{
+		if (FLayoutNodeInfo* Info = NodeInfoMap.Find(Node))
+		{
 			ClassifyNode(Info);
 
 			// Reroute (knot) nodes and comment boxes are not part of the exec/pure
@@ -452,9 +469,10 @@ void FBlueprintAutoLayout::TraverseExecFlow(FLayoutNodeInfo* Current, int32 Curr
 
 		for (UEdGraphNode* ChildNode : RealChildren)
 		{
-			FLayoutNodeInfo* ChildInfo = GetOrCreateNodeInfo(ChildNode);
+			// Find, not create: an insert here could move entries that Current and RootNodes point to.
+			FLayoutNodeInfo* ChildInfo = NodeInfoMap.Find(ChildNode);
 
-			if (!ChildInfo->bVisited && !ChildInfo->bIsPureNode && !ChildInfo->bIsKnot && !ChildInfo->bIsComment)
+			if (ChildInfo && !ChildInfo->bVisited && !ChildInfo->bIsPureNode && !ChildInfo->bIsKnot && !ChildInfo->bIsComment)
 			{
 				ChildInfo->Parent = Current;
 				Current->ExecChildren.Add(ChildInfo);
@@ -1167,6 +1185,16 @@ bool FBlueprintAutoLayout::ShouldStackChildren(const FLayoutNodeInfo* Node) cons
 	return Node->bIsSequenceNode && Config.bStackSequenceOutputs;
 }
 
+bool BlueprintAutoLayoutExecPinPrecedes(const FName A, const FName B)
+{
+	if (A == B) return false;
+	if (A == TEXT("Then")) return true;
+	if (B == TEXT("Then")) return false;
+	if (A == TEXT("execute")) return true;
+	if (B == TEXT("execute")) return false;
+	return A.LexicalLess(B);
+}
+
 TArray<UEdGraphPin*> FBlueprintAutoLayout::GetExecOutputPins(UEdGraphNode* Node) const
 {
 	TArray<UEdGraphPin*> Result;
@@ -1182,11 +1210,7 @@ TArray<UEdGraphPin*> FBlueprintAutoLayout::GetExecOutputPins(UEdGraphNode* Node)
 
 	// Sort for consistent ordering
 	Result.Sort([](const UEdGraphPin& A, const UEdGraphPin& B) {
-		if (A.PinName == TEXT("Then")) return true;
-		if (B.PinName == TEXT("Then")) return false;
-		if (A.PinName == TEXT("execute")) return true;
-		if (B.PinName == TEXT("execute")) return false;
-		return A.PinName.LexicalLess(B.PinName);
+		return BlueprintAutoLayoutExecPinPrecedes(A.PinName, B.PinName);
 	});
 
 	return Result;

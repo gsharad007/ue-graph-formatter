@@ -57,14 +57,13 @@ const FCriterionDefinition Criteria[] = {
 constexpr const TCHAR* AllCandidatesChoice = TEXT("All");
 
 [[nodiscard]]
-bool SaveWidgetPng(const TSharedRef<SWidget>& Widget, const FString& Filename, FIntPoint& OutSize, FString& OutError)
+TValueOrError<FIntPoint, FString> SaveWidgetPng(const TSharedRef<SWidget>& Widget, const FString& Filename)
 {
 	TArray<FColor> Pixels;
 	FIntVector ImageSize;
 	if (!FSlateApplication::Get().TakeScreenshot(Widget, Pixels, ImageSize))
 	{
-		OutError = FString::Printf(TEXT("Could not capture '%s' from Slate."), *Filename);
-		return false;
+		return MakeError(FString::Printf(TEXT("Could not capture '%s' from Slate."), *Filename));
 	}
 	TArray64<uint8> Compressed;
 	FImageUtils::PNGCompressImageArray(
@@ -72,38 +71,138 @@ bool SaveWidgetPng(const TSharedRef<SWidget>& Widget, const FString& Filename, F
 	);
 	if (!FFileHelper::SaveArrayToFile(Compressed, *Filename))
 	{
-		OutError = FString::Printf(TEXT("Could not write screenshot '%s'."), *Filename);
-		return false;
+		return MakeError(FString::Printf(TEXT("Could not write screenshot '%s'."), *Filename));
 	}
-	OutSize = FIntPoint(ImageSize.X, ImageSize.Y);
-	return true;
+	return MakeValue(FIntPoint(ImageSize.X, ImageSize.Y));
 }
 
 [[nodiscard]]
-bool FindContentBounds(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry, FBox2D& OutBounds)
+FVector2D NodeDrawSize(const UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry)
 {
-	OutBounds = FBox2D(EForceInit::ForceInit);
+	if (const K2::FGraphNodeGeometrySnapshot* NodeGeometry = Geometry.FindNode(&Node))
+	{
+		if (NodeGeometry->Bounds.IsSet())
+		{
+			const FSlateRect& Bounds = NodeGeometry->Bounds.GetValue();
+			return FVector2D(Bounds.Right - Bounds.Left, Bounds.Bottom - Bounds.Top);
+		}
+	}
+	return FVector2D(
+		Node.NodeWidth > 0 ? static_cast<double>(Node.NodeWidth) : 160.0,
+		Node.NodeHeight > 0 ? static_cast<double>(Node.NodeHeight) : 80.0
+	);
+}
+
+[[nodiscard]]
+TOptional<FBox2D> FindContentBounds(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry)
+{
+	FBox2D Bounds(EForceInit::ForceInit);
 	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
 	{
 		const UEdGraphNode* Node = NodePointer.Get();
 		if (Node == nullptr) { continue; }
-		FVector2D Size(
-			Node->NodeWidth > 0 ? static_cast<double>(Node->NodeWidth) : 160.0,
-			Node->NodeHeight > 0 ? static_cast<double>(Node->NodeHeight) : 80.0
-		);
-		if (const K2::FGraphNodeGeometrySnapshot* NodeGeometry = Geometry.FindNode(Node))
-		{
-			if (NodeGeometry->Bounds.IsSet())
-			{
-				const FSlateRect& Bounds = NodeGeometry->Bounds.GetValue();
-				Size = FVector2D(Bounds.Right - Bounds.Left, Bounds.Bottom - Bounds.Top);
-			}
-		}
 		const FVector2D Position(Node->NodePosX, Node->NodePosY);
-		OutBounds += Position;
-		OutBounds += Position + Size;
+		Bounds += Position;
+		Bounds += Position + NodeDrawSize(*Node, Geometry);
 	}
-	return OutBounds.bIsValid;
+	if (!Bounds.bIsValid) { return {}; }
+	return Bounds;
+}
+
+[[nodiscard]]
+const UEdGraph* PaneGraph(const FGraphFormatterBenchmarkRun& Run, const int32 PaneIndex)
+{ return PaneIndex == 0 ? Run.OriginalGraph : Run.Candidates[PaneIndex - 1].Graph; }
+
+[[nodiscard]]
+const K2::FGraphGeometrySnapshot& PaneGeometry(const FGraphFormatterBenchmarkRun& Run, const int32 PaneIndex)
+{ return PaneIndex == 0 ? Run.OriginalGeometry : Run.Candidates[PaneIndex - 1].Geometry; }
+
+[[nodiscard]]
+FVector2D PaneViewportSize(const SGraphPanel& Panel)
+{ return FVector2D(Panel.GetTickSpaceGeometry().GetLocalSize()); }
+
+struct FPaneExtents
+{
+	TArray<FBox2D> ContentBounds;
+	FVector2D LargestContent = FVector2D(1.0, 1.0);
+	FVector2D SmallestViewport = FVector2D(TNumericLimits<double>::Max(), TNumericLimits<double>::Max());
+};
+
+[[nodiscard]]
+TValueOrError<FPaneExtents, FString> MeasurePanes(
+	const FGraphFormatterBenchmarkRun& Run, const TConstArrayView<TSharedPtr<SGraphEditor>> GraphEditors
+)
+{
+	FPaneExtents Extents;
+	Extents.ContentBounds.Reserve(GraphEditors.Num());
+	for (int32 Index = 0; Index < GraphEditors.Num(); ++Index)
+	{
+		const UEdGraph* Graph = PaneGraph(Run, Index);
+		const TOptional<FBox2D> Bounds = Graph != nullptr ? FindContentBounds(*Graph, PaneGeometry(Run, Index))
+														  : TOptional<FBox2D>();
+		if (!Bounds.IsSet())
+		{
+			return MakeError(FString::Printf(TEXT("Benchmark pane %d has no measurable graph content."), Index + 1));
+		}
+		Extents.ContentBounds.Add(Bounds.GetValue());
+		Extents.LargestContent = Extents.LargestContent.ComponentMax(Bounds->GetSize());
+		const SGraphPanel* Panel = GraphEditors[Index].IsValid() ? GraphEditors[Index]->GetGraphPanel() : nullptr;
+		if (Panel == nullptr)
+		{
+			return MakeError(FString::Printf(TEXT("Benchmark pane %d has no graph panel."), Index + 1));
+		}
+		Extents.SmallestViewport = Extents.SmallestViewport.ComponentMin(PaneViewportSize(*Panel));
+	}
+	return MakeValue(MoveTemp(Extents));
+}
+
+[[nodiscard]]
+float CommonZoomFor(const FPaneExtents& Extents)
+{
+	constexpr double GraphPadding = 128.0;
+	constexpr double ViewportPadding = 32.0;
+	const double AvailableWidth = FMath::Max(1.0, Extents.SmallestViewport.X - ViewportPadding * 2.0);
+	const double AvailableHeight = FMath::Max(1.0, Extents.SmallestViewport.Y - ViewportPadding * 2.0);
+	const double WidthZoom = AvailableWidth / (Extents.LargestContent.X + GraphPadding * 2.0);
+	const double HeightZoom = AvailableHeight / (Extents.LargestContent.Y + GraphPadding * 2.0);
+	return static_cast<float>(FMath::Clamp(FMath::Min(WidthZoom, HeightZoom), 0.05, 1.0));
+}
+
+void CenterPane(SGraphEditor& Editor, const FBox2D& ContentBounds, const float Zoom)
+{
+	const FVector2D ViewportSize = PaneViewportSize(*Editor.GetGraphPanel());
+	const FVector2D Center = ContentBounds.GetCenter();
+	Editor.SetViewLocation(FVector2f(Center - ViewportSize / (2.0 * Zoom)), Zoom);
+	FVector2f IgnoredLocation;
+	float ActualZoom = Zoom;
+	Editor.GetViewLocation(IgnoredLocation, ActualZoom);
+	Editor.SetViewLocation(FVector2f(Center - ViewportSize / (2.0 * FMath::Max(ActualZoom, 0.01f))), ActualZoom);
+}
+
+[[nodiscard]]
+TArray<FString> CapturePanes(FGraphFormatterBenchmarkRun& Run, const TConstArrayView<TSharedPtr<SGraphEditor>> GraphEditors)
+{
+	TArray<FString> Errors;
+	const auto CapturePane = [&Run, &Errors](const TSharedPtr<SGraphEditor>& Editor, const FString& Filename, FIntPoint& Size)
+	{
+		TValueOrError<FIntPoint, FString> Saved =
+			SaveWidgetPng(Editor.ToSharedRef(), FPaths::Combine(Run.ReportDirectory, Filename));
+		if (Saved.HasError())
+		{
+			Errors.Add(Saved.StealError());
+			return;
+		}
+		Size = Saved.GetValue();
+	};
+	Run.OriginalScreenshotFilename = TEXT("original.png");
+	CapturePane(GraphEditors[0], Run.OriginalScreenshotFilename, Run.OriginalScreenshotSize);
+	for (int32 Index = 0; Index < Run.Candidates.Num(); ++Index)
+	{
+		FBenchmarkCandidate& Candidate = Run.Candidates[Index];
+		Candidate.ScreenshotFilename = FString::Printf(TEXT("candidate_%s.png"), *Candidate.BlindLabel);
+		CapturePane(GraphEditors[Index + 1], Candidate.ScreenshotFilename, Candidate.ScreenshotSize);
+	}
+	return Errors;
 }
 
 [[nodiscard]]
@@ -112,8 +211,8 @@ FText FormatMetrics(const FGraphQualityMetrics& Metrics)
 	return FText::FromString(
 		FString::Printf(
 			TEXT(
-				"Penalty %.0f  |  overlaps %d  |  wire/node hits %d  |  crossings E%d/D%d  |  exec bends %d (ΔY %.0f)  "
-				"|  grid X%d/Y%d  |  semantic moved %d (Σ%.0f)  |  knots %d (+%d), moved %d (Σ%.0f)"
+				"Penalty %.0f  |  overlaps %d  |  wire/node hits %d  |  crossings E%d/D%d  |  exec bends %d (dY %.0f)  "
+				"|  grid X%d/Y%d  |  semantic moved %d (sum %.0f)  |  knots %d (+%d), moved %d (sum %.0f)"
 			),
 			Metrics.CompositePenalty,
 			Metrics.NodeOverlapCount,
@@ -327,7 +426,7 @@ FText SGraphFormatterBenchmark::GetPaneTitle(const int32 CandidateIndex) const
 	if (bMappingRevealed)
 	{
 		Title += FString::Printf(
-			TEXT(" — %s — %s — %.1f ms"),
+			TEXT(" - %s - %s - %.1f ms"),
 			DescribeBackend(Candidate.Backend),
 			DescribeCandidateOutcome(Candidate.GetOutcome()),
 			Candidate.DurationMilliseconds
@@ -352,7 +451,6 @@ FSlateColor SGraphFormatterBenchmark::GetPaneStatusColor(const int32 CandidateIn
 	{
 		return FSlateColor::UseForeground();
 	}
-	// A safe no-op is valid but did not perform the requested formatting work.
 	switch (Run->Candidates[CandidateIndex].GetOutcome())
 	{
 		case EBenchmarkCandidateOutcome::ValidLayoutChange:
@@ -361,6 +459,8 @@ FSlateColor SGraphFormatterBenchmark::GetPaneStatusColor(const int32 CandidateIn
 			return FSlateColor(FLinearColor(1.0f, 0.65f, 0.1f));
 		case EBenchmarkCandidateOutcome::Invalid:
 			return FSlateColor(FLinearColor(1.0f, 0.2f, 0.15f));
+		case EBenchmarkCandidateOutcome::Unsupported:
+			return FSlateColor(FLinearColor(0.6f, 0.6f, 0.6f));
 	}
 	return FSlateColor::UseForeground();
 }
@@ -415,164 +515,93 @@ FReply SGraphFormatterBenchmark::SaveBallot()
 		);
 		return FReply::Handled();
 	}
-	FString ScreenshotError;
-	const bool bCaptured = CaptureScreenshotsNow(ScreenshotError);
-	FString Error;
-	if (Run->SaveBallot(Choices, bMappingRevealed, Error))
+	const TValueOrError<void, FString> Captured = CaptureScreenshotsNow();
+	const TValueOrError<void, FString> Saved =
+		Run->SaveBallot(Choices, bMappingRevealed ? EBallotMapping::Revealed : EBallotMapping::Hidden);
+	if (Saved.HasError())
 	{
-		StatusText = FText::FromString(
-			bCaptured ? FString::Printf(TEXT("Ballot and %d PNGs saved to %s"), GraphEditors.Num(), *Run->ReportDirectory)
-					  : FString::Printf(TEXT("Ballot saved, but PNG capture failed: %s"), *ScreenshotError)
-		);
+		StatusText = FText::FromString(Saved.GetError());
+		return FReply::Handled();
 	}
-	else
-	{
-		StatusText = FText::FromString(Error);
-	}
+	StatusText = FText::FromString(
+		Captured.HasValue()
+			? FString::Printf(TEXT("Ballot and %d PNGs saved to %s"), GraphEditors.Num(), *Run->ReportDirectory)
+			: FString::Printf(TEXT("Ballot saved, but PNG capture failed: %s"), *Captured.GetError())
+	);
 	return FReply::Handled();
 }
 
 FReply SGraphFormatterBenchmark::RevealMapping()
 {
-	FString ScreenshotError;
-	const bool bCaptured = CaptureScreenshotsNow(ScreenshotError);
+	const TValueOrError<void, FString> Captured = CaptureScreenshotsNow();
 	bMappingRevealed = true;
 	const FString RevealStatus =
-		bCaptured
+		Captured.HasValue()
 			? FString::Printf(
 				  TEXT("Mapping and objective metrics revealed; %d PNGs were saved. Your judgment remains primary."),
 				  GraphEditors.Num()
 			  )
-			: FString::Printf(TEXT("Mapping revealed, but PNG capture failed: %s"), *ScreenshotError);
+			: FString::Printf(TEXT("Mapping revealed, but PNG capture failed: %s"), *Captured.GetError());
 	StatusText = FText::FromString(RevealStatus);
 	return FReply::Handled();
 }
 
 FReply SGraphFormatterBenchmark::ZoomAllToFit()
 {
-	FString Error;
-	if (!ApplyCommonView(Error)) { StatusText = FText::FromString(Error); }
+	const TValueOrError<void, FString> Viewed = ApplyCommonView();
+	if (Viewed.HasError()) { StatusText = FText::FromString(Viewed.GetError()); }
 	return FReply::Handled();
 }
 
-bool SGraphFormatterBenchmark::ApplyCommonView(FString& OutError)
+TValueOrError<void, FString> SGraphFormatterBenchmark::ApplyCommonView()
 {
 	const int32 ExpectedPaneCount = Run.IsValid() ? Run->Candidates.Num() + 1 : 0;
 	if (!Run.IsValid() || GraphEditors.Num() != ExpectedPaneCount)
 	{
-		OutError = FString::Printf(TEXT("The %d benchmark graph panes are unavailable."), ExpectedPaneCount);
-		return false;
+		return MakeError(FString::Printf(TEXT("The %d benchmark graph panes are unavailable."), ExpectedPaneCount));
 	}
-	if (!Run->RefreshRenderedResults(GraphEditors, OutError)) { return false; }
-
-	TArray<FBox2D> ContentBounds;
-	ContentBounds.Reserve(GraphEditors.Num());
-	double MaximumWidth = 1.0;
-	double MaximumHeight = 1.0;
-	double MinimumViewportWidth = TNumericLimits<double>::Max();
-	double MinimumViewportHeight = TNumericLimits<double>::Max();
+	TValueOrError<void, FString> Refreshed = Run->RefreshRenderedResults(GraphEditors);
+	if (Refreshed.HasError()) { return MakeError(Refreshed.StealError()); }
+	TValueOrError<FPaneExtents, FString> Extents = MeasurePanes(*Run, GraphEditors);
+	if (Extents.HasError()) { return MakeError(Extents.StealError()); }
+	const float Zoom = CommonZoomFor(Extents.GetValue());
 	for (int32 Index = 0; Index < GraphEditors.Num(); ++Index)
 	{
-		const UEdGraph* Graph = Index == 0 ? Run->OriginalGraph : Run->Candidates[Index - 1].Graph;
-		const K2::FGraphGeometrySnapshot& Geometry = Index == 0 ? Run->OriginalGeometry
-																: Run->Candidates[Index - 1].Geometry;
-		FBox2D Bounds(EForceInit::ForceInit);
-		if (Graph == nullptr || !FindContentBounds(*Graph, Geometry, Bounds))
-		{
-			OutError = FString::Printf(TEXT("Benchmark pane %d has no measurable graph content."), Index + 1);
-			return false;
-		}
-		ContentBounds.Add(Bounds);
-		MaximumWidth = FMath::Max(MaximumWidth, Bounds.GetSize().X);
-		MaximumHeight = FMath::Max(MaximumHeight, Bounds.GetSize().Y);
-		SGraphPanel* Panel = GraphEditors[Index].IsValid() ? GraphEditors[Index]->GetGraphPanel() : nullptr;
-		if (Panel == nullptr)
-		{
-			OutError = FString::Printf(TEXT("Benchmark pane %d has no graph panel."), Index + 1);
-			return false;
-		}
-		const FVector2D ViewportSize(Panel->GetTickSpaceGeometry().GetLocalSize());
-		MinimumViewportWidth = FMath::Min(MinimumViewportWidth, ViewportSize.X);
-		MinimumViewportHeight = FMath::Min(MinimumViewportHeight, ViewportSize.Y);
+		CenterPane(*GraphEditors[Index], Extents.GetValue().ContentBounds[Index], Zoom);
 	}
-
-	constexpr double GraphPadding = 128.0;
-	constexpr double ViewportPadding = 32.0;
-	const double AvailableWidth = FMath::Max(1.0, MinimumViewportWidth - ViewportPadding * 2.0);
-	const double AvailableHeight = FMath::Max(1.0, MinimumViewportHeight - ViewportPadding * 2.0);
-	const float CommonZoom = static_cast<float>(FMath::Clamp(
-		FMath::Min(AvailableWidth / (MaximumWidth + GraphPadding * 2.0), AvailableHeight / (MaximumHeight + GraphPadding * 2.0)),
-		0.05,
-		1.0
-	));
-	for (int32 Index = 0; Index < GraphEditors.Num(); ++Index)
-	{
-		SGraphPanel* Panel = GraphEditors[Index]->GetGraphPanel();
-		const FVector2D ViewportSize(Panel->GetTickSpaceGeometry().GetLocalSize());
-		const FVector2D Center = ContentBounds[Index].GetCenter();
-		FVector2D ViewOffset = Center - ViewportSize / (2.0 * CommonZoom);
-		GraphEditors[Index]->SetViewLocation(FVector2f(ViewOffset), CommonZoom);
-		FVector2f IgnoredLocation;
-		float ActualZoom = CommonZoom;
-		GraphEditors[Index]->GetViewLocation(IgnoredLocation, ActualZoom);
-		ViewOffset = Center - ViewportSize / (2.0 * FMath::Max(ActualZoom, 0.01f));
-		GraphEditors[Index]->SetViewLocation(FVector2f(ViewOffset), ActualZoom);
-	}
-	OutError.Reset();
-	return true;
+	return MakeValue();
 }
 
 FReply SGraphFormatterBenchmark::CaptureScreenshots()
 {
-	FString Error;
-	if (CaptureScreenshotsNow(Error))
-	{
-		StatusText =
-			FText::FromString(FString::Printf(TEXT("%d PNGs saved to %s"), GraphEditors.Num(), *Run->ReportDirectory));
-	}
-	else
-	{
-		StatusText = FText::FromString(Error);
-	}
+	const TValueOrError<void, FString> Captured = CaptureScreenshotsNow();
+	StatusText = FText::FromString(
+		Captured.HasValue() ? FString::Printf(TEXT("%d PNGs saved to %s"), GraphEditors.Num(), *Run->ReportDirectory)
+							: Captured.GetError()
+	);
 	return FReply::Handled();
 }
 
-bool SGraphFormatterBenchmark::CaptureScreenshotsNow(FString& OutError)
+TValueOrError<void, FString> SGraphFormatterBenchmark::CaptureScreenshotsNow()
 {
-	if (bScreenshotsCaptured) { return true; }
+	if (bScreenshotsCaptured) { return MakeValue(); }
 	const int32 ExpectedPaneCount = Run.IsValid() ? Run->Candidates.Num() + 1 : 0;
 	if (!Run.IsValid() || GraphEditors.Num() != ExpectedPaneCount)
 	{
-		OutError = FString::Printf(TEXT("The %d graph panes are not available for screenshot capture."), ExpectedPaneCount);
-		return false;
+		return MakeError(
+			FString::Printf(TEXT("The %d graph panes are not available for screenshot capture."), ExpectedPaneCount)
+		);
 	}
-	if (!ApplyCommonView(OutError)) { return false; }
+	TValueOrError<void, FString> Viewed = ApplyCommonView();
+	if (Viewed.HasError()) { return MakeError(Viewed.StealError()); }
 	IFileManager::Get().MakeDirectory(*Run->ReportDirectory, true);
-	TArray<FString> Errors;
-	Run->OriginalScreenshotFilename = TEXT("original.png");
-	const FString OriginalPath = FPaths::Combine(Run->ReportDirectory, Run->OriginalScreenshotFilename);
-	FString CaptureError;
-	if (!SaveWidgetPng(GraphEditors[0].ToSharedRef(), OriginalPath, Run->OriginalScreenshotSize, CaptureError))
-	{
-		Errors.Add(MoveTemp(CaptureError));
-	}
-	for (int32 Index = 0; Index < Run->Candidates.Num() && GraphEditors.IsValidIndex(Index + 1); ++Index)
-	{
-		FBenchmarkCandidate& Candidate = Run->Candidates[Index];
-		Candidate.ScreenshotFilename = FString::Printf(TEXT("candidate_%s.png"), *Candidate.BlindLabel);
-		const FString CandidatePath = FPaths::Combine(Run->ReportDirectory, Candidate.ScreenshotFilename);
-		CaptureError.Reset();
-		if (!SaveWidgetPng(GraphEditors[Index + 1].ToSharedRef(), CandidatePath, Candidate.ScreenshotSize, CaptureError))
-		{
-			Errors.Add(MoveTemp(CaptureError));
-		}
-	}
+	TArray<FString> Errors = CapturePanes(*Run, GraphEditors);
 	if (!Errors.IsEmpty()) { Run->Diagnostics.Add(FString::Join(Errors, TEXT(" | "))); }
-	FString ManifestError;
-	if (!Run->SaveManifest(ManifestError)) { Errors.Add(MoveTemp(ManifestError)); }
+	TValueOrError<void, FString> Saved = Run->SaveManifest();
+	if (Saved.HasError()) { Errors.Add(Saved.StealError()); }
 	bScreenshotsCaptured = Errors.IsEmpty();
-	OutError = FString::Join(Errors, TEXT(" | "));
-	return Errors.IsEmpty();
+	if (!Errors.IsEmpty()) { return MakeError(FString::Join(Errors, TEXT(" | "))); }
+	return MakeValue();
 }
 
 bool SGraphFormatterBenchmark::IsBallotComplete() const
@@ -601,32 +630,21 @@ void SGraphFormatterBenchmark::Tick(const FGeometry& AllottedGeometry, const dou
 	SCompoundWidget::Tick(AllottedGeometry, CurrentTime, DeltaTime);
 	if (InitialViewAttemptsRemaining <= 0) { return; }
 	--InitialViewAttemptsRemaining;
-	FString Error;
-	if (ApplyCommonView(Error))
-	{
-		++SuccessfulCommonViewPasses;
-		if (SuccessfulCommonViewPasses >= 2)
-		{
-			InitialViewAttemptsRemaining = 0;
-			FString CaptureError;
-			if (CaptureScreenshotsNow(CaptureError))
-			{
-				StatusText = FText::FromString(
-					FString::Printf(
-						TEXT("Objective metrics and %d normalized PNGs saved to %s"), GraphEditors.Num(), *Run->ReportDirectory
-					)
-				);
-			}
-			else
-			{
-				StatusText = FText::FromString(CaptureError);
-			}
-		}
-	}
-	else
+	const TValueOrError<void, FString> Viewed = ApplyCommonView();
+	if (Viewed.HasError())
 	{
 		SuccessfulCommonViewPasses = 0;
-		if (InitialViewAttemptsRemaining == 0) { StatusText = FText::FromString(Error); }
+		if (InitialViewAttemptsRemaining == 0) { StatusText = FText::FromString(Viewed.GetError()); }
+		return;
 	}
+	++SuccessfulCommonViewPasses;
+	if (SuccessfulCommonViewPasses < 2) { return; }
+	InitialViewAttemptsRemaining = 0;
+	const TValueOrError<void, FString> Captured = CaptureScreenshotsNow();
+	StatusText = FText::FromString(
+		Captured.HasValue()
+			? FString::Printf(TEXT("Objective metrics and %d normalized PNGs saved to %s"), GraphEditors.Num(), *Run->ReportDirectory)
+			: Captured.GetError()
+	);
 }
 } // namespace GraphFormatter::Benchmark

@@ -208,7 +208,7 @@ bool FK2DocumentRulesOffTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	FLayoutSettings Settings = MakeDocumentSettings();
-	Settings.bStackInputsFromConsumerTop = false;
+	Settings.bStackInputsBelowReader = false;
 	const FGraphSnapshot Snapshot = MakeInputStackScenario();
 	const FLayoutPlan Plan = BuildLayout(Snapshot, Settings);
 	TestTrue(

@@ -16,7 +16,7 @@ public:
 	FFormatterCommands()
 		: TCommands<FFormatterCommands>(
 			  "GraphFormatterEditor",
-			  NSLOCTEXT("Contexts", "GraphFormatterEditor", "Grap Formatter Editor"),
+			  NSLOCTEXT("Contexts", "GraphFormatterEditor", "Graph Formatter Editor"),
 			  NAME_None,
 			  FFormatterStyle::Get()->GetStyleSetName()
 		  )
@@ -25,7 +25,11 @@ public:
 
 	TSharedPtr<FUICommandInfo> FormatGraph;
 	TSharedPtr<FUICommandInfo> FormatGraphWithRouting;
-	// Runs only against transient Blueprint copies; the active graph remains untouched.
+	TSharedPtr<FUICommandInfo> FormatGraphKeepWires;
+	TSharedPtr<FUICommandInfo> TidyGraph;
+	TSharedPtr<FUICommandInfo> TidyGraphWithRouting;
+	TSharedPtr<FUICommandInfo> TidyGraphKeepWires;
+
 	TSharedPtr<FUICommandInfo> CompareFormatters;
 	TSharedPtr<FUICommandInfo> StraightenConnections;
 	TSharedPtr<FUICommandInfo> PlaceBlock;

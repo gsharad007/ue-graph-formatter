@@ -16,6 +16,7 @@ namespace UnrealBuildTool.Rules
 			PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "Private", "ThirdParty", "BlueprintAutoLayout"));
 			PrivateDefinitions.Add("BLUEPRINTAUTOLAYOUT_API=");
 			PrivateIncludePathModuleNames.Add("GraphFormatterAdaptagrams");
+			PrivateIncludePathModuleNames.Add("KismetCompiler");
 			DynamicallyLoadedModuleNames.Add("GraphFormatterAdaptagrams");
 
 			PrivateDependencyModuleNames.AddRange(

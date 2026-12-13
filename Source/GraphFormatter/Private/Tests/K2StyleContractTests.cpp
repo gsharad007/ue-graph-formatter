@@ -42,21 +42,18 @@
 #include "Misc/ScopeExit.h"
 #include "ScopedTransaction.h"
 #include "Tests/K2DocumentLayoutFixtures.h"
+#include "Tests/UndoTestUtils.h"
+#include "UEGraphAdapter.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "UObject/UObjectThreadContext.h"
 
-/**
- * Acceptance tests for Docs/FORMATTING_STYLES.md, written before the rewrite and run against the
- * current implementation. Assertions that fail record where the current formatter breaks the
- * contract; they are not regressions of this file.
- */
 namespace GraphFormatter::K2::Tests::StyleContract
 {
 namespace
 {
 constexpr double Cell = 128.0;
 
-/** Everything a format may change, keyed by node object name so it survives comparison. */
 struct FGraphState
 {
 	TMap<FString, FIntPoint> Positions;
@@ -108,37 +105,18 @@ FGraphState Capture(const UEdGraph& Graph)
 	return State;
 }
 
-[[nodiscard]]
-int32 UndoQueueLength()
-{ return GEditor != nullptr && GEditor->Trans != nullptr ? GEditor->Trans->GetQueueLength() : INDEX_NONE; }
-
-[[nodiscard]]
-UFormatterSettings* MakeSettings()
+enum class EFixtureLayout : uint8
 {
-	UFormatterSettings* Settings = NewObject<UFormatterSettings>(GetTransientPackage());
-	Settings->bEnableK2Formatter = true;
-	Settings->bUseProjectFormattingStyle = true;
-	Settings->bEnableHybridGridSnap = true;
-	Settings->K2LayoutMode = EGraphFormatterK2LayoutMode::FullReflow;
-	Settings->K2LayoutCellSize = static_cast<int32>(Cell);
-	Settings->K2OrderingSweeps = 8;
-	Settings->K2RoutingPlanningWorkBudget = 1000000;
-	Settings->K2HorizontalSpacing = 160;
-	Settings->K2VerticalSpacing = 96;
-	Settings->K2BranchSpacing = 96;
-	Settings->K2ComponentSpacing = 256;
-	Settings->K2PureHorizontalSpacing = 80;
-	Settings->K2PureVerticalSpacing = 48;
-	Settings->K2CommentPadding = 64;
-	Settings->K2ObstacleClearance = 48;
-	Settings->K2RoutingChannelSpacing = 32;
-	Settings->K2MaxGeneratedKnots = 6;
-	Settings->K2LongDataWireRankThreshold = 3;
-	Settings->bRouteDataWires = true;
-	return Settings;
-}
+	Canonical,
+	Tidy
+};
 
-/** A transient Actor Blueprint with an empty event graph. */
+enum class EFixtureAuthoredReroutes : uint8
+{
+	Replace,
+	Keep
+};
+
 struct FFixture
 {
 	TStrongObjectPtr<UBlueprint> Blueprint;
@@ -211,7 +189,6 @@ struct FFixture
 		return Output != nullptr && Input != nullptr && Graph->GetSchema()->TryCreateConnection(Output, Input);
 	}
 
-	/** Start -> PrintA -> PrintB -> PrintC, each print fed by a pure int-to-string, all scattered. */
 	TArray<UEdGraphNode*> BuildChain()
 	{
 		TArray<UEdGraphNode*> Nodes;
@@ -253,22 +230,34 @@ struct FFixture
 		return Scope;
 	}
 
-	FK2FormatResult Format(const TSet<UEdGraphNode*>& Scope, const bool bRouteWires, const bool bTidy = false) const
+	UK2Node_Knot* AddKnot(const FVector2D Position)
 	{
-		const TStrongObjectPtr<UFormatterSettings> Settings(MakeSettings());
-		if (bTidy)
-		{
-			// As the scorecard does: the project .graphformatter pins Canonical Reflow.
-			Settings->bUseProjectFormattingStyle = false;
-			Settings->K2LayoutMode = EGraphFormatterK2LayoutMode::PreserveHumanLayout;
-		}
+		FGraphNodeCreator<UK2Node_Knot> Creator(*Graph);
+		UK2Node_Knot* Node = Creator.CreateNode(false);
+		Creator.Finalize();
+		return Place(Node, Position);
+	}
+
+	bool Link(UEdGraphPin* Output, UEdGraphPin* Input) const
+	{ return Output != nullptr && Input != nullptr && Graph->GetSchema()->TryCreateConnection(Output, Input); }
+
+	FK2FormatResult Format(
+		const TSet<UEdGraphNode*>& Scope,
+		const EK2WireRouting WireRouting,
+		const EFixtureLayout Layout = EFixtureLayout::Canonical,
+		const EFixtureAuthoredReroutes AuthoredReroutes = EFixtureAuthoredReroutes::Replace
+	) const
+	{
+		FString Rules = FString::Printf(TEXT("CellSize = %d"), static_cast<int32>(Cell));
+		if (AuthoredReroutes == EFixtureAuthoredReroutes::Keep) { Rules += TEXT("\nReplaceAuthoredReroutes = false"); }
+		if (Layout == EFixtureLayout::Tidy) { Rules += TEXT("\nLayoutMode = PreserveHumanLayout"); }
+		const FGraphFormattingStyle::FScopedRuleOverride Override(Rules);
 		FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::CaptureDetached(*Graph);
 		Geometry.Status = EGraphGeometrySnapshotStatus::Ready;
-		return FK2GraphFormatter::Format(*Graph, Geometry, Scope, bRouteWires, *Settings.Get());
+		return FK2GraphFormatter::Format(*Graph, Geometry, Scope, WireRouting);
 	}
 };
 
-/** Reports each kind of difference separately, so a failure says what changed. */
 void ExpectSameState(FAutomationTestBase& Test, const TCHAR* Label, const FGraphState& Expected, const FGraphState& Actual)
 {
 	int32 Moved = 0;
@@ -309,8 +298,6 @@ void Describe(FAutomationTestBase& Test, const TCHAR* Label, const FK2FormatResu
 }
 } // namespace
 
-// Document never reads authored positions, including an authored reroute's: the knot is placed with
-// the layout, not left in the channel where it was drawn.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractAuthoredRerouteTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.DocumentIndependence.AuthoredRerouteFollowsLayout",
@@ -324,7 +311,6 @@ bool FK2ContractAuthoredRerouteTest::RunTest(const FString& Parameters)
 	{
 		FFixture Fixture;
 		const TArray<UEdGraphNode*> Chain = Fixture.BuildChain();
-		// Chain[2] is the input of the first print (Chain[1]); send it through an authored reroute.
 		UEdGraphPin* Value = Chain[2]->FindPin(UEdGraphSchema_K2::PN_ReturnValue, EGPD_Output);
 		UEdGraphPin* Reader = Chain[1]->FindPin(TEXT("InString"), EGPD_Input);
 		FGraphNodeCreator<UK2Node_Knot> Creator(*Fixture.Graph);
@@ -336,7 +322,7 @@ bool FK2ContractAuthoredRerouteTest::RunTest(const FString& Parameters)
 		const bool bLinked = Schema->TryCreateConnection(Value, Knot->GetInputPin())
 						  && Schema->TryCreateConnection(Knot->GetOutputPin(), Reader);
 		if (!TestTrue(TEXT("the reroute is wired between the input and its reader"), bLinked)) { return false; }
-		const FK2FormatResult Result = Fixture.Format(Fixture.All(), false);
+		const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 		Describe(*this, TEXT("format"), Result);
 		TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 		const FIntPoint Origin(Chain[0]->NodePosX, Chain[0]->NodePosY);
@@ -374,8 +360,6 @@ bool FK2ContractAuthoredRerouteTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// R6 owner convention: a pure input on a node's Target pin sits above that node. Its wire crosses
-// the execution wire into the same node by construction, so the gate must keep the primary layout.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractTargetInputAboveTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.TargetInputAboveReader",
@@ -399,7 +383,7 @@ bool FK2ContractTargetInputAboveTest::RunTest(const FString& Parameters)
 	if (!TestTrue(TEXT("the getter feeds the call's Target pin"), bLinked)) { return false; }
 	TestTrue(TEXT("the getter is pure"), Pawn->IsNodePure());
 
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), true);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
 	Describe(*this, TEXT("format"), Result);
 	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 	for (const FString& Diagnostic : Result.Diagnostics)
@@ -411,8 +395,9 @@ bool FK2ContractTargetInputAboveTest::RunTest(const FString& Parameters)
 	}
 	const FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::CaptureDetached(*Fixture.Graph);
 	const FGraphNodeGeometrySnapshot* PawnGeometry = Geometry.FindNode(Pawn);
-	if (!TestTrue(TEXT("the getter is measured"), PawnGeometry != nullptr && PawnGeometry->HasBounds()))
+	if (PawnGeometry == nullptr || !PawnGeometry->HasBounds())
 	{
+		AddError(TEXT("the getter is measured"));
 		return false;
 	}
 	const double PawnHeight = PawnGeometry->Bounds->Bottom - PawnGeometry->Bounds->Top;
@@ -427,18 +412,18 @@ bool FK2ContractTargetInputAboveTest::RunTest(const FString& Parameters)
 	const FGraphPinGeometrySnapshot* HideExecute = Geometry.FindPin(Hide->FindPin(UEdGraphSchema_K2::PN_Execute));
 	const FGraphPinGeometrySnapshot* HideThen = Geometry.FindPin(Hide->FindPin(UEdGraphSchema_K2::PN_Then));
 	const FGraphPinGeometrySnapshot* PrintExecute = Geometry.FindPin(Print->FindPin(UEdGraphSchema_K2::PN_Execute));
-	if (TestTrue(
-			TEXT("the execution pins are measured"),
-			StartThen != nullptr && HideExecute != nullptr && HideThen != nullptr && PrintExecute != nullptr
-		))
+	if (StartThen != nullptr && HideExecute != nullptr && HideThen != nullptr && PrintExecute != nullptr)
 	{
-		// R1: the Target input goes above without moving the reader off the straight line.
 		TestEqual(TEXT("the wire into the Target reader is straight"), HideExecute->Anchor.Y, StartThen->Anchor.Y);
 		TestEqual(TEXT("the wire out of the Target reader is straight"), PrintExecute->Anchor.Y, HideThen->Anchor.Y);
 	}
+	else
+	{
+		AddError(TEXT("the execution pins are measured"));
+	}
 
 	const FGraphState First = Capture(*Fixture.Graph);
-	const FK2FormatResult Second = Fixture.Format(Fixture.All(), true);
+	const FK2FormatResult Second = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
 	Describe(*this, TEXT("second press"), Second);
 	FGraphState After = Capture(*Fixture.Graph);
 	After.bDirty = First.bDirty;
@@ -446,9 +431,6 @@ bool FK2ContractTargetInputAboveTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Owner, 2026-11-29: the straight line follows the flow that continues. An arm that only exits early,
-// or skips the extra steps of the other arm before a merge, leaves the line, above the line when its
-// pin is above the spine pin and below when below. Pin order breaks ties.
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(
 	FK2ContractSpineFollowsContinuationTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.SpineFollowsContinuation",
@@ -482,12 +464,10 @@ bool FK2ContractSpineFollowsContinuationTest::RunTest(const FString& Parameters)
 	bool bLinked = Fixture.Connect(*Start, UEdGraphSchema_K2::PN_Then, *Branch, UEdGraphSchema_K2::PN_Execute);
 	UEdGraphNode* Expected = nullptr;
 	FName ExpectedPin;
-	// The arm off the line and the side it belongs on: -1 above, +1 below.
 	UEdGraphNode* Side = nullptr;
 	int32 SideSign = 0;
 	if (Parameters == TEXT("EarlyExitAbove") || Parameters == TEXT("EarlyExitBelow"))
 	{
-		// One output does one thing and ends; the other carries on for three nodes.
 		const bool bExitOnTrue = Parameters == TEXT("EarlyExitAbove");
 		const FName ExitPin = bExitOnTrue ? UEdGraphSchema_K2::PN_Then : UEdGraphSchema_K2::PN_Else;
 		const FName ContinuePin = bExitOnTrue ? UEdGraphSchema_K2::PN_Else : UEdGraphSchema_K2::PN_Then;
@@ -506,8 +486,6 @@ bool FK2ContractSpineFollowsContinuationTest::RunTest(const FString& Parameters)
 	}
 	else if (Parameters == TEXT("SharedExit"))
 	{
-		// BPC_ResourceCarrier.CanSocketHeldItemInTarget: the early exit and the long flow end at one
-		// shared node. Ending together is not a merge, so the long flow stays straight.
 		UK2Node_CallFunction* End = Print(1700.0, 0.0);
 		UK2Node_CallFunction* A = Print(700.0, 600.0);
 		UK2Node_CallFunction* B = Print(1200.0, 600.0);
@@ -520,7 +498,6 @@ bool FK2ContractSpineFollowsContinuationTest::RunTest(const FString& Parameters)
 	}
 	else if (Parameters == TEXT("ExtraStepsOnTrue") || Parameters == TEXT("ExtraStepsOnFalse"))
 	{
-		// One arm does extra work, then both arms merge and continue. The extra steps stay straight.
 		const bool bExtraOnTrue = Parameters == TEXT("ExtraStepsOnTrue");
 		const FName ExtraPin = bExtraOnTrue ? UEdGraphSchema_K2::PN_Then : UEdGraphSchema_K2::PN_Else;
 		const FName DirectPin = bExtraOnTrue ? UEdGraphSchema_K2::PN_Else : UEdGraphSchema_K2::PN_Then;
@@ -550,14 +527,15 @@ bool FK2ContractSpineFollowsContinuationTest::RunTest(const FString& Parameters)
 		Spine != nullptr && Spine->PinName == ExpectedPin
 	);
 
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("format"), Result);
 	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 	const FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::CaptureDetached(*Fixture.Graph);
 	const FGraphPinGeometrySnapshot* Out = Geometry.FindPin(Branch->FindPin(ExpectedPin));
 	const FGraphPinGeometrySnapshot* In = Geometry.FindPin(Expected->FindPin(UEdGraphSchema_K2::PN_Execute));
 	const FGraphPinGeometrySnapshot* Entry = Geometry.FindPin(Branch->FindPin(UEdGraphSchema_K2::PN_Execute));
-	if (TestTrue(TEXT("the pins are measured"), Out != nullptr && In != nullptr && Entry != nullptr))
+	if (Out == nullptr || In == nullptr || Entry == nullptr) { AddError(TEXT("the pins are measured")); }
+	else
 	{
 		TestEqual(TEXT("the continuing arm leaves the Branch straight"), In->Anchor.Y, Out->Anchor.Y);
 		TestTrue(TEXT("the continuing arm is to the right of the Branch"), In->Anchor.X > Out->Anchor.X);
@@ -570,11 +548,12 @@ bool FK2ContractSpineFollowsContinuationTest::RunTest(const FString& Parameters)
 	{
 		const FGraphNodeGeometrySnapshot* SideGeometry = Geometry.FindNode(Side);
 		const FGraphNodeGeometrySnapshot* BranchGeometry = Geometry.FindNode(Branch);
-		if (TestTrue(
-				TEXT("the side arm is measured"),
-				SideGeometry != nullptr && SideGeometry->HasBounds() && BranchGeometry != nullptr
-					&& BranchGeometry->HasBounds()
-			))
+		if (SideGeometry == nullptr || !SideGeometry->HasBounds() || BranchGeometry == nullptr
+			|| !BranchGeometry->HasBounds())
+		{
+			AddError(TEXT("the side arm is measured"));
+		}
+		else
 		{
 			const bool bAbove = SideGeometry->Bounds->Bottom <= BranchGeometry->Bounds->Top;
 			const bool bBelow = SideGeometry->Bounds->Top >= BranchGeometry->Bounds->Bottom;
@@ -594,8 +573,81 @@ bool FK2ContractSpineFollowsContinuationTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Owner reroute rules for an authored data chain in Document: one straight lane on a grid row, at
-// least one cell clear of the nodes it spans, below them, the last knot in the reader's input column.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractArmSideIsPerSubsectionTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.ArmSideIsPerSubsection",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractArmSideIsPerSubsectionTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FFixture Fixture;
+	const auto Print = [&Fixture](const double X, const double Y)
+	{ return Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(X, Y)); };
+	const auto AddBranch = [&Fixture](const double Y)
+	{
+		FGraphNodeCreator<UK2Node_IfThenElse> Creator(*Fixture.Graph);
+		UK2Node_IfThenElse* Branch = Creator.CreateNode(false);
+		Creator.Finalize();
+		Fixture.Place(Branch, FVector2D(300.0, Y));
+		return Branch;
+	};
+	UK2Node_CustomEvent* First = Fixture.AddEvent(TEXT("First"), FVector2D(0.0, 0.0));
+	UK2Node_IfThenElse* FirstBranch = AddBranch(0.0);
+	UK2Node_CallFunction* FirstExit = Print(700.0, 0.0);
+	UK2Node_CallFunction* FirstA = Print(700.0, 300.0);
+	UK2Node_CallFunction* FirstB = Print(1200.0, 300.0);
+	UK2Node_CustomEvent* Second = Fixture.AddEvent(TEXT("Second"), FVector2D(0.0, 1200.0));
+	UK2Node_IfThenElse* SecondBranch = AddBranch(1200.0);
+	UK2Node_CallFunction* SecondA = Print(700.0, 1200.0);
+	UK2Node_CallFunction* SecondB = Print(1200.0, 1200.0);
+	UK2Node_CallFunction* SecondExit = Print(700.0, 1500.0);
+	const FName Exec = UEdGraphSchema_K2::PN_Execute;
+	const FName Then = UEdGraphSchema_K2::PN_Then;
+	const bool bLinked =
+		Fixture.Connect(*First, Then, *FirstBranch, Exec) && Fixture.Connect(*FirstBranch, Then, *FirstExit, Exec)
+		&& Fixture.Connect(*FirstBranch, UEdGraphSchema_K2::PN_Else, *FirstA, Exec)
+		&& Fixture.Connect(*FirstA, Then, *FirstB, Exec) && Fixture.Connect(*Second, Then, *SecondBranch, Exec)
+		&& Fixture.Connect(*SecondBranch, Then, *SecondA, Exec) && Fixture.Connect(*SecondA, Then, *SecondB, Exec)
+		&& Fixture.Connect(*SecondBranch, UEdGraphSchema_K2::PN_Else, *SecondExit, Exec);
+	if (!TestTrue(TEXT("the fixture is wired"), bLinked)) { return false; }
+
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
+	Describe(*this, TEXT("format"), Result);
+	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
+	const FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::CaptureDetached(*Fixture.Graph);
+	const auto Measured = [&Geometry](const UEdGraphNode* Node) -> const FGraphNodeGeometrySnapshot*
+	{
+		const FGraphNodeGeometrySnapshot* Snapshot = Geometry.FindNode(Node);
+		return Snapshot != nullptr && Snapshot->HasBounds() ? Snapshot : nullptr;
+	};
+	const FGraphNodeGeometrySnapshot* FirstBranchBox = Measured(FirstBranch);
+	const FGraphNodeGeometrySnapshot* FirstExitBox = Measured(FirstExit);
+	const FGraphNodeGeometrySnapshot* SecondBranchBox = Measured(SecondBranch);
+	const FGraphNodeGeometrySnapshot* SecondExitBox = Measured(SecondExit);
+	if (!TestTrue(
+			TEXT("the nodes are measured"),
+			FirstBranchBox != nullptr && FirstExitBox != nullptr && SecondBranchBox != nullptr && SecondExitBox != nullptr
+		))
+	{
+		return false;
+	}
+	TestTrue(
+		TEXT("the first subsection's True exit is above its Branch"),
+		FirstExitBox->Bounds->Bottom <= FirstBranchBox->Bounds->Top
+	);
+	TestTrue(
+		*FString::Printf(
+			TEXT("the second subsection's False exit (y %.0f) is below its Branch (bottom %.0f)"),
+			SecondExitBox->Bounds->Top,
+			SecondBranchBox->Bounds->Bottom
+		),
+		SecondExitBox->Bounds->Top >= SecondBranchBox->Bounds->Bottom
+	);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractAuthoredLaneTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.AuthoredRerouteLane",
@@ -634,7 +686,7 @@ bool FK2ContractAuthoredLaneTest::RunTest(const FString& Parameters)
 	if (!TestTrue(TEXT("the trace result reaches the second print through two reroutes"), bLinked)) { return false; }
 	const FGraphState Before = Capture(*Fixture.Graph);
 
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("format"), Result);
 	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 	for (const FString& Diagnostic : Result.Diagnostics)
@@ -682,7 +734,7 @@ bool FK2ContractAuthoredLaneTest::RunTest(const FString& Parameters)
 	);
 	TestTrue(TEXT("the first knot is right of the trace"), FirstCentre.X - 21.0 >= Box(Trace).Max.X - 1.0);
 
-	const FK2FormatResult Second = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Second = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("second press"), Second);
 	FGraphState Again = Capture(*Fixture.Graph);
 	Again.bDirty = After.bDirty;
@@ -690,9 +742,6 @@ bool FK2ContractAuthoredLaneTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Owner reroute rules for a generated route in Document: a data wire that would pass under the node
-// between its ends gets a lane on a grid row, a cell below what it spans, its first knot on the next
-// node's input edge and its last in the reader's input column; press two changes nothing.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractGeneratedLaneTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.GeneratedRerouteLane",
@@ -702,6 +751,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2ContractGeneratedLaneTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
+	constexpr double LaneRowSpacing = 32.0;
+	const FGraphFormattingStyle::FScopedRuleOverride Pitch(TEXT("LaneRowSpacing = 32"));
 	FFixture Fixture;
 	UK2Node_CustomEvent* Start = Fixture.AddEvent(TEXT("Start"), FVector2D(0.0, 0.0));
 	UK2Node_CallFunction* Trace =
@@ -716,7 +767,7 @@ bool FK2ContractGeneratedLaneTest::RunTest(const FString& Parameters)
 					  && Fixture.Connect(*Trace, UEdGraphSchema_K2::PN_ReturnValue, *Reader, TEXT("bPrintToScreen"));
 	if (!TestTrue(TEXT("the trace result feeds the second print directly"), bLinked)) { return false; }
 
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), true);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
 	Describe(*this, TEXT("format"), Result);
 	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 	TArray<const UK2Node_Knot*> Knots;
@@ -745,7 +796,7 @@ bool FK2ContractGeneratedLaneTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("the lane is straight"), Centre(Knot).Y, Centre(Knots[0]).Y);
 	}
 	const double LaneY = Centre(Knots[0]).Y;
-	TestTrue(TEXT("knot centres sit on a grid row"), FMath::IsNearlyZero(FMath::Fmod(LaneY, Cell)));
+	TestTrue(TEXT("knot centres sit on a lane pitch row"), FMath::IsNearlyZero(FMath::Fmod(LaneY, LaneRowSpacing)));
 	for (const UEdGraphNode* Node : TArray<const UEdGraphNode*>{ Start, Trace, Between, Reader })
 	{
 		const FBox2D Bounds = Box(Node);
@@ -760,12 +811,14 @@ bool FK2ContractGeneratedLaneTest::RunTest(const FString& Parameters)
 		FMath::Abs(Centre(Knots[0]).X - Between->NodePosX) <= 16.0
 	);
 	TestTrue(
-		*FString::Printf(TEXT("the last knot is in the reader's input column (reader x %d)"), Reader->NodePosX),
-		FMath::Abs(Centre(Knots.Last()).X - (Reader->NodePosX + 10.0)) <= 32.0
+		*FString::Printf(
+			TEXT("the last knot is on the output edge of the node before the reader (x %.0f)"), Box(Between).Max.X
+		),
+		FMath::Abs(Centre(Knots.Last()).X - Box(Between).Max.X) <= 16.0
 	);
 
 	const FGraphState After = Capture(*Fixture.Graph);
-	const FK2FormatResult Second = Fixture.Format(Fixture.All(), true);
+	const FK2FormatResult Second = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
 	Describe(*this, TEXT("second press"), Second);
 	FGraphState Again = Capture(*Fixture.Graph);
 	Again.bDirty = After.bDirty;
@@ -773,7 +826,6 @@ bool FK2ContractGeneratedLaneTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// H3: a failure after earlier edits succeeded restores the pre-format graph before any Undo.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractAtomicFailureTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.Atomic.FailureRestoresBeforeUndo",
@@ -788,15 +840,13 @@ bool FK2ContractAtomicFailureTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("fault injection is available"), Inject)) { return false; }
 	ON_SCOPE_EXIT { Inject->Set(-1, ECVF_SetByCode); };
 
-	// The failure follows the node moves. No end-to-end fixture installs a route yet, so rollback of
-	// installed knots and relinked pins is covered by K2Routing.AppliedRouteRollsBackWithItsTransaction.
 	Inject->Set(0, ECVF_SetByCode);
 	FFixture Fixture;
 	Fixture.BuildChain();
 	Fixture.Graph->GetOutermost()->SetDirtyFlag(false);
 	const FGraphState Before = Capture(*Fixture.Graph);
 	const int32 QueueBefore = UndoQueueLength();
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), true);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
 	Describe(*this, TEXT("injected failure"), Result);
 	TestTrue(TEXT("the format reports failure"), Result.Status == EK2FormatStatus::LayoutFailed);
 	TestEqual(TEXT("no Undo entry remains"), UndoQueueLength(), QueueBefore);
@@ -804,7 +854,54 @@ bool FK2ContractAtomicFailureTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// H3: a completed format is one Undo entry, and that Undo restores everything.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractAtomicFailureKeepsEarlierEditTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.Atomic.FailureKeepsEarlierEdit",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractAtomicFailureKeepsEarlierEditTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	if (GEditor == nullptr || GEditor->Trans == nullptr || GEditor->IsTransactionActive())
+	{
+		AddError(TEXT("An idle editor transaction buffer is required."));
+		return false;
+	}
+	IConsoleVariable* Inject =
+		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Test.InjectRerouteRestorationFailureAfterRoutes"));
+	if (!TestNotNull(TEXT("fault injection is available"), Inject)) { return false; }
+	ON_SCOPE_EXIT { Inject->Set(-1, ECVF_SetByCode); };
+
+	FFixture Fixture;
+	Fixture.BuildChain();
+	Describe(*this, TEXT("first press"), Fixture.Format(Fixture.All(), EK2WireRouting::Route));
+	FFixture Other;
+	UK2Node_CustomEvent* Edited = Other.AddEvent(TEXT("Edited"), FVector2D(0.0, 0.0));
+	const TOptional<FGuid> NewestBeforeEdit = NewestUndoableTransactionId();
+	{
+		const FScopedTransaction Edit(FText::FromString(TEXT("GraphFormatter earlier edit")));
+		Edited->Modify();
+		Edited->NodePosX = 64;
+	}
+	const TOptional<FGuid> EditId = TransactionAddedSince(NewestBeforeEdit);
+	if (!TestTrue(TEXT("the earlier edit adds the newest Undo entry"), EditId.IsSet())) { return false; }
+	const int32 QueueBefore = UndoQueueLength();
+	const FGraphState Formatted = Capture(*Fixture.Graph);
+
+	Inject->Set(0, ECVF_SetByCode);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
+	Describe(*this, TEXT("routed press with an injected failure"), Result);
+	TestTrue(TEXT("the format reports failure"), Result.Status == EK2FormatStatus::LayoutFailed);
+	TestEqual(TEXT("the earlier edit is kept"), Edited->NodePosX, 64);
+	TestTrue(TEXT("the earlier edit is the top Undo entry"), NewestUndoableTransactionId() == EditId);
+	TestEqual(TEXT("no Undo entry is added or removed"), UndoQueueLength(), QueueBefore);
+	FGraphState After = Capture(*Fixture.Graph);
+	After.bDirty = Formatted.bDirty;
+	ExpectSameState(*this, TEXT("the formatted graph"), Formatted, After);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractUndoTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.Atomic.OneUndoRestores",
@@ -819,22 +916,234 @@ bool FK2ContractUndoTest::RunTest(const FString& Parameters)
 	Fixture.Graph->GetOutermost()->SetDirtyFlag(false);
 	const FGraphState Before = Capture(*Fixture.Graph);
 	const int32 QueueBefore = UndoQueueLength();
+	const TOptional<FGuid> NewestBefore = NewestUndoableTransactionId();
 
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), true);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
 	Describe(*this, TEXT("format"), Result);
 	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 	TestEqual(TEXT("one Undo entry"), UndoQueueLength(), QueueBefore + 1);
-	if (GEditor == nullptr) { return true; }
-	GEditor->UndoTransaction();
+	const TOptional<FGuid> FormatId = TransactionAddedSince(NewestBefore);
+	if (!TestTrue(TEXT("the newest Undo entry is the format's"), FormatId.IsSet())) { return false; }
+	if (!TestEqual(TEXT("one Undo undoes the format's entry"), UndoIfNewest(FormatId), EUndoResult::Undone))
+	{
+		return false;
+	}
 	FGraphState After = Capture(*Fixture.Graph);
-	// Undo does not clear the dirty flag in Unreal; that is outside the formatter's contract.
 	After.bDirty = Before.bDirty;
 	ExpectSameState(*this, TEXT("after one Undo"), Before, After);
 	return true;
 }
 
-// H3: inside a caller's transaction a routing failure could not be rolled back alone, so a routed
-// format refuses before editing; a node-only format cannot fail fatally and still runs.
+[[nodiscard]]
+TSet<FString> CaptureLinksThroughKnots(const UEdGraph& Graph)
+{
+	TSet<FString> Links;
+	for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+	{
+		const UEdGraphNode* Node = Pointer.Get();
+		if (Node == nullptr || Node->IsA<UK2Node_Knot>()) { continue; }
+		for (const UEdGraphPin* Pin : Node->Pins)
+		{
+			if (Pin == nullptr || Pin->Direction != EGPD_Output) { continue; }
+			TArray<const UEdGraphPin*> Pending(Pin->LinkedTo);
+			TSet<const UEdGraphPin*> Seen;
+			while (!Pending.IsEmpty())
+			{
+				const UEdGraphPin* Linked = Pending.Pop(EAllowShrinking::No);
+				if (Linked == nullptr || Seen.Contains(Linked)) { continue; }
+				Seen.Add(Linked);
+				if (const UK2Node_Knot* Knot = Cast<UK2Node_Knot>(Linked->GetOwningNode()))
+				{
+					if (Knot->GetOutputPin() != nullptr) { Pending.Append(Knot->GetOutputPin()->LinkedTo); }
+					continue;
+				}
+				Links.Add(
+					FString::Printf(
+						TEXT("%s.%s->%s.%s"),
+						*Node->GetName(),
+						*Pin->PinName.ToString(),
+						*Linked->GetOwningNode()->GetName(),
+						*Linked->PinName.ToString()
+					)
+				);
+			}
+		}
+	}
+	return Links;
+}
+
+[[nodiscard]]
+int32 CountAuthorKnots(const UEdGraph& Graph)
+{
+	int32 Count = 0;
+	for (const TObjectPtr<UEdGraphNode>& Pointer : Graph.Nodes)
+	{
+		Count += Pointer != nullptr && Pointer->IsA<UK2Node_Knot>()
+					  && !FK2RerouteRouter::IsGeneratedRerouteNode(Pointer.Get())
+				   ? 1
+				   : 0;
+	}
+	return Count;
+}
+
+struct FReversedRerouteNet
+{
+	UEdGraphNode* Start = nullptr;
+	UEdGraphNode* PrintA = nullptr;
+	UEdGraphNode* PrintB = nullptr;
+	UK2Node_Knot* NearB = nullptr;
+	UK2Node_Knot* NearA = nullptr;
+
+	explicit FReversedRerouteNet(FFixture& Fixture)
+	{
+		Start = Fixture.AddEvent(TEXT("Start"), FVector2D(0.0, 0.0));
+		PrintA = Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(700.0, 0.0));
+		PrintB = Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(1400.0, 0.0));
+		UEdGraphNode* Text =
+			Fixture.AddCall(UKismetStringLibrary::StaticClass(), TEXT("Conv_IntToString"), FVector2D(0.0, 500.0));
+		NearB = Fixture.AddKnot(FVector2D(1300.0, 700.0));
+		NearA = Fixture.AddKnot(FVector2D(600.0, 700.0));
+		Fixture.Connect(*Start, UEdGraphSchema_K2::PN_Then, *PrintA, UEdGraphSchema_K2::PN_Execute);
+		Fixture.Connect(*PrintA, UEdGraphSchema_K2::PN_Then, *PrintB, UEdGraphSchema_K2::PN_Execute);
+		Fixture.Link(Text->FindPin(UEdGraphSchema_K2::PN_ReturnValue, EGPD_Output), NearB->GetInputPin());
+		Fixture.Link(NearB->GetOutputPin(), PrintB->FindPin(TEXT("InString"), EGPD_Input));
+		Fixture.Link(NearB->GetOutputPin(), NearA->GetInputPin());
+		Fixture.Link(NearA->GetOutputPin(), PrintA->FindPin(TEXT("InString"), EGPD_Input));
+	}
+};
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractRerouteCleanupTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.RerouteCleanup.ReplacesAuthorReroutes",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractRerouteCleanupTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FFixture Fixture;
+	const FReversedRerouteNet Net(Fixture);
+	Fixture.Graph->GetOutermost()->SetDirtyFlag(false);
+	const FGraphState Before = Capture(*Fixture.Graph);
+	const TSet<FString> LogicalBefore = CaptureLinksThroughKnots(*Fixture.Graph);
+	TestEqual(TEXT("precondition: two author reroutes"), CountAuthorKnots(*Fixture.Graph), 2);
+	TestEqual(TEXT("precondition: the string reaches both prints"), LogicalBefore.Num(), 4);
+	const int32 QueueBefore = UndoQueueLength();
+	const TOptional<FGuid> NewestBefore = NewestUndoableTransactionId();
+
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
+	Describe(*this, TEXT("routed format"), Result);
+	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
+	TestEqual(TEXT("both author reroutes are reported removed"), Result.RemovedKnotCount, 2);
+	TestEqual(TEXT("no author reroute remains"), CountAuthorKnots(*Fixture.Graph), 0);
+	TestTrue(TEXT("every logical link is kept"), CaptureLinksThroughKnots(*Fixture.Graph).Includes(LogicalBefore));
+	TestEqual(TEXT("no logical link is added"), CaptureLinksThroughKnots(*Fixture.Graph).Num(), LogicalBefore.Num());
+	TestEqual(TEXT("one Undo entry"), UndoQueueLength(), QueueBefore + 1);
+	const TOptional<FGuid> FormatId = TransactionAddedSince(NewestBefore);
+	if (!TestTrue(TEXT("the newest Undo entry is the format's"), FormatId.IsSet())) { return false; }
+	if (!TestEqual(TEXT("one Undo undoes the format's entry"), UndoIfNewest(FormatId), EUndoResult::Undone))
+	{
+		return false;
+	}
+	FGraphState After = Capture(*Fixture.Graph);
+	After.bDirty = Before.bDirty;
+	ExpectSameState(*this, TEXT("after one Undo"), Before, After);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractRerouteCleanupKeepsTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.RerouteCleanup.KeepsMarkedReroutes",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractRerouteCleanupKeepsTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	{
+		FFixture Fixture;
+		const FReversedRerouteNet Net(Fixture);
+		const FK2FormatResult Unrouted = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
+		Describe(*this, TEXT("format without routing"), Unrouted);
+		TestEqual(TEXT("a format without routing removes nothing"), Unrouted.RemovedKnotCount, 0);
+		TestEqual(TEXT("a format without routing keeps both reroutes"), CountAuthorKnots(*Fixture.Graph), 2);
+		const FK2FormatResult ToggledOff =
+			Fixture.Format(Fixture.All(), EK2WireRouting::Route, EFixtureLayout::Canonical, EFixtureAuthoredReroutes::Keep);
+		Describe(*this, TEXT("routed format, ReplaceAuthoredReroutes = false"), ToggledOff);
+		TestEqual(TEXT("ReplaceAuthoredReroutes = false removes nothing"), ToggledOff.RemovedKnotCount, 0);
+		TestEqual(TEXT("ReplaceAuthoredReroutes = false keeps both reroutes"), CountAuthorKnots(*Fixture.Graph), 2);
+	}
+	{
+		FFixture Fixture;
+		const FReversedRerouteNet Net(Fixture);
+		Net.NearA->NodeComment = TEXT("author note");
+		UK2Node_Knot* ExecKnot = Fixture.AddKnot(FVector2D(1100.0, -300.0));
+		UEdGraphPin* Then = Net.PrintA->FindPin(UEdGraphSchema_K2::PN_Then, EGPD_Output);
+		UEdGraphPin* Execute = Net.PrintB->FindPin(UEdGraphSchema_K2::PN_Execute, EGPD_Input);
+		Then->BreakAllPinLinks();
+		Fixture.Link(Then, ExecKnot->GetInputPin());
+		Fixture.Link(ExecKnot->GetOutputPin(), Execute);
+		TestEqual(TEXT("precondition: three author reroutes"), CountAuthorKnots(*Fixture.Graph), 3);
+		const TSet<FString> LogicalBefore = CaptureLinksThroughKnots(*Fixture.Graph);
+		const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
+		Describe(*this, TEXT("routed format with marked reroutes"), Result);
+		TestEqual(TEXT("a net with a commented reroute and an exec reroute are kept"), Result.RemovedKnotCount, 0);
+		TestEqual(TEXT("all three reroutes remain"), CountAuthorKnots(*Fixture.Graph), 3);
+		TestTrue(TEXT("every logical link is kept"), CaptureLinksThroughKnots(*Fixture.Graph).Includes(LogicalBefore));
+	}
+	{
+		FFixture Fixture;
+		const FReversedRerouteNet Net(Fixture);
+		UEdGraphPin* Snapped = Net.PrintB->FindPin(TEXT("InString"), EGPD_Input);
+		Net.NearB->GetOutputPin()->SetSnappedChild(Snapped);
+		TestTrue(TEXT("precondition: the reroute output is snapped to PrintB"), Snapped->IsSnapped());
+		const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
+		Describe(*this, TEXT("routed format with a snapped reroute"), Result);
+		TestEqual(TEXT("a net with a snapped reroute is kept"), Result.RemovedKnotCount, 0);
+		TestEqual(TEXT("both reroutes remain"), CountAuthorKnots(*Fixture.Graph), 2);
+		TestTrue(
+			TEXT("the snap between the reroute and PrintB is kept"), Net.NearB->GetOutputPin()->GetSnappedChildPin() == Snapped
+		);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractNoUndoRecordTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.Atomic.NoUndoRecordChangesNothing",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractNoUndoRecordTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const auto FormatWithoutUndo = [this](const FFixture& Fixture, const EK2WireRouting WireRouting, const TCHAR* Label)
+	{
+		const FGraphState Before = Capture(*Fixture.Graph);
+		const int32 QueueBefore = UndoQueueLength();
+		FK2FormatResult Result;
+		{
+			TGuardValue<bool> RoutingPostLoad(FUObjectThreadContext::Get().IsRoutingPostLoad, true);
+			Result = Fixture.Format(Fixture.All(), WireRouting);
+		}
+		Describe(*this, Label, Result);
+		TestTrue(
+			*FString::Printf(TEXT("%s: the format reports that it did not run"), Label),
+			Result.Status == EK2FormatStatus::LayoutFailed
+		);
+		TestEqual(*FString::Printf(TEXT("%s: no Undo entry is added"), Label), UndoQueueLength(), QueueBefore);
+		ExpectSameState(*this, Label, Before, Capture(*Fixture.Graph));
+	};
+	FFixture Chain;
+	Chain.BuildChain();
+	FormatWithoutUndo(Chain, EK2WireRouting::Keep, TEXT("nodes only"));
+	FormatWithoutUndo(Chain, EK2WireRouting::Route, TEXT("routed"));
+	FFixture Reroutes;
+	const FReversedRerouteNet Net(Reroutes);
+	FormatWithoutUndo(Reroutes, EK2WireRouting::Route, TEXT("routed with author reroutes to replace"));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractNestedTransactionTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.Atomic.NestedRoutedFormatRefusesBeforeEditing",
@@ -856,12 +1165,12 @@ bool FK2ContractNestedTransactionTest::RunTest(const FString& Parameters)
 	const int32 QueueBefore = UndoQueueLength();
 	{
 		const FScopedTransaction Outer(FText::FromString(TEXT("GraphFormatter nested caller")));
-		const FK2FormatResult Routed = Fixture.Format(Fixture.All(), true);
+		const FK2FormatResult Routed = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
 		Describe(*this, TEXT("nested routed"), Routed);
 		TestTrue(TEXT("the nested routed format is refused"), Routed.Status == EK2FormatStatus::LayoutFailed);
 		ExpectSameState(*this, TEXT("after the refused nested format"), Before, Capture(*Fixture.Graph));
 
-		const FK2FormatResult NodesOnly = Fixture.Format(Fixture.All(), false);
+		const FK2FormatResult NodesOnly = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 		Describe(*this, TEXT("nested node-only"), NodesOnly);
 		TestTrue(TEXT("a nested node-only format still runs"), NodesOnly.Status == EK2FormatStatus::Formatted);
 	}
@@ -869,7 +1178,6 @@ bool FK2ContractNestedTransactionTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// H3: a no-op adds no Undo entry and leaves the dirty flag as it was, clean or already dirty.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractNoOpTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.Atomic.NoOpLeavesUndoAndDirtyFlag",
@@ -881,14 +1189,14 @@ bool FK2ContractNoOpTest::RunTest(const FString& Parameters)
 	(void)Parameters;
 	FFixture Fixture;
 	Fixture.BuildChain();
-	Describe(*this, TEXT("first press"), Fixture.Format(Fixture.All(), true));
+	Describe(*this, TEXT("first press"), Fixture.Format(Fixture.All(), EK2WireRouting::Route));
 	for (const bool bDirty : { false, true })
 	{
 		const TCHAR* Label = bDirty ? TEXT("second press on a dirty package") : TEXT("second press on a clean package");
 		Fixture.Graph->GetOutermost()->SetDirtyFlag(bDirty);
 		const FGraphState Before = Capture(*Fixture.Graph);
 		const int32 QueueBefore = UndoQueueLength();
-		const FK2FormatResult Result = Fixture.Format(Fixture.All(), true);
+		const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Route);
 		Describe(*this, Label, Result);
 		TestEqual(*FString::Printf(TEXT("%s: no Undo entry"), Label), UndoQueueLength(), QueueBefore);
 		ExpectSameState(*this, Label, Before, Capture(*Fixture.Graph));
@@ -896,7 +1204,6 @@ bool FK2ContractNoOpTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Stability on imperfect output: press two reads press one's output and must change nothing.
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(
 	FK2ContractImperfectStabilityTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.Stability.ImperfectOutput",
@@ -921,10 +1228,9 @@ bool FK2ContractImperfectStabilityTest::RunTest(const FString& Parameters)
 	UEdGraphNode* Blocker = nullptr;
 	if (Parameters == TEXT("BlockedSelection"))
 	{
-		// Learn where the chain's first print lands, then put an unselected node exactly there.
 		FFixture Probe;
 		const TArray<UEdGraphNode*> ProbeChain = Probe.BuildChain();
-		(void)Probe.Format(TSet<UEdGraphNode*>(ProbeChain), true);
+		(void)Probe.Format(TSet<UEdGraphNode*>(ProbeChain), EK2WireRouting::Route);
 		Blocker = Fixture.AddCall(
 			UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(ProbeChain[1]->NodePosX, ProbeChain[1]->NodePosY)
 		);
@@ -932,8 +1238,6 @@ bool FK2ContractImperfectStabilityTest::RunTest(const FString& Parameters)
 	}
 	else if (Parameters == TEXT("CommentCannotExcludeNode"))
 	{
-		// The comment holds Start and the last print; the middle print sits inside it unselected
-		// by membership, so wrapping the members must either exclude it or report C1.
 		const FVector2D Start(Chain[0]->NodePosX, Chain[0]->NodePosY);
 		Chain[5]->NodePosX = Chain[0]->NodePosX + 320;
 		Chain[5]->NodePosY = Chain[0]->NodePosY + 64;
@@ -942,10 +1246,8 @@ bool FK2ContractImperfectStabilityTest::RunTest(const FString& Parameters)
 	}
 	else if (Parameters == TEXT("WireOverKnotCap"))
 	{
-		// A loop from the last print back to the first: the backward exec wire needs at least two
-		// knots to go around the chain, so a one-knot cap cannot be met.
 		Fixture.Connect(*Chain[5], UEdGraphSchema_K2::PN_Then, *Chain[1], UEdGraphSchema_K2::PN_Execute);
-		Rules = TEXT("MaxRerouteKnotsPerWire = 1");
+		Rules = TEXT("MaxReroutesPerWire = 1");
 	}
 	else
 	{
@@ -955,7 +1257,7 @@ bool FK2ContractImperfectStabilityTest::RunTest(const FString& Parameters)
 	const FGraphFormattingStyle::FScopedRuleOverride Override(Rules);
 	const FIntPoint BlockerBefore = Blocker != nullptr ? FIntPoint(Blocker->NodePosX, Blocker->NodePosY) : FIntPoint();
 
-	const FK2FormatResult First = Fixture.Format(Scope, true);
+	const FK2FormatResult First = Fixture.Format(Scope, EK2WireRouting::Route);
 	Describe(*this, TEXT("press one"), First);
 	for (const FString& Diagnostic : First.Diagnostics)
 	{
@@ -968,6 +1270,11 @@ bool FK2ContractImperfectStabilityTest::RunTest(const FString& Parameters)
 	}
 	if (Parameters == TEXT("BlockedSelection"))
 	{
+		if (Blocker == nullptr)
+		{
+			AddError(TEXT("the blocker node was created"));
+			return false;
+		}
 		TestEqual(TEXT("the unselected blocker never moves"), FIntPoint(Blocker->NodePosX, Blocker->NodePosY), BlockerBefore);
 	}
 	else if (Parameters == TEXT("CommentCannotExcludeNode"))
@@ -986,7 +1293,7 @@ bool FK2ContractImperfectStabilityTest::RunTest(const FString& Parameters)
 	}
 	const FGraphState AfterFirst = Capture(*Fixture.Graph);
 	const int32 QueueAfterFirst = UndoQueueLength();
-	const FK2FormatResult Second = Fixture.Format(Scope, true);
+	const FK2FormatResult Second = Fixture.Format(Scope, EK2WireRouting::Route);
 	Describe(*this, TEXT("press two"), Second);
 	TestEqual(TEXT("press two adds no Undo entry"), UndoQueueLength(), QueueAfterFirst);
 	ExpectSameState(*this, TEXT("press two"), AfterFirst, Capture(*Fixture.Graph));
@@ -999,8 +1306,6 @@ bool FK2ContractImperfectStabilityTest::RunTest(const FString& Parameters)
 			Matches.Sort();
 			return Matches;
 		};
-		// Owner, 2026-11-29: membership is the graph as it is; a node inside the rectangle is a member.
-		// Press one already plans with the membership press two reads, and reports the growth instead.
 		TestFalse(TEXT("press one reports the comment growth"), WithPrefix(First, TEXT("Comment growth: ")).IsEmpty());
 		TestTrue(TEXT("press one reports no C1"), WithPrefix(First, TEXT("C1: ")).IsEmpty());
 		TestTrue(TEXT("press two reports no C1"), WithPrefix(Second, TEXT("C1: ")).IsEmpty());
@@ -1018,8 +1323,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2ContractCommentSplitTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// The comment holds Start, Branch and the false arm; the true arm is drawn on the spine, inside
-	// the rectangle of those three, so one comment would enclose it.
 	FFixture Fixture;
 	UK2Node_CustomEvent* Start = Fixture.AddEvent(TEXT("Start"), FVector2D(0.0, 0.0));
 	FGraphNodeCreator<UK2Node_IfThenElse> BranchCreator(*Fixture.Graph);
@@ -1039,7 +1342,7 @@ bool FK2ContractCommentSplitTest::RunTest(const FString& Parameters)
 	const TArray<UEdGraphNode*> Entries = { Start, OnFalse, OnTrue };
 	const TCHAR* const Names[] = { TEXT("Start"), TEXT("the false arm") };
 
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("format"), Result);
 	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 	if (!TestTrue(
@@ -1084,7 +1387,7 @@ bool FK2ContractCommentSplitTest::RunTest(const FString& Parameters)
 	);
 
 	const FGraphState First = Capture(*Fixture.Graph);
-	const FK2FormatResult Second = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Second = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("second press"), Second);
 	const FGraphState After = Capture(*Fixture.Graph);
 	TestEqual(TEXT("press two creates no comment"), Second.CreatedCommentCount, 0);
@@ -1093,8 +1396,6 @@ bool FK2ContractCommentSplitTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Owner (2026-12-01): an authored reroute on an exec wire takes no column. A node reached through one
-// sits in the first column after its exec source, like a node reached directly.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractExecRerouteTakesNoColumnTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.ExecRerouteTakesNoColumn",
@@ -1128,7 +1429,7 @@ bool FK2ContractExecRerouteTakesNoColumnTest::RunTest(const FString& Parameters)
 					  && Schema->TryCreateConnection(Knot->GetOutputPin(), OnFalse->GetExecPin());
 	if (!TestTrue(TEXT("the false arm runs through a reroute"), bLinked)) { return false; }
 
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("format"), Result);
 	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 	TestEqual(TEXT("the false arm is in the column after the branch"), OnFalse->NodePosX, OnTrue->NodePosX);
@@ -1139,7 +1440,7 @@ bool FK2ContractExecRerouteTakesNoColumnTest::RunTest(const FString& Parameters)
 	);
 
 	const FGraphState First = Capture(*Fixture.Graph);
-	const FK2FormatResult Second = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Second = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("second press"), Second);
 	TestTrue(
 		TEXT("press two changes nothing"), First.Positions.OrderIndependentCompareEqual(Capture(*Fixture.Graph).Positions)
@@ -1187,7 +1488,6 @@ bool FK2ContractMergeExecRerouteBesideSourceTest::RunTest(const FString& Paramet
 	}
 	bLinked &= Schema->TryCreateConnection(KnotA->GetOutputPin(), PrintA->GetExecPin())
 			&& Schema->TryCreateConnection(KnotB->GetOutputPin(), PrintB->GetExecPin());
-	// A wired data input keeps the prints out of the terminal staircase, so only the merge rule applies.
 	for (UK2Node_CallFunction* Print : { PrintA, PrintB })
 	{
 		UK2Node_CallFunction* Input = Fixture.AddCall(
@@ -1199,7 +1499,7 @@ bool FK2ContractMergeExecRerouteBesideSourceTest::RunTest(const FString& Paramet
 	}
 	if (!TestTrue(TEXT("two pairs of Sequence outputs merge through reroutes"), bLinked)) { return false; }
 
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("format"), Result);
 	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 	TestTrue(TEXT("Print B is below Print A"), PrintB->NodePosY > PrintA->NodePosY);
@@ -1214,7 +1514,7 @@ bool FK2ContractMergeExecRerouteBesideSourceTest::RunTest(const FString& Paramet
 	);
 
 	const FGraphState First = Capture(*Fixture.Graph);
-	const FK2FormatResult Second = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Second = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("second press"), Second);
 	TestTrue(
 		TEXT("press two changes nothing"), First.Positions.OrderIndependentCompareEqual(Capture(*Fixture.Graph).Positions)
@@ -1222,8 +1522,6 @@ bool FK2ContractMergeExecRerouteBesideSourceTest::RunTest(const FString& Paramet
 	return true;
 }
 
-// Owner (2026-12-01, "B"): when every exec output of a node ends at a terminal node (no exec output, no
-// wired data input), each terminal sits on its pin's row and steps right where it would overlap.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractTerminalStaircaseTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.TerminalStaircase",
@@ -1233,12 +1531,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2ContractTerminalStaircaseTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	IConsoleVariable* Staircase =
-		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.TerminalStaircase"));
-	if (!TestNotNull(TEXT("the staircase switch exists"), Staircase)) { return false; }
-	const int32 Previous = Staircase->GetInt();
-	ON_SCOPE_EXIT { Staircase->Set(Previous, ECVF_SetByCode); };
-
 	struct FSwitchGraph
 	{
 		FFixture Fixture;
@@ -1281,14 +1573,15 @@ bool FK2ContractTerminalStaircaseTest::RunTest(const FString& Parameters)
 	const auto RowSpan = [](const TArray<UK2Node_CallFunction*>& Sorted)
 	{ return Sorted.Last()->NodePosY - Sorted[0]->NodePosY; };
 
-	Staircase->Set(1, ECVF_SetByCode);
+	TOptional<FGraphFormattingStyle::FScopedRuleOverride> Staircase;
+	Staircase.Emplace(TEXT("EndNodesOnPinRows = true"));
 	FSwitchGraph On;
 	Build(On);
 	if (!TestTrue(TEXT("four Switch outputs each end at a print"), On.bLinked && On.Prints.Num() == 4))
 	{
 		return false;
 	}
-	const FK2FormatResult Result = On.Fixture.Format(On.Fixture.All(), false);
+	const FK2FormatResult Result = On.Fixture.Format(On.Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("format"), Result);
 	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
 	TestTrue(
@@ -1313,22 +1606,196 @@ bool FK2ContractTerminalStaircaseTest::RunTest(const FString& Parameters)
 	}
 
 	const FGraphState First = Capture(*On.Fixture.Graph);
-	const FK2FormatResult Second = On.Fixture.Format(On.Fixture.All(), false);
+	const FK2FormatResult Second = On.Fixture.Format(On.Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("second press"), Second);
 	TestTrue(
 		TEXT("press two changes nothing"), First.Positions.OrderIndependentCompareEqual(Capture(*On.Fixture.Graph).Positions)
 	);
 
-	Staircase->Set(0, ECVF_SetByCode);
+	Staircase.Reset();
+	Staircase.Emplace(TEXT("EndNodesOnPinRows = false"));
 	FSwitchGraph Off;
 	Build(Off);
-	const FK2FormatResult OffResult = Off.Fixture.Format(Off.Fixture.All(), false);
+	const FK2FormatResult OffResult = Off.Fixture.Format(Off.Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("staircase off"), OffResult);
 	TestTrue(TEXT("without the staircase the prints stack in a column"), RowSpan(SortedByRow(Off.Prints)) >= 2.0 * Cell);
 	return true;
 }
 
-/** A macro instance whose only pin is a string output named Label; nullptr if the macro cannot be built. */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractStaircaseAvoidsUnselectedTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.TerminalStaircaseAvoidsUnselectedNode",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractStaircaseAvoidsUnselectedTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FGraphFormattingStyle::FScopedRuleOverride Staircase(TEXT("EndNodesOnPinRows = true"));
+	FFixture Fixture;
+	UK2Node_CustomEvent* Start = Fixture.AddEvent(TEXT("Start"), FVector2D(0.0, 0.0));
+	FGraphNodeCreator<UK2Node_SwitchInteger> SwitchCreator(*Fixture.Graph);
+	UK2Node_SwitchInteger* Switch = SwitchCreator.CreateNode(false);
+	SwitchCreator.Finalize();
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		Switch->AddPinToSwitchNode();
+	}
+	Fixture.Place(Switch, FVector2D(300.0, 0.0));
+	bool bLinked = Fixture.Connect(*Start, UEdGraphSchema_K2::PN_Then, *Switch, UEdGraphSchema_K2::PN_Execute);
+	TArray<UK2Node_CallFunction*> Prints;
+	for (UEdGraphPin* Pin : TArray<UEdGraphPin*>(Switch->Pins))
+	{
+		if (Pin == nullptr || Pin->Direction != EGPD_Output || Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec)
+		{
+			continue;
+		}
+		UK2Node_CallFunction* Print = Fixture.AddCall(
+			UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(900.0, 400.0 * Prints.Num())
+		);
+		bLinked &= Fixture.Graph->GetSchema()->TryCreateConnection(Pin, Print->GetExecPin());
+		Prints.Add(Print);
+	}
+	UK2Node_CustomEvent* Unselected = Fixture.AddEvent(TEXT("Unselected"), FVector2D(-4000.0, -4000.0));
+	if (!TestTrue(TEXT("four Switch outputs each end at a print"), bLinked && Prints.Num() == 4)) { return false; }
+	TSet<UEdGraphNode*> Scope = Fixture.All();
+	Scope.Remove(Unselected);
+	const FGraphState Authored = Capture(*Fixture.Graph);
+
+	const FK2FormatResult Probe = Fixture.Format(Scope, EK2WireRouting::Keep);
+	Describe(*this, TEXT("probe"), Probe);
+	const bool bStaircase = Probe.Diagnostics.ContainsByPredicate(
+		[Switch](const FString& Line)
+		{
+			return Line.StartsWith(TEXT("Staircase:")) && Line.Contains(Switch->GetName())
+				&& Line.Contains(TEXT("places"));
+		}
+	);
+	if (!TestTrue(TEXT("precondition: the staircase runs in the partial format"), bStaircase)) { return false; }
+	const UK2Node_CallFunction* Last = Prints[0];
+	for (const UK2Node_CallFunction* Print : Prints)
+	{
+		Last = Print->NodePosX > Last->NodePosX ? Print : Last;
+	}
+	const FIntPoint Slot(Last->NodePosX, Last->NodePosY);
+	for (const TObjectPtr<UEdGraphNode>& Pointer : Fixture.Graph->Nodes)
+	{
+		if (const FIntPoint* Position = Pointer != nullptr ? Authored.Positions.Find(Pointer->GetName()) : nullptr)
+		{
+			Pointer->NodePosX = Position->X;
+			Pointer->NodePosY = Position->Y;
+		}
+	}
+	Unselected->NodePosX = Slot.X;
+	Unselected->NodePosY = Slot.Y;
+
+	const FK2FormatResult Result = Fixture.Format(Scope, EK2WireRouting::Keep);
+	Describe(*this, TEXT("format beside the unselected node"), Result);
+	TestTrue(TEXT("the unselected node stays"), FIntPoint(Unselected->NodePosX, Unselected->NodePosY) == Slot);
+	const FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::CaptureDetached(*Fixture.Graph);
+	const auto Box = [&Geometry](const UEdGraphNode* Node)
+	{
+		const FGraphNodeGeometrySnapshot* Snapshot = Geometry.FindNode(Node);
+		const FVector2D Size = Snapshot != nullptr && Snapshot->HasBounds() ? Snapshot->Bounds->GetSize()
+																			: FVector2D::ZeroVector;
+		return FBox2D(FVector2D(Node->NodePosX, Node->NodePosY), FVector2D(Node->NodePosX, Node->NodePosY) + Size);
+	};
+	const FBox2D Fixed = Box(Unselected);
+	for (const UEdGraphNode* Node : Scope)
+	{
+		const FBox2D Moved = Box(Node);
+		TestFalse(
+			*FString::Printf(TEXT("'%s' does not land on the unselected node"), *Node->GetName()),
+			Moved.Min.X < Fixed.Max.X && Fixed.Min.X < Moved.Max.X && Moved.Min.Y < Fixed.Max.Y
+				&& Fixed.Min.Y < Moved.Max.Y
+		);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractUnwiredNodesShareRowTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.UnwiredNodesShareRow",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractUnwiredNodesShareRowTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	IConsoleVariable* ShareRow =
+		IConsoleManager::Get().FindConsoleVariable(TEXT("GraphFormatter.Experiment.UnwiredGroupsShareRow"));
+	if (!TestNotNull(TEXT("the switch exists"), ShareRow)) { return false; }
+	const int32 Previous = ShareRow->GetInt();
+	ON_SCOPE_EXIT { ShareRow->Set(Previous, ECVF_SetByCode); };
+
+	struct FIdleGraph
+	{
+		FFixture Fixture;
+		UK2Node_CustomEvent* Start = nullptr;
+		UK2Node_CallFunction* Print = nullptr;
+		UK2Node_CustomEvent* IdleA = nullptr;
+		UK2Node_CustomEvent* IdleB = nullptr;
+		bool bLinked = false;
+	};
+	const auto Build = [](FIdleGraph& Out)
+	{
+		Out.Start = Out.Fixture.AddEvent(TEXT("Start"), FVector2D(0.0, 0.0));
+		Out.Print = Out.Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(400.0, 0.0));
+		Out.IdleA = Out.Fixture.AddEvent(TEXT("IdleA"), FVector2D(0.0, 600.0));
+		Out.IdleB = Out.Fixture.AddEvent(TEXT("IdleB"), FVector2D(0.0, 1200.0));
+		Out.bLinked =
+			Out.Fixture.Connect(*Out.Start, UEdGraphSchema_K2::PN_Then, *Out.Print, UEdGraphSchema_K2::PN_Execute);
+	};
+
+	ShareRow->Set(0, ECVF_SetByCode);
+	FIdleGraph Off;
+	Build(Off);
+	if (!TestTrue(TEXT("the start event feeds the print"), Off.bLinked)) { return false; }
+	Describe(*this, TEXT("switch off"), Off.Fixture.Format(Off.Fixture.All(), EK2WireRouting::Keep));
+	TestTrue(TEXT("switch off: each idle event is its own slice"), Off.IdleA->NodePosY != Off.IdleB->NodePosY);
+
+	ShareRow->Set(1, ECVF_SetByCode);
+	FIdleGraph On;
+	Build(On);
+	const FK2FormatResult Result = On.Fixture.Format(On.Fixture.All(), EK2WireRouting::Keep);
+	Describe(*this, TEXT("switch on"), Result);
+	TestTrue(TEXT("the graph is formatted"), Result.Status == EK2FormatStatus::Formatted);
+	TestEqual(TEXT("the idle events share one row"), On.IdleA->NodePosY, On.IdleB->NodePosY);
+	TestTrue(
+		TEXT("the idle events sit side by side, at least two cells apart"),
+		FMath::Abs(On.IdleA->NodePosX - On.IdleB->NodePosX) >= 2.0 * Cell
+	);
+	AddInfo(
+		FString::Printf(
+			TEXT("off: start y %d, idle y %d / %d; on: start y %d, idle (%d,%d) (%d,%d)"),
+			Off.Start->NodePosY,
+			Off.IdleA->NodePosY,
+			Off.IdleB->NodePosY,
+			On.Start->NodePosY,
+			On.IdleA->NodePosX,
+			On.IdleA->NodePosY,
+			On.IdleB->NodePosX,
+			On.IdleB->NodePosY
+		)
+	);
+	TestTrue(TEXT("the row is not on the wired subsection's row"), On.IdleA->NodePosY != On.Start->NodePosY);
+	TestEqual(
+		TEXT("the subsection order is unchanged"),
+		On.IdleA->NodePosY > On.Start->NodePosY,
+		FMath::Min(Off.IdleA->NodePosY, Off.IdleB->NodePosY) > Off.Start->NodePosY
+	);
+	TestTrue(
+		TEXT("the row ends higher than the lower slice did"),
+		FMath::Max(On.IdleA->NodePosY, On.IdleB->NodePosY) < FMath::Max(Off.IdleA->NodePosY, Off.IdleB->NodePosY)
+	);
+	const FGraphState First = Capture(*On.Fixture.Graph);
+	Describe(*this, TEXT("second press"), On.Fixture.Format(On.Fixture.All(), EK2WireRouting::Keep));
+	TestTrue(
+		TEXT("press two changes nothing"), First.Positions.OrderIndependentCompareEqual(Capture(*On.Fixture.Graph).Positions)
+	);
+	return true;
+}
+
 UK2Node_MacroInstance* AddDataOnlyMacro(FFixture& Fixture, const FVector2D Position)
 {
 	UEdGraph* MacroGraph = FBlueprintEditorUtils::CreateNewGraph(
@@ -1360,8 +1827,6 @@ UK2Node_MacroInstance* AddDataOnlyMacro(FFixture& Fixture, const FVector2D Posit
 	return bExecless ? Fixture.Place(Macro, Position) : nullptr;
 }
 
-// Owner (2026-12-01): a node with no exec wire whose values are read (for example a macro with only data
-// pins, which Unreal does not report as pure) is an input of its reader, not a section of its own.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2ContractExeclessMacroIsInputTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.ExeclessMacroIsInput",
@@ -1384,7 +1849,7 @@ bool FK2ContractExeclessMacroIsInputTest::RunTest(const FString& Parameters)
 					  && Fixture.Connect(*Macro, TEXT("Label"), *PrintB, TEXT("InString"));
 	if (!TestTrue(TEXT("the macro feeds the second print"), bLinked)) { return false; }
 
-	const FK2FormatResult Result = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Result = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("format"), Result);
 	AddInfo(
 		FString::Printf(
@@ -1404,7 +1869,7 @@ bool FK2ContractExeclessMacroIsInputTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the macro stays near its reader"), Macro->NodePosY - PrintB->NodePosY < 3.0 * Cell);
 
 	const FGraphState First = Capture(*Fixture.Graph);
-	const FK2FormatResult Second = Fixture.Format(Fixture.All(), false);
+	const FK2FormatResult Second = Fixture.Format(Fixture.All(), EK2WireRouting::Keep);
 	Describe(*this, TEXT("second press"), Second);
 	TestTrue(
 		TEXT("press two changes nothing"), First.Positions.OrderIndependentCompareEqual(Capture(*Fixture.Graph).Positions)
@@ -1412,8 +1877,6 @@ bool FK2ContractExeclessMacroIsInputTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Partial selections (FORMATTING_STYLES.md): unselected nodes stay where they are, in both styles, also
-// when an exec reroute, a staircase terminal or an exec-less input sits outside the selection.
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(
 	FK2ContractPartialSelectionTest,
 	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.PartialSelection",
@@ -1447,7 +1910,7 @@ bool FK2ContractPartialSelectionTest::RunTest(const FString& Parameters)
 		AddError(FString::Printf(TEXT("Unknown case '%s'."), *Parameters));
 		return false;
 	}
-	const bool bTidy = Style == TEXT("Tidy");
+	const EFixtureLayout Layout = Style == TEXT("Tidy") ? EFixtureLayout::Tidy : EFixtureLayout::Canonical;
 	FFixture Fixture;
 	UK2Node_CustomEvent* Start = Fixture.AddEvent(TEXT("Start"), FVector2D(-200.0, 300.0));
 	TSet<UEdGraphNode*> Unselected;
@@ -1508,8 +1971,8 @@ bool FK2ContractPartialSelectionTest::RunTest(const FString& Parameters)
 			}
 			Prints.Add(Print);
 		}
-		bLinked &= Prints.Num() == 4;
-		if (Case == TEXT("SwitchOnly")) { Unselected = { Prints[0], Prints[1], Prints[2], Prints[3], Knot }; }
+		if (!TestEqual(TEXT("the switch has four exec outputs, each with a print"), Prints.Num(), 4)) { return false; }
+		if (Case == TEXT("SwitchOnly")) { Unselected = { Start, Prints[0], Prints[1], Prints[2], Prints[3], Knot }; }
 		else if (Case == TEXT("OneTerminalOut")) { Unselected = { Prints[2] }; }
 		else if (Case == TEXT("RerouteOut")) { Unselected = { Knot }; }
 		else if (Case == TEXT("ReaderOut")) { Unselected = { Prints[1] }; }
@@ -1527,7 +1990,7 @@ bool FK2ContractPartialSelectionTest::RunTest(const FString& Parameters)
 		Scope.Remove(Node);
 	}
 	const FGraphState Before = Capture(*Fixture.Graph);
-	const FK2FormatResult Result = Fixture.Format(Scope, false, bTidy);
+	const FK2FormatResult Result = Fixture.Format(Scope, EK2WireRouting::Keep, Layout);
 	Describe(*this, TEXT("press one"), Result);
 	TestTrue(
 		TEXT("the format does not fail"),
@@ -1545,11 +2008,114 @@ bool FK2ContractPartialSelectionTest::RunTest(const FString& Parameters)
 	}
 	TestTrue(TEXT("links are unchanged"), First.Links.Num() == Before.Links.Num() && First.Links.Includes(Before.Links));
 
-	const FK2FormatResult Second = Fixture.Format(Scope, false, bTidy);
+	const FK2FormatResult Second = Fixture.Format(Scope, EK2WireRouting::Keep, Layout);
 	Describe(*this, TEXT("press two"), Second);
 	TestTrue(
 		TEXT("press two changes nothing"), First.Positions.OrderIndependentCompareEqual(Capture(*Fixture.Graph).Positions)
 	);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractUnselectedCommentTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.OwnerConventions.PartialSelectionKeepsUnselectedComment",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractUnselectedCommentTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FFixture Fixture;
+	UK2Node_CustomEvent* Start = Fixture.AddEvent(TEXT("Start"), FVector2D(-800.0, 0.0));
+	UK2Node_CallFunction* PrintA =
+		Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(0.0, 0.0));
+	UK2Node_CallFunction* PrintB =
+		Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(0.0, 400.0));
+	const bool bLinked = Fixture.Connect(*Start, UEdGraphSchema_K2::PN_Then, *PrintA, UEdGraphSchema_K2::PN_Execute)
+					  && Fixture.Connect(*PrintA, UEdGraphSchema_K2::PN_Then, *PrintB, UEdGraphSchema_K2::PN_Execute);
+	if (!TestTrue(TEXT("the chain is wired"), bLinked)) { return false; }
+	const auto BoundsOf = [&Fixture](const UEdGraphNode* Node) -> TOptional<FBox2D>
+	{
+		const FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::CaptureDetached(*Fixture.Graph);
+		const FGraphNodeGeometrySnapshot* Measured = Geometry.FindNode(Node);
+		if (Measured == nullptr || !Measured->Bounds.IsSet()) { return {}; }
+		const FSlateRect& Rect = Measured->Bounds.GetValue();
+		return FBox2D(FVector2D(Rect.Left, Rect.Top), FVector2D(Rect.Right, Rect.Bottom));
+	};
+	const TOptional<FBox2D> BoundsA = BoundsOf(PrintA);
+	const TOptional<FBox2D> BoundsB = BoundsOf(PrintB);
+	if (!TestTrue(TEXT("precondition: both prints have a size"), BoundsA.IsSet() && BoundsB.IsSet())) { return false; }
+	const FBox2D Tight = (BoundsA.GetValue() + BoundsB.GetValue()).ExpandBy(32.0);
+	UEdGraphNode_Comment* Comment = Fixture.AddComment(Tight.Min, Tight.GetSize());
+
+	const TSet<UEdGraphNode*> Scope = { PrintA, PrintB };
+	const FGraphState Before = Capture(*Fixture.Graph);
+	const FK2FormatResult Result = Fixture.Format(Scope, EK2WireRouting::Keep);
+	Describe(*this, TEXT("press one"), Result);
+	const FGraphState First = Capture(*Fixture.Graph);
+	TestTrue(
+		TEXT("the unselected comment keeps its rectangle"),
+		First.Comments.FindRef(Comment->GetName()) == Before.Comments.FindRef(Comment->GetName())
+	);
+	TestTrue(
+		TEXT("the unselected event stays"),
+		First.Positions.FindRef(Start->GetName()) == Before.Positions.FindRef(Start->GetName())
+	);
+	int32 LeftCount = 0;
+	for (const UEdGraphNode* Member :
+		 { static_cast<const UEdGraphNode*>(PrintA), static_cast<const UEdGraphNode*>(PrintB) })
+	{
+		const TOptional<FBox2D> Final = BoundsOf(Member);
+		if (!Final.IsSet() || Tight.IsInside(Final.GetValue())) { continue; }
+		++LeftCount;
+		const FString Expected =
+			FString::Printf(TEXT("'%s' leaves unselected comment '%s'"), *Member->GetName(), *Comment->GetName());
+		TestTrue(
+			*FString::Printf(TEXT("C1 names %s leaving the comment"), *Member->GetName()),
+			Result.Diagnostics.ContainsByPredicate([&Expected](const FString& Line) { return Line.Contains(Expected); })
+		);
+	}
+	TestTrue(TEXT("precondition: the format moves a selected print out of the tight comment"), LeftCount > 0);
+
+	const FK2FormatResult Second = Fixture.Format(Scope, EK2WireRouting::Keep);
+	Describe(*this, TEXT("press two"), Second);
+	TestTrue(
+		TEXT("press two changes nothing"), First.Positions.OrderIndependentCompareEqual(Capture(*Fixture.Graph).Positions)
+	);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2ContractPlaceBlockWalkTest,
+	"Project.Unit Tests.GraphFormatter.StyleContract.PlaceBlock.ConsumersFollowOutputsOnly",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2ContractPlaceBlockWalkTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	FFixture Fixture;
+	UK2Node_CustomEvent* Start = Fixture.AddEvent(TEXT("Start"), FVector2D(0.0, 0.0));
+	UK2Node_CallFunction* Selected =
+		Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(400.0, 0.0));
+	UK2Node_CallFunction* Consumer =
+		Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(800.0, 0.0));
+	UK2Node_CallFunction* Downstream =
+		Fixture.AddCall(UKismetSystemLibrary::StaticClass(), TEXT("PrintString"), FVector2D(1200.0, 0.0));
+	UK2Node_CallFunction* Bypass =
+		Fixture.AddCall(UKismetStringLibrary::StaticClass(), TEXT("Concat_StrStr"), FVector2D(400.0, 400.0));
+	const bool bLinked = Fixture.Connect(*Start, UEdGraphSchema_K2::PN_Then, *Selected, UEdGraphSchema_K2::PN_Execute)
+					  && Fixture.Connect(*Selected, UEdGraphSchema_K2::PN_Then, *Consumer, UEdGraphSchema_K2::PN_Execute)
+					  && Fixture.Connect(*Consumer, UEdGraphSchema_K2::PN_Then, *Downstream, UEdGraphSchema_K2::PN_Execute)
+					  && Fixture.Connect(*Bypass, UEdGraphSchema_K2::PN_ReturnValue, *Consumer, TEXT("InString"));
+	if (!TestTrue(TEXT("the fixture is wired"), bLinked)) { return false; }
+
+	const TSet<UEdGraphNode*> Consumers = UEGraphAdapter::GetNodesConnected({ Selected }, EFormatterPinDirection::Out);
+	TestTrue(TEXT("the direct consumer moves"), Consumers.Contains(Consumer));
+	TestTrue(TEXT("the consumer's own consumer moves"), Consumers.Contains(Downstream));
+	TestFalse(TEXT("a node that only feeds a consumer stays"), Consumers.Contains(Bypass));
+	TestFalse(TEXT("the selection's provider stays"), Consumers.Contains(Start));
+	TestEqual(TEXT("only the two consumers move"), Consumers.Num(), 2);
 	return true;
 }
 
@@ -1562,9 +2128,12 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FK2ContractExecRouteInstallTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	// A backward exec wire needs a route. Its source is an exec output, which holds one link, so the
-	// schema answers "break others" for the first knot.
-	const auto RouteOnce = [this](const bool bReplaceExclusiveSourceLink, const TCHAR* Label)
+	enum class ESourceLinkReplacement : uint8
+	{
+		Keep,
+		ReplaceExclusive,
+	};
+	const auto RouteOnce = [this](const ESourceLinkReplacement SourceLinkReplacement, const TCHAR* Label)
 	{
 		FFixture Fixture;
 		UK2Node_CustomEvent* Start = Fixture.AddEvent(TEXT("Start"), FVector2D(600.0, 0.0));
@@ -1587,7 +2156,7 @@ bool FK2ContractExecRouteInstallTest::RunTest(const FString& Parameters)
 		Edge.StableKey = TEXT("ExecRouteInstall.Edge");
 		Edge.bExecution = true;
 		FRerouteSettings Settings;
-		Settings.bReplaceExclusiveSourceLink = bReplaceExclusiveSourceLink;
+		Settings.bReplaceExclusiveSourceLink = SourceLinkReplacement == ESourceLinkReplacement::ReplaceExclusive;
 		const TSet<UEdGraphNode*> Scope = { Start, Print };
 		const FReroutePlan Plan =
 			FK2RerouteRouter::Plan(MakeArrayView(&Edge, 1), TConstArrayView<FRerouteObstacle>(), Scope, Settings, 16.0);
@@ -1595,7 +2164,6 @@ bool FK2ContractExecRouteInstallTest::RunTest(const FString& Parameters)
 		const FRerouteResult Result = FK2RerouteRouter::ApplyPlan(*Fixture.Graph, Plan);
 		TestFalse(*FString::Printf(TEXT("%s: topology intact"), Label), Result.HasFatalError());
 		TestEqual(*FString::Printf(TEXT("%s: the exec output keeps one link"), Label), Then->LinkedTo.Num(), 1);
-		// Follow the chain from the exec output: it must end at the print's exec input.
 		const UEdGraphPin* Current = Then->LinkedTo.IsEmpty() ? nullptr : Then->LinkedTo[0];
 		int32 Knots = 0;
 		while (Current != nullptr && Current->GetOwningNode()->IsA<UK2Node_Knot>() && Knots < 16)
@@ -1605,7 +2173,7 @@ bool FK2ContractExecRouteInstallTest::RunTest(const FString& Parameters)
 			Current = KnotOutput->LinkedTo.Num() == 1 ? KnotOutput->LinkedTo[0] : nullptr;
 		}
 		TestTrue(*FString::Printf(TEXT("%s: the chain ends at the print"), Label), Current == Execute);
-		if (bReplaceExclusiveSourceLink)
+		if (SourceLinkReplacement == ESourceLinkReplacement::ReplaceExclusive)
 		{
 			TestTrue(
 				TEXT("with the setting on the route is installed"), Result.CreatedKnots > 0 && Knots == Result.CreatedKnots
@@ -1621,8 +2189,8 @@ bool FK2ContractExecRouteInstallTest::RunTest(const FString& Parameters)
 			);
 		}
 	};
-	RouteOnce(false, TEXT("off"));
-	RouteOnce(true, TEXT("on"));
+	RouteOnce(ESourceLinkReplacement::Keep, TEXT("off"));
+	RouteOnce(ESourceLinkReplacement::ReplaceExclusive, TEXT("on"));
 	return true;
 }
 } // namespace GraphFormatter::K2::Tests::StyleContract
@@ -1633,10 +2201,6 @@ using namespace DocumentRulesTests;
 
 namespace
 {
-/**
- * Document independence fixture: two subsections in one lifecycle band (CustomA, CustomB) and a
- * shared input read by a statement in each. A third band (BeginPlay) anchors the document.
- */
 [[nodiscard]]
 FGraphSnapshot MakeIndependenceScenario()
 {
@@ -1656,7 +2220,6 @@ FGraphSnapshot MakeIndependenceScenario()
 	return Snapshot;
 }
 
-/** Deterministic scramble: every node gets another node's authored position, far apart. */
 [[nodiscard]]
 FGraphSnapshot WithShuffledPositions(FGraphSnapshot Snapshot)
 {
@@ -1740,8 +2303,6 @@ void FK2StyleContractIndependenceSpec::Define()
 	It(TEXT("Given an input that reaches the earlier subsection only through another input when formatted then it belongs to the earlier subsection"),
 	   [this]()
 	   {
-		   // P -> Q -> ReadA, and P -> ReadB directly. CustomA reads first (same band, entry name), so P
-		   // and Q belong to CustomA's subsection, although P is authored next to ReadB.
 		   FGraphSnapshot Snapshot;
 		   Snapshot.Nodes.Add(MakeRoot(TEXT("CustomB"), EntryPointPriority::Event, FVector2D{ 0.0, 0.0 }));
 		   Snapshot.Nodes.Add(MakeStatement(TEXT("ReadB"), FVector2D{ 400.0, 0.0 }, FVector2D{ 224.0, 112.0 }, 1, 1));
@@ -1762,7 +2323,11 @@ void FK2StyleContractIndependenceSpec::Define()
 			   const FPlannedNodePosition* Q = FindNode(Plan, TEXT("Q"));
 			   const FPlannedNodePosition* ReadA = FindNode(Plan, TEXT("ReadA"));
 			   const FPlannedNodePosition* ReadB = FindNode(Plan, TEXT("ReadB"));
-			   if (!TestTrue(TEXT("every node is planned"), P && Q && ReadA && ReadB)) { return; }
+			   if (P == nullptr || Q == nullptr || ReadA == nullptr || ReadB == nullptr)
+			   {
+				   AddError(TEXT("every node is planned"));
+				   return;
+			   }
 			   const TCHAR* Label = bShuffled ? TEXT("shuffled") : TEXT("authored");
 			   TestEqual(*FString::Printf(TEXT("%s: Q belongs to CustomA"), Label), Q->ComponentIndex, ReadA->ComponentIndex);
 			   TestEqual(*FString::Printf(TEXT("%s: P belongs to CustomA"), Label), P->ComponentIndex, ReadA->ComponentIndex);

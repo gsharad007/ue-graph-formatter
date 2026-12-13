@@ -26,12 +26,14 @@
 #include "K2/TransientBlueprintCopy.h"
 #include "K2Node.h"
 #include "K2Node_Knot.h"
+
 #include "Misc/FileHelper.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/Paths.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "SGraphPanel.h"
+#include "UObject/StrongObjectPtr.h"
 #include "Widgets/SWindow.h"
 
 namespace GraphFormatter::Benchmark
@@ -44,6 +46,12 @@ constexpr double FallbackPinTop = 32.0;
 constexpr double FallbackPinPitch = 24.0;
 constexpr double BenchmarkWindowWidth = 1900.0;
 constexpr double BenchmarkWindowHeight = 1200.0;
+
+enum class ERunManifest : uint8
+{
+	Skip,
+	Write,
+};
 
 [[nodiscard]]
 const TCHAR* BackendStableId(const EFormatterBackend Backend) noexcept
@@ -73,6 +81,8 @@ const TCHAR* CandidateOutcomeStableId(const EBenchmarkCandidateOutcome Outcome) 
 			return TEXT("safe_no_op");
 		case EBenchmarkCandidateOutcome::Invalid:
 			return TEXT("invalid");
+		case EBenchmarkCandidateOutcome::Unsupported:
+			return TEXT("unsupported");
 	}
 	return TEXT("unknown");
 }
@@ -144,43 +154,69 @@ TArray<FString> CaptureLogicalTopology(const UEdGraph& Graph)
 }
 
 [[nodiscard]]
-UEdGraph* FindMatchingGraph(UBlueprint& Blueprint, const UEdGraph& SourceGraph)
+FString NodeLayoutIdentity(const UEdGraphNode& Node)
+{ return Node.NodeGuid.IsValid() ? Node.NodeGuid.ToString(EGuidFormats::Digits) : Node.GetName(); }
+
+void AddLinkLayoutState(const UEdGraphNode& Node, TArray<FString>& State)
 {
-	TArray<UEdGraph*> Graphs;
-	Blueprint.GetAllGraphs(Graphs);
-	if (SourceGraph.GraphGuid.IsValid())
+	for (const UEdGraphPin* Pin : Node.Pins)
 	{
-		if (UEdGraph** Match =
-				Graphs.FindByPredicate([&SourceGraph](const UEdGraph* Candidate)
-									   { return Candidate != nullptr && Candidate->GraphGuid == SourceGraph.GraphGuid; }))
+		if (Pin == nullptr || Pin->Direction != EGPD_Output) { continue; }
+		for (const UEdGraphPin* LinkedPin : Pin->LinkedTo)
 		{
-			return *Match;
+			if (LinkedPin != nullptr)
+			{
+				State.Add(TEXT("link|") + PinIdentity(*Pin) + TEXT("->") + PinIdentity(*LinkedPin));
+			}
 		}
 	}
-	if (UEdGraph** Match =
-			Graphs.FindByPredicate([&SourceGraph](const UEdGraph* Candidate)
-								   { return Candidate != nullptr && Candidate->GetFName() == SourceGraph.GetFName(); }))
-	{
-		return *Match;
-	}
-	return nullptr;
+}
+
+void AddNodeLayoutState(const UEdGraphNode& Node, TArray<FString>& State)
+{
+	const bool bComment = Node.IsA<UEdGraphNode_Comment>();
+	State.Add(
+		FString::Printf(
+			TEXT("node|%s|%s|%d|%d|%d|%d"),
+			*NodeLayoutIdentity(Node),
+			*Node.GetClass()->GetPathName(),
+			Node.NodePosX,
+			Node.NodePosY,
+			bComment ? Node.NodeWidth : 0,
+			bComment ? Node.NodeHeight : 0
+		)
+	);
+	AddLinkLayoutState(Node, State);
 }
 
 [[nodiscard]]
-bool BuildScope(UEdGraph& Graph, TSet<UEdGraphNode*>& OutScope)
+TArray<FString> CaptureLayoutState(const UEdGraph& Graph)
 {
-	OutScope.Reset();
-	if (Cast<UEdGraphSchema_K2>(Graph.GetSchema()) == nullptr) { return false; }
+	TArray<FString> State;
+	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
+	{
+		if (const UEdGraphNode* Node = NodePointer.Get()) { AddNodeLayoutState(*Node, State); }
+	}
+	State.Sort();
+	return State;
+}
+
+[[nodiscard]]
+TOptional<TSet<UEdGraphNode*>> BenchmarkScope(UEdGraph& Graph)
+{
+	if (Cast<UEdGraphSchema_K2>(Graph.GetSchema()) == nullptr) { return {}; }
+	TSet<UEdGraphNode*> Scope;
 	int32 SemanticNodeCount = 0;
 	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
 	{
 		UEdGraphNode* Node = NodePointer.Get();
 		if (Node == nullptr) { continue; }
-		if (!Node->IsA<UK2Node>() && !Node->IsA<UEdGraphNode_Comment>()) { return false; }
-		OutScope.Add(Node);
+		if (!Node->IsA<UK2Node>() && !Node->IsA<UEdGraphNode_Comment>()) { return {}; }
+		Scope.Add(Node);
 		SemanticNodeCount += Node->IsA<UEdGraphNode_Comment>() ? 0 : 1;
 	}
-	return SemanticNodeCount >= 2;
+	if (SemanticNodeCount < 2) { return {}; }
+	return Scope;
 }
 
 [[nodiscard]]
@@ -250,60 +286,89 @@ FVector2D ResolvePinAnchor(const UEdGraphPin& Pin, const K2::FGraphGeometrySnaps
 FString StableEdgeKey(const UEdGraphPin& OutputPin, const UEdGraphPin& InputPin)
 { return FString::Printf(TEXT("libavoid:%s->%s"), *PinIdentity(OutputPin), *PinIdentity(InputPin)); }
 
-void BuildLibavoidProblem(
-	UEdGraph& Graph,
-	const K2::FGraphGeometrySnapshot& Geometry,
-	TArray<FGraphFormatterAdaptagramsObstacle>& OutObstacles,
-	TArray<FGraphFormatterAdaptagramsConnection>& OutConnections,
-	TArray<FLibavoidBinding>& OutBindings,
-	TArray<K2::FRerouteObstacle>& OutNativeObstacles,
-	TSet<UEdGraphNode*>& OutScope
+struct FLibavoidProblem
+{
+	TArray<FGraphFormatterAdaptagramsObstacle> Obstacles;
+	TArray<FGraphFormatterAdaptagramsConnection> Connections;
+	TArray<FLibavoidBinding> Bindings;
+	TArray<K2::FRerouteObstacle> NativeObstacles;
+	TSet<UEdGraphNode*> Scope;
+};
+
+[[nodiscard]]
+bool IsLibavoidObstacleNode(const UEdGraphNode& Node)
+{ return !Node.IsA<UEdGraphNode_Comment>() && !Node.IsA<UK2Node_Knot>(); }
+
+void AddLibavoidObstacle(UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry, FLibavoidProblem& Problem)
+{
+	FGraphFormatterAdaptagramsObstacle& Obstacle = Problem.Obstacles.AddDefaulted_GetRef();
+	Obstacle.Minimum = FVector2D(Node.NodePosX, Node.NodePosY);
+	Obstacle.Maximum = Obstacle.Minimum + ResolveNodeSize(Node, Geometry);
+	K2::FRerouteObstacle& NativeObstacle = Problem.NativeObstacles.AddDefaulted_GetRef();
+	NativeObstacle.Node = &Node;
+	NativeObstacle.Bounds = FBox2D(Obstacle.Minimum, Obstacle.Maximum);
+	Problem.Scope.Add(&Node);
+}
+
+[[nodiscard]]
+bool IsDirectLibavoidWire(const UEdGraphPin& InputPin)
+{
+	if (InputPin.Direction != EGPD_Input || InputPin.LinkedTo.Num() != 1) { return false; }
+	const UEdGraphNode* Target = InputPin.GetOwningNodeUnchecked();
+	return Target != nullptr && !Target->IsA<UK2Node_Knot>();
+}
+
+[[nodiscard]]
+bool IsExecutionCategory(const UEdGraphPin& Pin)
+{ return Pin.PinType.PinCategory == UEdGraphSchema_K2::PC_Exec; }
+
+void AddLibavoidConnection(
+	UEdGraphPin& OutputPin, UEdGraphPin& InputPin, const K2::FGraphGeometrySnapshot& Geometry, FLibavoidProblem& Problem
 )
 {
-	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
-	{
-		UEdGraphNode* Node = NodePointer.Get();
-		if (Node == nullptr || Node->IsA<UEdGraphNode_Comment>() || Node->IsA<UK2Node_Knot>()) { continue; }
-		FGraphFormatterAdaptagramsObstacle& Obstacle = OutObstacles.AddDefaulted_GetRef();
-		Obstacle.Minimum = FVector2D(Node->NodePosX, Node->NodePosY);
-		Obstacle.Maximum = Obstacle.Minimum + ResolveNodeSize(*Node, Geometry);
-		K2::FRerouteObstacle& NativeObstacle = OutNativeObstacles.AddDefaulted_GetRef();
-		NativeObstacle.Node = Node;
-		NativeObstacle.Bounds = FBox2D(Obstacle.Minimum, Obstacle.Maximum);
-		OutScope.Add(Node);
-	}
+	FLibavoidBinding& Binding = Problem.Bindings.AddDefaulted_GetRef();
+	Binding.OutputPin = &OutputPin;
+	Binding.InputPin = &InputPin;
+	Binding.StableKey = StableEdgeKey(OutputPin, InputPin);
+	Binding.bExecution = IsExecutionCategory(OutputPin) && IsExecutionCategory(InputPin);
+	FGraphFormatterAdaptagramsConnection& Connection = Problem.Connections.AddDefaulted_GetRef();
+	Connection.StableId = Problem.Connections.Num() - 1;
+	Connection.Source = ResolvePinAnchor(OutputPin, Geometry);
+	Connection.Target = ResolvePinAnchor(InputPin, Geometry);
+	Connection.SourceDirection = EGraphFormatterRouteDirection::Right;
+	Connection.TargetDirection = EGraphFormatterRouteDirection::Left;
+}
 
-	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
+void AddLibavoidConnectionsFrom(UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry, FLibavoidProblem& Problem)
+{
+	for (UEdGraphPin* OutputPin : Node.Pins)
 	{
-		UEdGraphNode* Node = NodePointer.Get();
-		if (Node == nullptr || Node->IsA<UK2Node_Knot>()) { continue; }
-		for (UEdGraphPin* OutputPin : Node->Pins)
+		if (OutputPin == nullptr || OutputPin->Direction != EGPD_Output) { continue; }
+		for (UEdGraphPin* InputPin : OutputPin->LinkedTo)
 		{
-			if (OutputPin == nullptr || OutputPin->Direction != EGPD_Output) { continue; }
-			for (UEdGraphPin* InputPin : OutputPin->LinkedTo)
+			if (InputPin != nullptr && IsDirectLibavoidWire(*InputPin))
 			{
-				if (InputPin == nullptr || InputPin->Direction != EGPD_Input || InputPin->LinkedTo.Num() != 1
-					|| InputPin->GetOwningNodeUnchecked() == nullptr
-					|| InputPin->GetOwningNodeUnchecked()->IsA<UK2Node_Knot>())
-				{
-					continue;
-				}
-				FLibavoidBinding& Binding = OutBindings.AddDefaulted_GetRef();
-				Binding.OutputPin = OutputPin;
-				Binding.InputPin = InputPin;
-				Binding.StableKey = StableEdgeKey(*OutputPin, *InputPin);
-				Binding.bExecution = OutputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec
-								  && InputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec;
-
-				FGraphFormatterAdaptagramsConnection& Connection = OutConnections.AddDefaulted_GetRef();
-				Connection.StableId = OutConnections.Num() - 1;
-				Connection.Source = ResolvePinAnchor(*OutputPin, Geometry);
-				Connection.Target = ResolvePinAnchor(*InputPin, Geometry);
-				Connection.SourceDirection = EGraphFormatterRouteDirection::Right;
-				Connection.TargetDirection = EGraphFormatterRouteDirection::Left;
+				AddLibavoidConnection(*OutputPin, *InputPin, Geometry, Problem);
 			}
 		}
 	}
+}
+
+[[nodiscard]]
+FLibavoidProblem BuildLibavoidProblem(UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry)
+{
+	FLibavoidProblem Problem;
+	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
+	{
+		UEdGraphNode* Node = NodePointer.Get();
+		if (Node != nullptr && IsLibavoidObstacleNode(*Node)) { AddLibavoidObstacle(*Node, Geometry, Problem); }
+	}
+	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
+	{
+		UEdGraphNode* Node = NodePointer.Get();
+		if (Node != nullptr && !Node->IsA<UK2Node_Knot>()) { AddLibavoidConnectionsFrom(*Node, Geometry, Problem); }
+	}
+	return Problem;
 }
 
 [[nodiscard]]
@@ -365,61 +430,54 @@ TArray<K2::FRerouteEdge> MakeNativeRoutingEdges(
 	return Edges;
 }
 
-K2::FRerouteResult ApplyLibavoidRouting(FBenchmarkCandidate& Candidate, const UFormatterSettings& FormatterSettings)
+enum class ELibavoidBackendState : uint8
 {
-	if (Candidate.Graph == nullptr)
-	{
-		K2::FRerouteResult Failed;
-		Failed.SkippedWires = 1;
-		Failed.Diagnostics.Add(TEXT("The libavoid candidate graph is unavailable."));
-		return Failed;
-	}
-	UEdGraph& Graph = *Candidate.Graph;
-	TArray<FGraphFormatterAdaptagramsObstacle> Obstacles;
-	TArray<FGraphFormatterAdaptagramsConnection> Connections;
-	TArray<FLibavoidBinding> Bindings;
-	TArray<K2::FRerouteObstacle> NativeObstacles;
-	TSet<UEdGraphNode*> Scope;
-	BuildLibavoidProblem(Graph, Candidate.Geometry, Obstacles, Connections, Bindings, NativeObstacles, Scope);
-	Candidate.Telemetry.Add(TEXT("libavoid_obstacles"), Obstacles.Num());
-	Candidate.Telemetry.Add(TEXT("direct_connections_considered"), Connections.Num());
+	Ran,
+	Failed,
+};
 
-	const K2::FRerouteSettings NativeSettings = MakeNativeRoutingSettings(FormatterSettings);
-	const TArray<K2::FRerouteEdge> BaselineEdges = MakeNativeRoutingEdges(Bindings, Connections);
-	const K2::FReroutePlan TriggerPlan = K2::FK2RerouteRouter::Plan(
-		BaselineEdges, NativeObstacles, Scope, NativeSettings, FormatterSettings.K2LayoutCellSize
-	);
-	TSet<FString> RequiredRouteKeys;
+struct FLibavoidOutcome
+{
+	K2::FRerouteResult Routes;
+	ELibavoidBackendState Backend = ELibavoidBackendState::Ran;
+};
+
+[[nodiscard]]
+FLibavoidOutcome LibavoidFailure(FString Diagnostic, const int32 SkippedWires)
+{
+	FLibavoidOutcome Failed;
+	Failed.Backend = ELibavoidBackendState::Failed;
+	Failed.Routes.SkippedWires = SkippedWires;
+	Failed.Routes.Diagnostics.Add(MoveTemp(Diagnostic));
+	return Failed;
+}
+
+struct FLibavoidProposals
+{
+	TMap<FString, TArray<FVector2D>> Waypoints;
+	int32 KnotLimitRejections = 0;
+};
+
+[[nodiscard]]
+TSet<FString> RequiredRouteKeysOf(const K2::FReroutePlan& TriggerPlan)
+{
+	TSet<FString> Keys;
 	for (const FString& Key : TriggerPlan.RequiredRouteKeys)
 	{
-		RequiredRouteKeys.Add(Key);
+		Keys.Add(Key);
 	}
-	Candidate.Telemetry.Add(TEXT("connections_requiring_routing"), RequiredRouteKeys.Num());
-	if (RequiredRouteKeys.IsEmpty())
-	{
-		Candidate.Diagnostics.Add(
-			FString::Printf(TEXT("libavoid adapter inspected %d direct wires; none had a routing defect."), Connections.Num())
-		);
-		return {};
-	}
+	return Keys;
+}
 
-	FGraphFormatterAdaptagramsSettings Settings;
-	Settings.ShapeBufferDistance = FormatterSettings.K2ObstacleClearance;
-	Settings.IdealNudgingDistance = FormatterSettings.K2RoutingChannelSpacing;
-	const FGraphFormatterAdaptagramsResult Routed =
-		IGraphFormatterAdaptagramsModule::Get().RouteOrthogonal(Obstacles, Connections, Settings);
-	Candidate.Diagnostics.Add(Routed.Diagnostic);
-	Candidate.Telemetry.Add(TEXT("connections_submitted_to_libavoid"), Connections.Num());
-	if (!Routed.bSucceeded)
-	{
-		K2::FRerouteResult Failed;
-		Failed.SkippedWires = RequiredRouteKeys.Num();
-		Failed.Diagnostics.Add(Routed.Diagnostic);
-		return Failed;
-	}
-
-	TMap<FString, TArray<FVector2D>> ProposedWaypoints;
-	int32 KnotLimitRejections = 0;
+[[nodiscard]]
+FLibavoidProposals CollectLibavoidProposals(
+	const FGraphFormatterAdaptagramsResult& Routed,
+	const TArray<FLibavoidBinding>& Bindings,
+	const TSet<FString>& RequiredRouteKeys,
+	const int32 MaxKnotsPerWire
+)
+{
+	FLibavoidProposals Proposals;
 	for (const FGraphFormatterAdaptagramsRoute& Route : Routed.Routes)
 	{
 		if (!Bindings.IsValidIndex(Route.StableId)) { continue; }
@@ -427,20 +485,23 @@ K2::FRerouteResult ApplyLibavoidRouting(FBenchmarkCandidate& Candidate, const UF
 		if (!RequiredRouteKeys.Contains(Binding.StableKey)) { continue; }
 		TArray<FVector2D> Waypoints = SimplifyWaypoints(Route.Points);
 		if (Waypoints.IsEmpty()) { continue; }
-		if (Waypoints.Num() > FormatterSettings.K2MaxGeneratedKnots)
+		if (Waypoints.Num() > MaxKnotsPerWire)
 		{
-			++KnotLimitRejections;
+			++Proposals.KnotLimitRejections;
 			continue;
 		}
-		ProposedWaypoints.Add(Binding.StableKey, MoveTemp(Waypoints));
+		Proposals.Waypoints.Add(Binding.StableKey, MoveTemp(Waypoints));
 	}
-	Candidate.Telemetry.Add(TEXT("libavoid_routes_with_bends"), ProposedWaypoints.Num());
-	Candidate.Telemetry.Add(TEXT("libavoid_knot_limit_rejections"), KnotLimitRejections);
+	return Proposals;
+}
 
-	TArray<K2::FRerouteEdge> ValidationEdges = BaselineEdges;
-	for (K2::FRerouteEdge& Edge : ValidationEdges)
+[[nodiscard]]
+TArray<K2::FRerouteEdge> MakeValidationEdges(const TArray<K2::FRerouteEdge>& BaselineEdges, const FLibavoidProposals& Proposals)
+{
+	TArray<K2::FRerouteEdge> Edges = BaselineEdges;
+	for (K2::FRerouteEdge& Edge : Edges)
 	{
-		if (const TArray<FVector2D>* Waypoints = ProposedWaypoints.Find(Edge.StableKey))
+		if (const TArray<FVector2D>* Waypoints = Proposals.Waypoints.Find(Edge.StableKey))
 		{
 			Edge.PreferredWaypoints = *Waypoints;
 			Edge.bValidatePreferredWaypointsOnly = true;
@@ -450,34 +511,122 @@ K2::FRerouteResult ApplyLibavoidRouting(FBenchmarkCandidate& Candidate, const UF
 			Edge.bReservationOnly = true;
 		}
 	}
-	K2::FReroutePlan AcceptedPlan = K2::FK2RerouteRouter::Plan(
-		ValidationEdges, NativeObstacles, Scope, NativeSettings, FormatterSettings.K2LayoutCellSize
-	);
-	AcceptedPlan.SkippedWires = FMath::Max(0, RequiredRouteKeys.Num() - AcceptedPlan.Routes.Num());
-	K2::FRerouteResult Result = K2::FK2RerouteRouter::ApplyPlan(Graph, AcceptedPlan);
-	Candidate.Telemetry.Add(TEXT("libavoid_routes_accepted"), Result.RoutedWires);
-	Candidate.Telemetry.Add(TEXT("libavoid_knots_created"), Result.CreatedKnots);
-	Candidate.Diagnostics.Add(
-		FString::Printf(
-			TEXT("Conservative adapter: %d/%d defect wires accepted, %d knots created; clear wires stayed direct."),
-			Result.RoutedWires,
-			RequiredRouteKeys.Num(),
-			Result.CreatedKnots
-		)
-	);
-	return Result;
+	return Edges;
+}
+
+class FLibavoidRouting
+{
+public:
+	FLibavoidRouting(FBenchmarkCandidate& InCandidate, UEdGraph& InGraph, const UFormatterSettings& InSettings)
+		: Candidate(InCandidate)
+		, Graph(InGraph)
+		, Settings(InSettings)
+		, Problem(BuildLibavoidProblem(InGraph, InCandidate.Geometry))
+		, NativeSettings(MakeNativeRoutingSettings(InSettings))
+		, BaselineEdges(MakeNativeRoutingEdges(Problem.Bindings, Problem.Connections))
+	{
+	}
+
+	[[nodiscard]]
+	FLibavoidOutcome Run()
+	{
+		Candidate.Telemetry.Add(TEXT("libavoid_obstacles"), Problem.Obstacles.Num());
+		Candidate.Telemetry.Add(TEXT("direct_connections_considered"), Problem.Connections.Num());
+		const TSet<FString> RequiredRouteKeys = RequiredRouteKeysOf(PlanNative(BaselineEdges));
+		Candidate.Telemetry.Add(TEXT("connections_requiring_routing"), RequiredRouteKeys.Num());
+		if (RequiredRouteKeys.IsEmpty())
+		{
+			Candidate.Diagnostics.Add(
+				FString::Printf(
+					TEXT("libavoid adapter inspected %d direct wires; none had a routing defect."), Problem.Connections.Num()
+				)
+			);
+			return {};
+		}
+		const FGraphFormatterAdaptagramsResult Routed = RouteWithLibavoid();
+		if (!Routed.bSucceeded) { return LibavoidFailure(Routed.Diagnostic, RequiredRouteKeys.Num()); }
+		const FLibavoidProposals Proposals =
+			CollectLibavoidProposals(Routed, Problem.Bindings, RequiredRouteKeys, Settings.K2MaxGeneratedKnots);
+		Candidate.Telemetry.Add(TEXT("libavoid_routes_with_bends"), Proposals.Waypoints.Num());
+		Candidate.Telemetry.Add(TEXT("libavoid_knot_limit_rejections"), Proposals.KnotLimitRejections);
+		return AcceptProposals(Proposals, RequiredRouteKeys.Num());
+	}
+
+private:
+	[[nodiscard]]
+	K2::FReroutePlan PlanNative(const TArray<K2::FRerouteEdge>& Edges) const
+	{
+		return K2::FK2RerouteRouter::Plan(
+			Edges, Problem.NativeObstacles, Problem.Scope, NativeSettings, Settings.K2LayoutCellSize
+		);
+	}
+
+	[[nodiscard]]
+	FGraphFormatterAdaptagramsResult RouteWithLibavoid()
+	{
+		FGraphFormatterAdaptagramsSettings LibavoidSettings;
+		LibavoidSettings.ShapeBufferDistance = Settings.K2ObstacleClearance;
+		LibavoidSettings.IdealNudgingDistance = Settings.K2RoutingChannelSpacing;
+		IGraphFormatterAdaptagramsModule* Adaptagrams = IGraphFormatterAdaptagramsModule::TryLoad();
+		if (Adaptagrams == nullptr)
+		{
+			FGraphFormatterAdaptagramsResult Missing;
+			Missing.Diagnostic = TEXT("The GraphFormatterAdaptagrams module could not be loaded.");
+			return Missing;
+		}
+		FGraphFormatterAdaptagramsResult Routed =
+			Adaptagrams->RouteOrthogonal(Problem.Obstacles, Problem.Connections, LibavoidSettings);
+		Candidate.Diagnostics.Add(Routed.Diagnostic);
+		Candidate.Telemetry.Add(TEXT("connections_submitted_to_libavoid"), Problem.Connections.Num());
+		return Routed;
+	}
+
+	[[nodiscard]]
+	FLibavoidOutcome AcceptProposals(const FLibavoidProposals& Proposals, const int32 RequiredRouteCount)
+	{
+		const TArray<K2::FRerouteEdge> ValidationEdges = MakeValidationEdges(BaselineEdges, Proposals);
+		K2::FReroutePlan AcceptedPlan = PlanNative(ValidationEdges);
+		AcceptedPlan.SkippedWires = FMath::Max(0, RequiredRouteCount - AcceptedPlan.Routes.Num());
+		K2::FRerouteResult Result = K2::FK2RerouteRouter::ApplyPlan(Graph, AcceptedPlan);
+		Candidate.Telemetry.Add(TEXT("libavoid_routes_accepted"), Result.RoutedWires);
+		Candidate.Telemetry.Add(TEXT("libavoid_knots_created"), Result.CreatedKnots);
+		Candidate.Diagnostics.Add(
+			FString::Printf(
+				TEXT("Conservative adapter: %d/%d defect wires accepted, %d knots created; clear wires stayed direct."),
+				Result.RoutedWires,
+				RequiredRouteCount,
+				Result.CreatedKnots
+			)
+		);
+		return FLibavoidOutcome{ MoveTemp(Result) };
+	}
+
+	FBenchmarkCandidate& Candidate;
+	UEdGraph& Graph;
+	const UFormatterSettings& Settings;
+	FLibavoidProblem Problem;
+	K2::FRerouteSettings NativeSettings;
+	TArray<K2::FRerouteEdge> BaselineEdges;
+};
+
+[[nodiscard]]
+FLibavoidOutcome ApplyLibavoidRouting(FBenchmarkCandidate& Candidate, const UFormatterSettings& FormatterSettings)
+{
+	if (Candidate.Graph == nullptr) { return LibavoidFailure(TEXT("The libavoid candidate graph is unavailable."), 0); }
+	return FLibavoidRouting(Candidate, *Candidate.Graph, FormatterSettings).Run();
 }
 
 void ConfigureBlueprintAutoLayout(
 	FBlueprintLayoutConfig& Config, const UFormatterSettings& Settings, const K2::FGraphGeometrySnapshot& Geometry
 )
 {
-	Config.NodePaddingX = FMath::Max(Settings.K2HorizontalSpacing, Settings.K2LayoutCellSize);
-	Config.NodePaddingY = FMath::Max(Settings.K2VerticalSpacing, Settings.K2LayoutCellSize);
-	Config.BranchExtraPaddingY = FMath::Max(Settings.K2BranchSpacing, Settings.K2LayoutCellSize);
-	Config.RootExtraPaddingY = FMath::Max(Settings.K2ComponentSpacing, Settings.K2LayoutCellSize * 2);
-	Config.PureNodeGapX = FMath::Max(Settings.K2PureHorizontalSpacing, Settings.K2LayoutCellSize);
-	Config.PureNodePaddingY = FMath::Max(Settings.K2PureVerticalSpacing, Settings.K2LayoutCellSize);
+	const int32 CellSize = Settings.K2LayoutCellSize;
+	Config.NodePaddingX = FMath::Max(Settings.K2HorizontalSpacing, CellSize);
+	Config.NodePaddingY = CellSize;
+	Config.BranchExtraPaddingY = CellSize;
+	Config.RootExtraPaddingY = CellSize * 2;
+	Config.PureNodeGapX = CellSize;
+	Config.PureNodePaddingY = CellSize;
 	Config.CommentPadding = Settings.K2CommentPadding;
 	Config.RerouteObstacleMargin = Settings.K2ObstacleClearance;
 	Config.LayeredRankSpacingX = static_cast<float>(Config.NodePaddingX);
@@ -506,124 +655,140 @@ FIntPoint FindLayoutAnchor(const UEdGraph& Graph)
 	return Anchor.X == MAX_int32 ? FIntPoint::ZeroValue : Anchor;
 }
 
-void DescribeCandidateConfiguration(
-	FBenchmarkCandidate& Candidate, const UFormatterSettings& Settings, const int32 InitialSemanticNodeCount, const int32 InitialLogicalWireCount
-)
+struct FCandidateDescriptionInputs
 {
-	// Report the same resolved style that the formatter executes, not a stale raw editor preference.
-	const FGraphFormattingStyle EffectiveStyle = FGraphFormattingStyle::Load(Settings);
-	const TCHAR* NativePlacementMode = EffectiveStyle.LayoutMode == EGraphFormatterK2LayoutMode::PreserveHumanLayout
-										 ? TEXT("preserve authored human layout")
-										 : TEXT("full graph reflow");
+	const FGraphFormattingStyle& EffectiveStyle;
+	const UFormatterSettings& Settings;
+	int32 InitialSemanticNodeCount = 0;
+	int32 InitialLogicalWireCount = 0;
+};
+
+void DescribeSharedConfiguration(FBenchmarkCandidate& Candidate, const FCandidateDescriptionInputs& Inputs)
+{
+	const UFormatterSettings& Settings = Inputs.Settings;
 	Candidate.Configuration.Add(TEXT("scope"), TEXT("whole active K2 graph"));
 	Candidate.Configuration.Add(TEXT("geometry"), TEXT("source Slate snapshot remapped by node and pin identity"));
 	Candidate.NumericConfiguration.Add(TEXT("layout_cell_size"), Settings.K2LayoutCellSize);
 	Candidate.NumericConfiguration.Add(TEXT("horizontal_spacing"), Settings.K2HorizontalSpacing);
-	Candidate.NumericConfiguration.Add(TEXT("vertical_spacing"), Settings.K2VerticalSpacing);
-	Candidate.NumericConfiguration.Add(TEXT("branch_spacing"), Settings.K2BranchSpacing);
-	Candidate.NumericConfiguration.Add(TEXT("component_spacing"), Settings.K2ComponentSpacing);
+	Candidate.NumericConfiguration.Add(TEXT("vertical_spacing"), Settings.K2LayoutCellSize);
+	Candidate.NumericConfiguration.Add(TEXT("branch_spacing"), Settings.K2LayoutCellSize);
+	Candidate.NumericConfiguration.Add(
+		TEXT("component_spacing"), Settings.K2LayoutCellSize * Inputs.EffectiveStyle.EventGroupGridCells
+	);
 	Candidate.NumericConfiguration.Add(TEXT("obstacle_clearance"), Settings.K2ObstacleClearance);
 	Candidate.NumericConfiguration.Add(TEXT("routing_channel_spacing"), Settings.K2RoutingChannelSpacing);
 	Candidate.NumericConfiguration.Add(TEXT("maximum_knots_per_wire"), Settings.K2MaxGeneratedKnots);
-	Candidate.Telemetry.Add(TEXT("initial_semantic_nodes"), InitialSemanticNodeCount);
-	Candidate.Telemetry.Add(TEXT("initial_logical_wires"), InitialLogicalWireCount);
+	Candidate.Telemetry.Add(TEXT("initial_semantic_nodes"), Inputs.InitialSemanticNodeCount);
+	Candidate.Telemetry.Add(TEXT("initial_logical_wires"), Inputs.InitialLogicalWireCount);
 	Candidate.Telemetry.Add(TEXT("geometry_node_records_remapped"), Candidate.Geometry.Nodes.Num());
 	Candidate.Telemetry.Add(TEXT("geometry_pin_records_remapped"), Candidate.Geometry.Pins.Num());
-	const FGraphFormatterAdaptagramsSettings LibavoidDefaults;
+}
 
+[[nodiscard]]
+const TCHAR* NativePlacementModeName(const FGraphFormattingStyle& EffectiveStyle)
+{
+	return EffectiveStyle.LayoutMode == EGraphFormatterK2LayoutMode::PreserveHumanLayout
+			 ? TEXT("preserve authored human layout")
+			 : TEXT("full graph reflow");
+}
+
+void DescribeNativePlacement(FBenchmarkCandidate& Candidate, const FGraphFormattingStyle& EffectiveStyle)
+{
+	Candidate.Configuration.Add(TEXT("layout"), TEXT("GraphFormatter semantic K2 placement"));
+	Candidate.Configuration.Add(TEXT("placement_mode"), NativePlacementModeName(EffectiveStyle));
+	Candidate.Configuration.Add(TEXT("placement_mode_source"), TEXT("resolved .graph-format"));
+	Candidate.Configuration.Add(TEXT("effective_style_valid"), EffectiveStyle.bIsValid ? TEXT("true") : TEXT("false"));
+	Candidate.NumericConfiguration.Add(TEXT("column_gap"), EffectiveStyle.ColumnGap);
+	Candidate.NumericConfiguration.Add(TEXT("data_node_gap_cells"), EffectiveStyle.DataNodeGapCells);
+	Candidate.NumericConfiguration.Add(TEXT("event_group_grid_cells"), EffectiveStyle.EventGroupGridCells);
+}
+
+void DescribeGraphFormatterConfiguration(FBenchmarkCandidate& Candidate, const FGraphFormattingStyle& EffectiveStyle)
+{
+	DescribeNativePlacement(Candidate, EffectiveStyle);
+	Candidate.Configuration.Add(TEXT("router"), TEXT("GraphFormatter conservative native router"));
+}
+
+void DescribeBlueprintAutoLayoutConfiguration(FBenchmarkCandidate& Candidate, const UFormatterSettings& Settings)
+{
+	Candidate.Configuration.Add(TEXT("layout"), TEXT("Blueprint Auto Layout 0.6.9 layered engine"));
+	Candidate.Configuration.Add(TEXT("placement_mode"), TEXT("full graph reflow"));
+	Candidate.Configuration.Add(TEXT("pin_geometry"), TEXT("captured source pin offsets with upstream ordinal fallback"));
+	Candidate.Configuration.Add(TEXT("router"), TEXT("upstream long-edge materialization plus obstacle reroute pass"));
+	Candidate.NumericConfiguration.Add(
+		TEXT("layered_rank_spacing"), FMath::Max(Settings.K2HorizontalSpacing, Settings.K2LayoutCellSize)
+	);
+	Candidate.NumericConfiguration.Add(TEXT("layered_node_spacing"), Settings.K2LayoutCellSize);
+	Candidate.NumericConfiguration.Add(TEXT("materialize_long_edges"), 1.0);
+	Candidate.NumericConfiguration.Add(TEXT("run_obstacle_router"), 1.0);
+}
+
+void DescribeLibavoidConfiguration(FBenchmarkCandidate& Candidate, const FGraphFormattingStyle& EffectiveStyle)
+{
+	const FGraphFormatterAdaptagramsSettings LibavoidDefaults;
+	DescribeNativePlacement(Candidate, EffectiveStyle);
+	Candidate.Configuration.Add(
+		TEXT("router"), TEXT("libavoid orthogonal proposals behind GraphFormatter defect and safety gates")
+	);
+	Candidate.Configuration.Add(
+		TEXT("routing_scope"), TEXT("only direct wires with backward, obstruction, or crossing defects")
+	);
+	Candidate.NumericConfiguration.Add(TEXT("libavoid_segment_penalty"), LibavoidDefaults.SegmentPenalty);
+	Candidate.NumericConfiguration.Add(TEXT("libavoid_crossing_penalty"), LibavoidDefaults.CrossingPenalty);
+	Candidate.NumericConfiguration.Add(TEXT("libavoid_shared_path_penalty"), LibavoidDefaults.SharedPathPenalty);
+	Candidate.NumericConfiguration.Add(TEXT("libavoid_port_direction_penalty"), LibavoidDefaults.PortDirectionPenalty);
+	Candidate.NumericConfiguration.Add(TEXT("libavoid_reverse_direction_penalty"), LibavoidDefaults.ReverseDirectionPenalty);
+}
+
+void DescribeElkConfiguration(FBenchmarkCandidate& Candidate)
+{
+	Candidate.Configuration.Add(TEXT("layout"), TEXT("elkjs 0.12.0 ELK Layered"));
+	Candidate.Configuration.Add(TEXT("placement_mode"), TEXT("full directed graph reflow"));
+	Candidate.Configuration.Add(TEXT("ports"), TEXT("fixed-position WEST/EAST ports from captured pin offsets"));
+	Candidate.Configuration.Add(TEXT("router"), TEXT("ELK orthogonal sections materialized as transient K2 reroute nodes"));
+	Candidate.Configuration.Add(TEXT("stability"), TEXT("source Y/X model order used as a crossing-minimization preference"));
+	Candidate.Configuration.Add(TEXT("runtime"), TEXT("unmodified EPL-2.0 elkjs bundle in an external Node.js process"));
+	Candidate.NumericConfiguration.Add(TEXT("elk_execution_edge_priority"), 1000.0);
+	Candidate.NumericConfiguration.Add(TEXT("elk_data_edge_priority"), 1.0);
+	Candidate.NumericConfiguration.Add(TEXT("elk_thoroughness"), 20.0);
+	Candidate.NumericConfiguration.Add(TEXT("elk_separate_connected_components"), 0.0);
+}
+
+void DescribeCandidateConfiguration(FBenchmarkCandidate& Candidate, const FCandidateDescriptionInputs& Inputs)
+{
+	DescribeSharedConfiguration(Candidate, Inputs);
 	switch (Candidate.Backend)
 	{
 		case EFormatterBackend::GraphFormatter:
-			Candidate.Configuration.Add(TEXT("layout"), TEXT("GraphFormatter semantic K2 placement"));
-			Candidate.Configuration.Add(TEXT("placement_mode"), NativePlacementMode);
-			Candidate.Configuration.Add(
-				TEXT("placement_mode_source"),
-				Settings.bUseProjectFormattingStyle ? TEXT("resolved project .graphformatter") : TEXT("editor setting")
-			);
-			Candidate.Configuration.Add(
-				TEXT("effective_style_valid"), EffectiveStyle.bIsValid ? TEXT("true") : TEXT("false")
-			);
-			Candidate.NumericConfiguration.Add(TEXT("minimum_column_gap_cells"), EffectiveStyle.MinimumColumnGapCells);
-			Candidate.NumericConfiguration.Add(TEXT("minimum_provider_gap_cells"), EffectiveStyle.MinimumProviderGapCells);
-			Candidate.NumericConfiguration.Add(TEXT("subsection_gap_cells"), EffectiveStyle.SubsectionGapCells);
-			Candidate.Configuration.Add(TEXT("router"), TEXT("GraphFormatter conservative native router"));
+			DescribeGraphFormatterConfiguration(Candidate, Inputs.EffectiveStyle);
 			break;
 		case EFormatterBackend::BlueprintAutoLayout:
-			Candidate.Configuration.Add(TEXT("layout"), TEXT("Blueprint Auto Layout 0.6.9 layered engine"));
-			Candidate.Configuration.Add(TEXT("placement_mode"), TEXT("full graph reflow"));
-			Candidate.Configuration.Add(
-				TEXT("pin_geometry"), TEXT("captured source pin offsets with upstream ordinal fallback")
-			);
-			Candidate.Configuration.Add(
-				TEXT("router"), TEXT("upstream long-edge materialization plus obstacle reroute pass")
-			);
-			Candidate.NumericConfiguration.Add(
-				TEXT("layered_rank_spacing"), FMath::Max(Settings.K2HorizontalSpacing, Settings.K2LayoutCellSize)
-			);
-			Candidate.NumericConfiguration.Add(
-				TEXT("layered_node_spacing"), FMath::Max(Settings.K2VerticalSpacing, Settings.K2LayoutCellSize)
-			);
-			Candidate.NumericConfiguration.Add(TEXT("materialize_long_edges"), 1.0);
-			Candidate.NumericConfiguration.Add(TEXT("run_obstacle_router"), 1.0);
+			DescribeBlueprintAutoLayoutConfiguration(Candidate, Inputs.Settings);
 			break;
 		case EFormatterBackend::GraphFormatterLibavoid:
-			Candidate.Configuration.Add(TEXT("layout"), TEXT("GraphFormatter semantic K2 placement"));
-			Candidate.Configuration.Add(TEXT("placement_mode"), NativePlacementMode);
-			Candidate.Configuration.Add(
-				TEXT("placement_mode_source"),
-				Settings.bUseProjectFormattingStyle ? TEXT("resolved project .graphformatter") : TEXT("editor setting")
-			);
-			Candidate.Configuration.Add(
-				TEXT("effective_style_valid"), EffectiveStyle.bIsValid ? TEXT("true") : TEXT("false")
-			);
-			Candidate.NumericConfiguration.Add(TEXT("minimum_column_gap_cells"), EffectiveStyle.MinimumColumnGapCells);
-			Candidate.NumericConfiguration.Add(TEXT("minimum_provider_gap_cells"), EffectiveStyle.MinimumProviderGapCells);
-			Candidate.NumericConfiguration.Add(TEXT("subsection_gap_cells"), EffectiveStyle.SubsectionGapCells);
-			Candidate.Configuration.Add(
-				TEXT("router"), TEXT("libavoid orthogonal proposals behind GraphFormatter defect and safety gates")
-			);
-			Candidate.Configuration.Add(
-				TEXT("routing_scope"), TEXT("only direct wires with backward, obstruction, or crossing defects")
-			);
-			Candidate.NumericConfiguration.Add(TEXT("libavoid_segment_penalty"), LibavoidDefaults.SegmentPenalty);
-			Candidate.NumericConfiguration.Add(TEXT("libavoid_crossing_penalty"), LibavoidDefaults.CrossingPenalty);
-			Candidate.NumericConfiguration.Add(TEXT("libavoid_shared_path_penalty"), LibavoidDefaults.SharedPathPenalty);
-			Candidate.NumericConfiguration.Add(TEXT("libavoid_port_direction_penalty"), LibavoidDefaults.PortDirectionPenalty);
-			Candidate.NumericConfiguration.Add(
-				TEXT("libavoid_reverse_direction_penalty"), LibavoidDefaults.ReverseDirectionPenalty
-			);
+			DescribeLibavoidConfiguration(Candidate, Inputs.EffectiveStyle);
 			break;
 		case EFormatterBackend::ElkLayered:
-			Candidate.Configuration.Add(TEXT("layout"), TEXT("elkjs 0.12.0 ELK Layered"));
-			Candidate.Configuration.Add(TEXT("placement_mode"), TEXT("full directed graph reflow"));
-			Candidate.Configuration.Add(TEXT("ports"), TEXT("fixed-position WEST/EAST ports from captured pin offsets"));
-			Candidate.Configuration.Add(
-				TEXT("router"), TEXT("ELK orthogonal sections materialized as transient K2 reroute nodes")
-			);
-			Candidate.Configuration.Add(
-				TEXT("stability"), TEXT("source Y/X model order used as a crossing-minimization preference")
-			);
-			Candidate.Configuration.Add(
-				TEXT("runtime"), TEXT("unmodified EPL-2.0 elkjs bundle in an external Node.js process")
-			);
-			Candidate.NumericConfiguration.Add(TEXT("elk_execution_edge_priority"), 1000.0);
-			Candidate.NumericConfiguration.Add(TEXT("elk_data_edge_priority"), 1.0);
-			Candidate.NumericConfiguration.Add(TEXT("elk_thoroughness"), 20.0);
-			Candidate.NumericConfiguration.Add(TEXT("elk_separate_connected_components"), 0.0);
+			DescribeElkConfiguration(Candidate);
 			break;
 	}
 }
 
-void RunGraphFormatterCandidate(FBenchmarkCandidate& Candidate, const UFormatterSettings& Settings, const bool bLibavoid)
+void RunGraphFormatterCandidate(FBenchmarkCandidate& Candidate, const UFormatterSettings& Settings, const EFormatterBackend Backend)
 {
-	TSet<UEdGraphNode*> Scope;
-	if (Candidate.Graph == nullptr || !BuildScope(*Candidate.Graph, Scope))
+	const bool bUsesLibavoid = Backend == EFormatterBackend::GraphFormatterLibavoid;
+	UEdGraph* Graph = Candidate.Graph;
+	const TOptional<TSet<UEdGraphNode*>> Scope = Graph != nullptr ? BenchmarkScope(*Graph)
+																  : TOptional<TSet<UEdGraphNode*>>();
+	if (Graph == nullptr || !Scope.IsSet())
 	{
+		Candidate.bUnsupportedInput = Graph != nullptr;
 		Candidate.Diagnostics.Add(TEXT("The graph is not a supported K2 graph with at least two semantic nodes."));
 		return;
 	}
-	const K2::FK2FormatResult FormatResult =
-		K2::FK2GraphFormatter::Format(*Candidate.Graph, Candidate.Geometry, Scope, !bLibavoid, Settings);
+	const K2::FK2FormatResult FormatResult = K2::FK2GraphFormatter::Format(
+		*Graph, Candidate.Geometry, *Scope, bUsesLibavoid ? K2::EK2WireRouting::Keep : K2::EK2WireRouting::Route
+	);
 	Candidate.Telemetry.Add(TEXT("nodes_moved"), FormatResult.MovedNodeCount);
 	Candidate.Telemetry.Add(TEXT("comments_resized"), FormatResult.ResizedCommentCount);
 	Candidate.Telemetry.Add(TEXT("native_routes_created"), FormatResult.RoutedWireCount);
@@ -633,12 +798,16 @@ void RunGraphFormatterCandidate(FBenchmarkCandidate& Candidate, const UFormatter
 	if (!FormatResult.Message.IsEmpty()) { Candidate.Diagnostics.Add(FormatResult.Message); }
 	const bool bLayoutSucceeded = FormatResult.Status == K2::EK2FormatStatus::Formatted
 							   || FormatResult.Status == K2::EK2FormatStatus::NoChanges;
-	if (!bLayoutSucceeded) { return; }
-	if (bLibavoid)
+	if (!bLayoutSucceeded)
 	{
-		const K2::FRerouteResult RouteResult = ApplyLibavoidRouting(Candidate, Settings);
-		Candidate.Diagnostics.Append(RouteResult.Diagnostics);
-		if (RouteResult.HasFatalError()) { return; }
+		Candidate.bUnsupportedInput = FormatResult.Status == K2::EK2FormatStatus::UnsupportedGraph;
+		return;
+	}
+	if (bUsesLibavoid)
+	{
+		const FLibavoidOutcome Outcome = ApplyLibavoidRouting(Candidate, Settings);
+		Candidate.Diagnostics.Append(Outcome.Routes.Diagnostics);
+		if (Outcome.Backend == ELibavoidBackendState::Failed || Outcome.Routes.HasFatalError()) { return; }
 	}
 	Candidate.bSucceeded = true;
 }
@@ -651,10 +820,17 @@ void RunBlueprintAutoLayoutCandidate(FBenchmarkCandidate& Candidate, const UForm
 	const FIntPoint Anchor = FindLayoutAnchor(*Candidate.Graph);
 	FBlueprintAutoLayout Layout(Config);
 	const int32 PositionedNodes = Layout.LayoutAndRouteGraph(Candidate.Graph, Anchor.X, Anchor.Y);
+	const bool bUnsupportedInput = PositionedNodes == 0 && Layout.HadNoExecutionRoots();
 	Candidate.bSucceeded = PositionedNodes > 0;
+	Candidate.bUnsupportedInput = bUnsupportedInput;
 	Candidate.Telemetry.Add(TEXT("nodes_positioned"), PositionedNodes);
+	Candidate.Telemetry.Add(TEXT("unsupported_input"), bUnsupportedInput ? 1.0 : 0.0);
 	Candidate.Telemetry.Add(TEXT("measured_pin_offsets_available"), Candidate.Geometry.Pins.Num());
-	Candidate.Diagnostics.Add(FString::Printf(TEXT("Blueprint Auto Layout positioned %d nodes."), PositionedNodes));
+	Candidate.Diagnostics.Add(
+		bUnsupportedInput
+			? FString(TEXT("Blueprint Auto Layout does not support this input: the graph has no execution root."))
+			: FString::Printf(TEXT("Blueprint Auto Layout positioned %d nodes."), PositionedNodes)
+	);
 }
 
 void RunElkLayeredCandidate(FBenchmarkCandidate& Candidate, const UFormatterSettings& Settings, const FString& ArtifactDirectory)
@@ -723,6 +899,64 @@ const TCHAR* GeometryStatusName(const K2::EGraphGeometrySnapshotStatus Status) n
 }
 
 [[nodiscard]]
+double CoverageRatio(const int32 Captured, const int32 Requested, const double WhenNothingRequested)
+{ return Requested > 0 ? static_cast<double>(Captured) / Requested : WhenNothingRequested; }
+
+struct FSizeSourceCounts
+{
+	int32 Slate = 0;
+	int32 Desired = 0;
+	int32 Persisted = 0;
+	int32 Unavailable = 0;
+};
+
+[[nodiscard]]
+FSizeSourceCounts CountSizeSources(const K2::FGraphGeometrySnapshot& Geometry)
+{
+	FSizeSourceCounts Counts;
+	for (const TPair<const UEdGraphNode*, K2::FGraphNodeGeometrySnapshot>& Pair : Geometry.Nodes)
+	{
+		switch (Pair.Value.SizeSource)
+		{
+			case K2::EGraphNodeSizeSource::DetachedWidget:
+			case K2::EGraphNodeSizeSource::SlateGeometry:
+				++Counts.Slate;
+				break;
+			case K2::EGraphNodeSizeSource::DesiredSize:
+				++Counts.Desired;
+				break;
+			case K2::EGraphNodeSizeSource::PersistedNode:
+				++Counts.Persisted;
+				break;
+			case K2::EGraphNodeSizeSource::Unavailable:
+				++Counts.Unavailable;
+				break;
+		}
+	}
+	return Counts;
+}
+
+void AddSizeSourceCounts(FJsonObject& Json, const FSizeSourceCounts& Counts)
+{
+	Json.SetNumberField(TEXT("slate_sized_nodes"), Counts.Slate);
+	Json.SetNumberField(TEXT("desired_sized_nodes"), Counts.Desired);
+	Json.SetNumberField(TEXT("persisted_sized_nodes"), Counts.Persisted);
+	Json.SetNumberField(TEXT("unavailable_sized_nodes"), Counts.Unavailable);
+}
+
+[[nodiscard]]
+TArray<TSharedPtr<FJsonValue>> StringsToJsonArray(const TArray<FString>& Values)
+{
+	TArray<TSharedPtr<FJsonValue>> JsonValues;
+	JsonValues.Reserve(Values.Num());
+	for (const FString& Value : Values)
+	{
+		JsonValues.Add(MakeShared<FJsonValueString>(Value));
+	}
+	return JsonValues;
+}
+
+[[nodiscard]]
 TSharedPtr<FJsonObject> GeometryToJson(const K2::FGraphGeometrySnapshot& Geometry)
 {
 	TSharedPtr<FJsonObject> Json = MakeShared<FJsonObject>();
@@ -731,57 +965,24 @@ TSharedPtr<FJsonObject> GeometryToJson(const K2::FGraphGeometrySnapshot& Geometr
 	Json->SetNumberField(TEXT("node_records"), Geometry.Nodes.Num());
 	Json->SetNumberField(TEXT("captured_node_bounds"), Geometry.CapturedNodeBoundsCount);
 	Json->SetNumberField(
-		TEXT("node_bounds_coverage"),
-		Geometry.RequestedNodeCount > 0 ? static_cast<double>(Geometry.CapturedNodeBoundsCount) / Geometry.RequestedNodeCount
-										: 1.0
+		TEXT("node_bounds_coverage"), CoverageRatio(Geometry.CapturedNodeBoundsCount, Geometry.RequestedNodeCount, 1.0)
 	);
 	Json->SetNumberField(TEXT("requested_visible_pins"), Geometry.RequestedVisiblePinCount);
 	Json->SetNumberField(TEXT("captured_pin_anchors"), Geometry.CapturedPinCount);
 	Json->SetNumberField(TEXT("pin_records"), Geometry.Pins.Num());
 	Json->SetNumberField(
-		TEXT("visible_pin_anchor_coverage"),
-		Geometry.RequestedVisiblePinCount > 0
-			? static_cast<double>(Geometry.CapturedPinCount) / Geometry.RequestedVisiblePinCount
-			: 0.0
+		TEXT("visible_pin_anchor_coverage"), CoverageRatio(Geometry.CapturedPinCount, Geometry.RequestedVisiblePinCount, 0.0)
 	);
 	Json->SetStringField(
 		TEXT("pin_anchor_coverage_status"), Geometry.RequestedVisiblePinCount > 0 ? TEXT("measured") : TEXT("not_captured")
 	);
-
-	int32 SlateSizedNodes = 0;
-	int32 DesiredSizedNodes = 0;
-	int32 PersistedSizedNodes = 0;
-	int32 UnavailableSizedNodes = 0;
-	for (const TPair<const UEdGraphNode*, K2::FGraphNodeGeometrySnapshot>& Pair : Geometry.Nodes)
-	{
-		switch (Pair.Value.SizeSource)
-		{
-			case K2::EGraphNodeSizeSource::DetachedWidget:
-			case K2::EGraphNodeSizeSource::SlateGeometry:
-				++SlateSizedNodes;
-				break;
-			case K2::EGraphNodeSizeSource::DesiredSize:
-				++DesiredSizedNodes;
-				break;
-			case K2::EGraphNodeSizeSource::PersistedNode:
-				++PersistedSizedNodes;
-				break;
-			case K2::EGraphNodeSizeSource::Unavailable:
-				++UnavailableSizedNodes;
-				break;
-		}
-	}
-	Json->SetNumberField(TEXT("slate_sized_nodes"), SlateSizedNodes);
-	Json->SetNumberField(TEXT("desired_sized_nodes"), DesiredSizedNodes);
-	Json->SetNumberField(TEXT("persisted_sized_nodes"), PersistedSizedNodes);
-	Json->SetNumberField(TEXT("unavailable_sized_nodes"), UnavailableSizedNodes);
-
-	TArray<TSharedPtr<FJsonValue>> DiagnosticValues;
+	AddSizeSourceCounts(*Json, CountSizeSources(Geometry));
+	TArray<FString> Diagnostics;
 	for (const K2::FGraphGeometryDiagnostic& Diagnostic : Geometry.Diagnostics)
 	{
-		DiagnosticValues.Add(MakeShared<FJsonValueString>(Diagnostic.ToString()));
+		Diagnostics.Add(Diagnostic.ToString());
 	}
-	Json->SetArrayField(TEXT("diagnostics"), DiagnosticValues);
+	Json->SetArrayField(TEXT("diagnostics"), StringsToJsonArray(Diagnostics));
 	return Json;
 }
 
@@ -826,52 +1027,51 @@ TSharedPtr<FJsonObject> ScreenshotToJson(const FString& Filename, const FIntPoin
 }
 
 [[nodiscard]]
-bool SaveJson(const FString& Filename, const TSharedRef<FJsonObject>& Json, FString& OutError)
+TValueOrError<void, FString> SaveJson(const FString& Filename, const TSharedRef<FJsonObject>& Json)
 {
 	FString Serialized;
 	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Serialized);
 	if (!FJsonSerializer::Serialize(Json, Writer))
 	{
-		OutError = FString::Printf(TEXT("Could not serialize '%s'."), *Filename);
-		return false;
+		return MakeError(FString::Printf(TEXT("Could not serialize '%s'."), *Filename));
 	}
 	if (!FFileHelper::SaveStringToFile(Serialized, *Filename, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
 	{
-		OutError = FString::Printf(TEXT("Could not write '%s'."), *Filename);
-		return false;
+		return MakeError(FString::Printf(TEXT("Could not write '%s'."), *Filename));
 	}
-	return true;
+	return MakeValue();
 }
 
 [[nodiscard]]
-bool InitializeCandidateCopy(
+TValueOrError<void, FString> InitializeCandidateCopy(
 	FBenchmarkCandidate& Candidate,
 	UBlueprint& SourceBlueprint,
 	const UEdGraph& SourceGraph,
 	const K2::FGraphGeometrySnapshot& SourceGeometry,
-	const FString& ObjectSuffix,
-	FString& OutError
+	const FString& ObjectSuffix
 )
 {
 	Candidate.Blueprint =
 		K2::DuplicateBlueprintKeepingName(SourceBlueprint, *FString::Printf(TEXT("Bakeoff_%s"), *ObjectSuffix));
 	if (Candidate.Blueprint == nullptr)
 	{
-		OutError = FString::Printf(TEXT("Could not duplicate the Blueprint for %s."), *ObjectSuffix);
-		return false;
+		return MakeError(FString::Printf(TEXT("Could not duplicate the Blueprint for %s."), *ObjectSuffix));
 	}
-	Candidate.Graph = FindMatchingGraph(*Candidate.Blueprint, SourceGraph);
-	if (Candidate.Graph == nullptr)
-	{
-		OutError =
-			FString::Printf(TEXT("Could not find graph '%s' in the %s copy."), *SourceGraph.GetName(), *ObjectSuffix);
-		return false;
-	}
+	TValueOrError<UEdGraph*, FString> Found = K2::FindCopiedGraph(*Candidate.Blueprint, SourceBlueprint, SourceGraph);
+	if (Found.HasError()) { return MakeError(FString::Printf(TEXT("%s copy: %s"), *ObjectSuffix, *Found.GetError())); }
+	Candidate.Graph = Found.GetValue();
 	Candidate.Graph->SetFlags(RF_Transient);
 	Candidate.Geometry = SourceGeometry.RemapToGraph(SourceGraph, *Candidate.Graph);
 	SeedMeasuredNodeSizes(*Candidate.Graph, Candidate.Geometry);
-	return true;
+	return MakeValue();
 }
+
+constexpr EFormatterBackend AllBackends[] = {
+	EFormatterBackend::GraphFormatter,
+	EFormatterBackend::BlueprintAutoLayout,
+	EFormatterBackend::GraphFormatterLibavoid,
+	EFormatterBackend::ElkLayered,
+};
 
 void RandomizeBlindLabels(TArray<FBenchmarkCandidate>& Candidates, const FGuid& GraphGuid)
 {
@@ -907,51 +1107,40 @@ const TCHAR* BackendObjectSuffix(const EFormatterBackend Backend) noexcept
 
 constexpr const TCHAR* ReadabilitySafetyDiagnosticPrefix = TEXT("[readability safety]");
 
+struct FReadabilityGuard
+{
+	const TCHAR* Description;
+	int32 FGraphQualityMetrics::* Count;
+};
+
+constexpr FReadabilityGuard ReadabilityGuards[] = {
+	{ TEXT("node overlaps"),                    &FGraphQualityMetrics::NodeOverlapCount              },
+	{ TEXT("wire/node intersections"),          &FGraphQualityMetrics::WireThroughNodeCount          },
+	{ TEXT("backward execution edges"),         &FGraphQualityMetrics::BackwardExecutionEdgeCount    },
+	{ TEXT("execution crossings"),              &FGraphQualityMetrics::ExecutionCrossingCount        },
+	{ TEXT("sub-cell straight execution gaps"), &FGraphQualityMetrics::InsufficientExecutionGapCount },
+};
+
+[[nodiscard]]
+TArray<FString> FindReadabilityRegressions(const FGraphQualityMetrics& Original, const FGraphQualityMetrics& Current)
+{
+	TArray<FString> Regressions;
+	for (const FReadabilityGuard& Guard : ReadabilityGuards)
+	{
+		const int32 Before = Original.*Guard.Count;
+		const int32 After = Current.*Guard.Count;
+		if (After > Before) { Regressions.Add(FString::Printf(TEXT("%s %d -> %d"), Guard.Description, Before, After)); }
+	}
+	return Regressions;
+}
+
 void EvaluateReadabilitySafety(FBenchmarkCandidate& Candidate, const FGraphQualityMetrics& OriginalMetrics)
 {
 	Candidate.Diagnostics.RemoveAll([](const FString& Diagnostic)
 									{ return Diagnostic.StartsWith(ReadabilitySafetyDiagnosticPrefix); });
 	Candidate.bReadabilitySafetyPassed = true;
 	if (!Candidate.bSucceeded || !Candidate.bTopologyPreserved) { return; }
-
-	TArray<FString> Regressions;
-	const FGraphQualityMetrics& Metrics = Candidate.Metrics;
-	if (Metrics.NodeOverlapCount > OriginalMetrics.NodeOverlapCount)
-	{
-		Regressions.Add(
-			FString::Printf(TEXT("node overlaps %d -> %d"), OriginalMetrics.NodeOverlapCount, Metrics.NodeOverlapCount)
-		);
-	}
-	if (Metrics.WireThroughNodeCount > OriginalMetrics.WireThroughNodeCount)
-	{
-		Regressions.Add(
-			FString::Printf(TEXT("wire/node intersections %d -> %d"), OriginalMetrics.WireThroughNodeCount, Metrics.WireThroughNodeCount)
-		);
-	}
-	if (Metrics.BackwardExecutionEdgeCount > OriginalMetrics.BackwardExecutionEdgeCount)
-	{
-		Regressions.Add(
-			FString::Printf(
-				TEXT("backward execution edges %d -> %d"), OriginalMetrics.BackwardExecutionEdgeCount, Metrics.BackwardExecutionEdgeCount
-			)
-		);
-	}
-	if (Metrics.ExecutionCrossingCount > OriginalMetrics.ExecutionCrossingCount)
-	{
-		Regressions.Add(
-			FString::Printf(TEXT("execution crossings %d -> %d"), OriginalMetrics.ExecutionCrossingCount, Metrics.ExecutionCrossingCount)
-		);
-	}
-	if (Metrics.InsufficientExecutionGapCount > OriginalMetrics.InsufficientExecutionGapCount)
-	{
-		Regressions.Add(
-			FString::Printf(
-				TEXT("sub-cell straight execution gaps %d -> %d"),
-				OriginalMetrics.InsufficientExecutionGapCount,
-				Metrics.InsufficientExecutionGapCount
-			)
-		);
-	}
+	const TArray<FString> Regressions = FindReadabilityRegressions(OriginalMetrics, Candidate.Metrics);
 	if (Regressions.IsEmpty()) { return; }
 
 	Candidate.bReadabilitySafetyPassed = false;
@@ -961,111 +1150,273 @@ void EvaluateReadabilitySafety(FBenchmarkCandidate& Candidate, const FGraphQuali
 }
 
 [[nodiscard]]
-TSharedPtr<FGraphFormatterBenchmarkRun> BuildRun(
-	UBlueprint& SourceBlueprint,
-	UEdGraph& SourceGraph,
-	const K2::FGraphGeometrySnapshot& SourceGeometry,
-	const bool bWriteManifest,
-	FString& OutError
-)
+const TCHAR* BackendSummary(const EFormatterBackend Backend) noexcept
 {
-	TSet<UEdGraphNode*> SourceScope;
-	if (!BuildScope(SourceGraph, SourceScope))
+	switch (Backend)
 	{
-		OutError = TEXT("The active graph is not a supported K2 graph with at least two semantic nodes.");
-		return nullptr;
+		case EFormatterBackend::GraphFormatter:
+			return TEXT("Current GraphFormatter semantic placement and native reroute pass.");
+		case EFormatterBackend::BlueprintAutoLayout:
+			return TEXT("Independent MIT layered Blueprint formatter and its own reroute pass.");
+		case EFormatterBackend::GraphFormatterLibavoid:
+			return TEXT("Our semantic placement with external object-avoiding orthogonal routing.");
+		case EFormatterBackend::ElkLayered:
+			return TEXT("Independent ELK Layered placement with fixed ports and orthogonal edge sections.");
 	}
-	if (!SourceGeometry.IsReady())
-	{
-		OutError = TEXT("The source geometry snapshot is not ready.");
-		return nullptr;
-	}
+	return TEXT("Unknown formatter.");
+}
 
-	TSharedPtr<FGraphFormatterBenchmarkRun> Run = MakeShared<FGraphFormatterBenchmarkRun>();
+struct FRunSource
+{
+	UBlueprint& Blueprint;
+	UEdGraph& Graph;
+	const K2::FGraphGeometrySnapshot& Geometry;
+	FGraphBenchmarkBaseline Baseline;
+	TArray<FString> Topology;
+	ERunManifest Manifest;
+};
+
+[[nodiscard]]
+TValueOrError<void, FString> ValidateRunSource(UEdGraph& SourceGraph, const K2::FGraphGeometrySnapshot& SourceGeometry)
+{
+	if (!BenchmarkScope(SourceGraph).IsSet())
+	{
+		return MakeError(TEXT("The active graph is not a supported K2 graph with at least two semantic nodes."));
+	}
+	if (!SourceGeometry.IsReady()) { return MakeError(TEXT("The source geometry snapshot is not ready.")); }
+	return MakeValue();
+}
+
+[[nodiscard]]
+TSharedRef<FGraphFormatterBenchmarkRun> MakeEmptyRun(const FRunSource& Source, const int32 CellSize)
+{
+	const TSharedRef<FGraphFormatterBenchmarkRun> Run = MakeShared<FGraphFormatterBenchmarkRun>();
 	Run->RunId = FDateTime::UtcNow().ToString(TEXT("%Y%m%d-%H%M%S")) + TEXT("-")
 			   + FGuid::NewGuid().ToString(EGuidFormats::Short);
-	Run->SourceAssetPath = SourceBlueprint.GetPathName();
-	Run->SourceGraphName = SourceGraph.GetName();
+	Run->SourceAssetPath = Source.Blueprint.GetPathName();
+	Run->SourceGraphName = Source.Graph.GetName();
 	Run->ReportDirectory = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("GraphFormatter"), TEXT("Bakeoff"), Run->RunId);
-	const FGraphBenchmarkBaseline Baseline = CaptureBaseline(SourceGraph);
-	const TArray<FString> SourceTopology = CaptureLogicalTopology(SourceGraph);
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
-
-	FBenchmarkCandidate Original;
-	if (!InitializeCandidateCopy(Original, SourceBlueprint, SourceGraph, SourceGeometry, TEXT("Original"), OutError))
-	{
-		return nullptr;
-	}
-	Run->OriginalBlueprint = Original.Blueprint;
-	Run->OriginalGraph = Original.Graph;
-	Run->OriginalGeometry = MoveTemp(Original.Geometry);
-	Run->OriginalMetrics =
-		MeasureGraphQuality(*Run->OriginalGraph, Run->OriginalGeometry, Baseline, Settings.K2LayoutCellSize);
-
-	const EFormatterBackend Backends[] = {
-		EFormatterBackend::GraphFormatter,
-		EFormatterBackend::BlueprintAutoLayout,
-		EFormatterBackend::GraphFormatterLibavoid,
-		EFormatterBackend::ElkLayered,
-	};
-	for (const EFormatterBackend Backend : Backends)
-	{
-		FBenchmarkCandidate& Candidate = Run->Candidates.AddDefaulted_GetRef();
-		Candidate.Backend = Backend;
-		Candidate.DisplayName = DescribeBackend(Backend);
-		switch (Backend)
-		{
-			case EFormatterBackend::GraphFormatter:
-				Candidate.Description = TEXT("Current GraphFormatter semantic placement and native reroute pass.");
-				break;
-			case EFormatterBackend::BlueprintAutoLayout:
-				Candidate.Description = TEXT("Independent MIT layered Blueprint formatter and its own reroute pass.");
-				break;
-			case EFormatterBackend::GraphFormatterLibavoid:
-				Candidate.Description = TEXT("Our semantic placement with external object-avoiding orthogonal routing.");
-				break;
-			case EFormatterBackend::ElkLayered:
-				Candidate.Description =
-					TEXT("Independent ELK Layered placement with fixed ports and orthogonal edge sections.");
-				break;
-		}
-		if (!InitializeCandidateCopy(
-				Candidate, SourceBlueprint, SourceGraph, SourceGeometry, BackendObjectSuffix(Backend), OutError
-			))
-		{
-			return nullptr;
-		}
-		DescribeCandidateConfiguration(Candidate, Settings, Run->OriginalMetrics.SemanticNodeCount, SourceTopology.Num());
-		const double StartTime = FPlatformTime::Seconds();
-		if (Backend == EFormatterBackend::BlueprintAutoLayout) { RunBlueprintAutoLayoutCandidate(Candidate, Settings); }
-		else if (Backend == EFormatterBackend::ElkLayered)
-		{
-			RunElkLayeredCandidate(Candidate, Settings, bWriteManifest ? Run->ReportDirectory : FString());
-		}
-		else
-		{
-			RunGraphFormatterCandidate(Candidate, Settings, Backend == EFormatterBackend::GraphFormatterLibavoid);
-		}
-		Candidate.DurationMilliseconds = (FPlatformTime::Seconds() - StartTime) * 1000.0;
-		Candidate.bTopologyPreserved = CaptureLogicalTopology(*Candidate.Graph) == SourceTopology;
-		if (!Candidate.bTopologyPreserved)
-		{
-			Candidate.bSucceeded = false;
-			Candidate.Diagnostics.Add(TEXT("Logical pin topology changed; this candidate is invalid."));
-		}
-		Candidate.Metrics = MeasureGraphQuality(*Candidate.Graph, Candidate.Geometry, Baseline, Settings.K2LayoutCellSize);
-		EvaluateReadabilitySafety(Candidate, Run->OriginalMetrics);
-	}
-	RandomizeBlindLabels(Run->Candidates, SourceGraph.GraphGuid);
-	if (bWriteManifest && !Run->SaveManifest(OutError)) { return nullptr; }
+	Run->CellSize = CellSize;
 	return Run;
+}
+
+[[nodiscard]]
+TValueOrError<void, FString> AddOriginalCopy(
+	FGraphFormatterBenchmarkRun& Run, const FRunSource& Source, const UFormatterSettings& Settings
+)
+{
+	FBenchmarkCandidate Original;
+	TValueOrError<void, FString> Copied =
+		InitializeCandidateCopy(Original, Source.Blueprint, Source.Graph, Source.Geometry, TEXT("Original"));
+	if (Copied.HasError()) { return Copied; }
+	Run.OriginalBlueprint = Original.Blueprint;
+	Run.OriginalGraph = Original.Graph;
+	Run.OriginalGeometry = MoveTemp(Original.Geometry);
+	Run.OriginalMetrics =
+		MeasureGraphQuality(*Run.OriginalGraph, Run.OriginalGeometry, Source.Baseline, Settings.K2LayoutCellSize);
+	return MakeValue();
+}
+
+void RunBackend(
+	FBenchmarkCandidate& Candidate, const UFormatterSettings& Settings, const FRunSource& Source, const FString& ReportDirectory
+)
+{
+	if (Candidate.Backend == EFormatterBackend::BlueprintAutoLayout)
+	{
+		RunBlueprintAutoLayoutCandidate(Candidate, Settings);
+	}
+	else if (Candidate.Backend == EFormatterBackend::ElkLayered)
+	{
+		RunElkLayeredCandidate(Candidate, Settings, Source.Manifest == ERunManifest::Write ? ReportDirectory : FString());
+	}
+	else
+	{
+		RunGraphFormatterCandidate(Candidate, Settings, Candidate.Backend);
+	}
+}
+
+void JudgeCandidate(
+	FBenchmarkCandidate& Candidate,
+	const FRunSource& Source,
+	const FGraphFormatterBenchmarkRun& Run,
+	const UFormatterSettings& Settings
+)
+{
+	Candidate.bTopologyPreserved = CaptureLogicalTopology(*Candidate.Graph) == Source.Topology;
+	if (!Candidate.bTopologyPreserved)
+	{
+		Candidate.bSucceeded = false;
+		Candidate.Diagnostics.Add(TEXT("Logical pin topology changed; this candidate is invalid."));
+	}
+	Candidate.Metrics =
+		MeasureGraphQuality(*Candidate.Graph, Candidate.Geometry, Source.Baseline, Settings.K2LayoutCellSize);
+	Candidate.LayoutChange = DetectLayoutChange(*Run.OriginalGraph, *Candidate.Graph);
+	EvaluateReadabilitySafety(Candidate, Run.OriginalMetrics);
+}
+
+[[nodiscard]]
+TValueOrError<void, FString> AddCandidate(
+	FGraphFormatterBenchmarkRun& Run,
+	const EFormatterBackend Backend,
+	const FRunSource& Source,
+	const FGraphFormattingStyle& Style,
+	const UFormatterSettings& Settings
+)
+{
+	FBenchmarkCandidate& Candidate = Run.Candidates.AddDefaulted_GetRef();
+	Candidate.Backend = Backend;
+	Candidate.DisplayName = DescribeBackend(Backend);
+	Candidate.Description = BackendSummary(Backend);
+	TValueOrError<void, FString> Copied =
+		InitializeCandidateCopy(Candidate, Source.Blueprint, Source.Graph, Source.Geometry, BackendObjectSuffix(Backend));
+	if (Copied.HasError()) { return Copied; }
+	DescribeCandidateConfiguration(
+		Candidate,
+		FCandidateDescriptionInputs{ Style, Settings, Run.OriginalMetrics.SemanticNodeCount, Source.Topology.Num() }
+	);
+	const FGraphFormattingStyle::FScopedStyleSource StyleSource(*Candidate.Graph, Source.Graph);
+	const double StartTime = FPlatformTime::Seconds();
+	RunBackend(Candidate, Settings, Source, Run.ReportDirectory);
+	Candidate.DurationMilliseconds = (FPlatformTime::Seconds() - StartTime) * 1000.0;
+	JudgeCandidate(Candidate, Source, Run, Settings);
+	return MakeValue();
+}
+
+[[nodiscard]]
+FBenchmarkRunOrError BuildCandidates(const FRunSource& Source, const FGraphFormattingStyle& Style, const UFormatterSettings& Settings)
+{
+	const K2::FScopedIsolatedUndoBuffer UndoIsolation;
+	if (UndoIsolation.GetIsolation() == K2::EUndoIsolation::Unavailable)
+	{
+		return MakeError(TEXT("Compare needs an idle editor Undo history. Finish the current edit and retry."));
+	}
+	const TSharedRef<FGraphFormatterBenchmarkRun> Run = MakeEmptyRun(Source, Style.CellSize);
+	TValueOrError<void, FString> Step = AddOriginalCopy(*Run, Source, Settings);
+	if (Step.HasError()) { return MakeError(Step.StealError()); }
+	for (const EFormatterBackend Backend : AllBackends)
+	{
+		Step = AddCandidate(*Run, Backend, Source, Style, Settings);
+		if (Step.HasError()) { return MakeError(Step.StealError()); }
+	}
+	RandomizeBlindLabels(Run->Candidates, Source.Graph.GraphGuid);
+	return MakeValue(Run);
+}
+
+[[nodiscard]]
+FBenchmarkRunOrError BuildRun(
+	UBlueprint& SourceBlueprint, UEdGraph& SourceGraph, const K2::FGraphGeometrySnapshot& SourceGeometry, const ERunManifest Manifest
+)
+{
+	TValueOrError<void, FString> Valid = ValidateRunSource(SourceGraph, SourceGeometry);
+	if (Valid.HasError()) { return MakeError(Valid.StealError()); }
+	const FRunSource Source{
+		SourceBlueprint, SourceGraph, SourceGeometry, CaptureBaseline(SourceGraph), CaptureLogicalTopology(SourceGraph),
+		Manifest
+	};
+	const FGraphFormattingStyle Style = FGraphFormattingStyle::LoadForGraph(SourceGraph);
+	const TStrongObjectPtr<UFormatterSettings> StyleSettings(
+		NewObject<UFormatterSettings>(GetTransientPackage(), NAME_None, RF_Transient)
+	);
+	Style.ApplyTo(*StyleSettings);
+	const UFormatterSettings& Settings = *StyleSettings.Get();
+	FBenchmarkRunOrError Built = BuildCandidates(Source, Style, Settings);
+	if (Built.HasError() || Manifest == ERunManifest::Skip) { return Built; }
+	TValueOrError<void, FString> Saved = Built.GetValue()->SaveManifest();
+	if (Saved.HasError()) { return MakeError(Saved.StealError()); }
+	return Built;
+}
+
+[[nodiscard]]
+TSharedPtr<FJsonObject> CandidateToJson(const FBenchmarkCandidate& Candidate)
+{
+	TSharedPtr<FJsonObject> Json = MakeShared<FJsonObject>();
+	Json->SetStringField(TEXT("blind_label"), Candidate.BlindLabel);
+	Json->SetStringField(TEXT("backend_id"), BackendStableId(Candidate.Backend));
+	Json->SetStringField(TEXT("backend"), DescribeBackend(Candidate.Backend));
+	Json->SetBoolField(TEXT("succeeded"), Candidate.bSucceeded);
+	Json->SetBoolField(TEXT("topology_preserved"), Candidate.bTopologyPreserved);
+	Json->SetBoolField(TEXT("readability_safety_passed"), Candidate.bReadabilitySafetyPassed);
+	Json->SetBoolField(TEXT("valid"), Candidate.IsValid());
+	Json->SetBoolField(TEXT("layout_changed"), Candidate.LayoutChange == ELayoutChange::Changed);
+	Json->SetStringField(TEXT("outcome"), CandidateOutcomeStableId(Candidate.GetOutcome()));
+	Json->SetNumberField(TEXT("duration_ms"), Candidate.DurationMilliseconds);
+	Json->SetObjectField(TEXT("metrics"), MetricsToJson(Candidate.Metrics));
+	Json->SetObjectField(TEXT("geometry"), GeometryToJson(Candidate.Geometry));
+	Json->SetObjectField(TEXT("configuration"), StringMapToJson(Candidate.Configuration));
+	Json->SetObjectField(TEXT("numeric_configuration"), NumberMapToJson(Candidate.NumericConfiguration));
+	Json->SetObjectField(TEXT("telemetry"), NumberMapToJson(Candidate.Telemetry));
+	Json->SetObjectField(TEXT("screenshot"), ScreenshotToJson(Candidate.ScreenshotFilename, Candidate.ScreenshotSize));
+	Json->SetArrayField(TEXT("diagnostics"), StringsToJsonArray(Candidate.Diagnostics));
+	return Json;
+}
+
+struct FComparisonGeometryCounts
+{
+	int32 MeasurableNodes = 0;
+	int32 MeasuredNodes = 0;
+	int32 SlateSizedNodes = 0;
+	int32 LinkedPins = 0;
+	int32 UnanchoredLinkedPins = 0;
+};
+
+enum class EComparisonGeometry : uint8
+{
+	Ready,
+	Incomplete,
+};
+
+void CountLinkedPinAnchors(const UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry, FComparisonGeometryCounts& Counts)
+{
+	// WHY: ResolvePinAnchor places knot pins at the knot centre, and detached capture records no knot pin anchors.
+	if (Node.IsA<UK2Node_Knot>()) { return; }
+	for (const UEdGraphPin* Pin : Node.Pins)
+	{
+		if (Pin == nullptr || Pin->bHidden || Pin->LinkedTo.IsEmpty()) { continue; }
+		++Counts.LinkedPins;
+		Counts.UnanchoredLinkedPins += Geometry.FindPin(Pin) == nullptr ? 1 : 0;
+	}
+}
+
+void CountComparisonNode(const UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry, FComparisonGeometryCounts& Counts)
+{
+	++Counts.MeasurableNodes;
+	if (const K2::FGraphNodeGeometrySnapshot* NodeGeometry = Geometry.FindNode(&Node))
+	{
+		const K2::EGraphNodeSizeSource SizeSource = NodeGeometry->SizeSource;
+		Counts.MeasuredNodes += NodeGeometry->HasBounds() ? 1 : 0;
+		Counts.SlateSizedNodes += SizeSource == K2::EGraphNodeSizeSource::SlateGeometry
+									   || SizeSource == K2::EGraphNodeSizeSource::DetachedWidget
+									? 1
+									: 0;
+	}
+	CountLinkedPinAnchors(Node, Geometry, Counts);
+}
+
+[[nodiscard]]
+FComparisonGeometryCounts CountComparisonGeometry(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry)
+{
+	FComparisonGeometryCounts Counts;
+	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
+	{
+		const UEdGraphNode* Node = NodePointer.Get();
+		if (Node != nullptr && !Node->IsA<UEdGraphNode_Comment>()) { CountComparisonNode(*Node, Geometry, Counts); }
+	}
+	return Counts;
+}
+
+[[nodiscard]]
+EComparisonGeometry JudgeComparisonGeometry(const FComparisonGeometryCounts& Counts, const K2::FGraphGeometrySnapshot& Geometry)
+{
+	const bool bReady = Geometry.IsReady() && Counts.MeasuredNodes == Counts.MeasurableNodes
+					 && Counts.SlateSizedNodes > 0 && Counts.UnanchoredLinkedPins == 0;
+	return bReady ? EComparisonGeometry::Ready : EComparisonGeometry::Incomplete;
 }
 
 void OpenRunWindow(const TSharedPtr<FGraphFormatterBenchmarkRun>& Run)
 {
 	const TSharedRef<SWindow> Window =
 		SNew(SWindow)
-			.Title(FText::FromString(FString::Printf(TEXT("Graph Formatter Bakeoff — %s"), *Run->SourceGraphName)))
+			.Title(FText::FromString(FString::Printf(TEXT("Graph Formatter Bakeoff - %s"), *Run->SourceGraphName)))
 			.ClientSize(FVector2D(BenchmarkWindowWidth, BenchmarkWindowHeight))
 			.SizingRule(ESizingRule::UserSized)
 			.SupportsMaximize(true)
@@ -1093,6 +1444,12 @@ const TCHAR* DescribeBackend(const EFormatterBackend Backend) noexcept
 	return TEXT("Unknown formatter");
 }
 
+ELayoutChange DetectLayoutChange(const UEdGraph& Original, const UEdGraph& Candidate)
+{
+	return CaptureLayoutState(Original) == CaptureLayoutState(Candidate) ? ELayoutChange::Unchanged
+																		 : ELayoutChange::Changed;
+}
+
 const TCHAR* DescribeCandidateOutcome(const EBenchmarkCandidateOutcome Outcome) noexcept
 {
 	switch (Outcome)
@@ -1103,57 +1460,51 @@ const TCHAR* DescribeCandidateOutcome(const EBenchmarkCandidateOutcome Outcome) 
 			return TEXT("SAFE NO-OP");
 		case EBenchmarkCandidateOutcome::Invalid:
 			return TEXT("INVALID");
+		case EBenchmarkCandidateOutcome::Unsupported:
+			return TEXT("UNSUPPORTED");
 	}
 	return TEXT("unknown outcome");
 }
 
-bool FGraphFormatterBenchmark::ValidateGeometryForComparison(
-	const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry, FString& OutError
+namespace
+{
+[[nodiscard]]
+const TCHAR* DescribeSnapshotStatus(const K2::EGraphGeometrySnapshotStatus Status) noexcept
+{
+	switch (Status)
+	{
+		case K2::EGraphGeometrySnapshotStatus::Ready:
+			return TEXT("ready");
+		case K2::EGraphGeometrySnapshotStatus::NeedsRetry:
+			return TEXT("waiting for Slate geometry");
+		case K2::EGraphGeometrySnapshotStatus::InvalidInput:
+			return TEXT("invalid input");
+	}
+	return TEXT("unknown");
+}
+} // namespace
+
+TValueOrError<void, FString> FGraphFormatterBenchmark::ValidateGeometryForComparison(
+	const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry
 )
 {
-	int32 MeasurableNodeCount = 0;
-	int32 MeasuredNodeCount = 0;
-	int32 SlateSizedNodeCount = 0;
-	int32 LinkedPinCount = 0;
-	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
-	{
-		const UEdGraphNode* Node = NodePointer.Get();
-		if (Node == nullptr || Node->IsA<UEdGraphNode_Comment>()) { continue; }
-		++MeasurableNodeCount;
-		if (const K2::FGraphNodeGeometrySnapshot* NodeGeometry = Geometry.FindNode(Node))
-		{
-			MeasuredNodeCount += NodeGeometry->HasBounds() ? 1 : 0;
-			SlateSizedNodeCount += NodeGeometry->SizeSource == K2::EGraphNodeSizeSource::SlateGeometry
-										|| NodeGeometry->SizeSource == K2::EGraphNodeSizeSource::DetachedWidget
-									 ? 1
-									 : 0;
-		}
-		for (const UEdGraphPin* Pin : Node->Pins)
-		{
-			LinkedPinCount += Pin != nullptr && !Pin->LinkedTo.IsEmpty() ? 1 : 0;
-		}
-	}
-
-	const bool bPinsRequired = LinkedPinCount > 0;
-	const bool bVisiblePinsComplete = Geometry.RequestedVisiblePinCount == Geometry.CapturedPinCount;
-	const bool bHasMeasuredPins =
-		!bPinsRequired || (Geometry.RequestedVisiblePinCount > 0 && Geometry.CapturedPinCount > 0 && bVisiblePinsComplete);
-	if (Geometry.IsReady() && MeasuredNodeCount == MeasurableNodeCount && SlateSizedNodeCount > 0 && bHasMeasuredPins)
-	{
-		OutError.Reset();
-		return true;
-	}
-
-	OutError = FString::Printf(
-		TEXT("Benchmark geometry is not ready: %d/%d graph nodes have bounds, %d use current Slate tick geometry, and %d/%d visible pin anchors were captured (%d linked pins in the graph). Wait for one editor frame and retry."),
-		MeasuredNodeCount,
-		MeasurableNodeCount,
-		SlateSizedNodeCount,
-		Geometry.CapturedPinCount,
-		Geometry.RequestedVisiblePinCount,
-		LinkedPinCount
+	const FComparisonGeometryCounts Counts = CountComparisonGeometry(Graph, Geometry);
+	if (JudgeComparisonGeometry(Counts, Geometry) == EComparisonGeometry::Ready) { return MakeValue(); }
+	return MakeError(
+		FString::Printf(
+			TEXT(
+				"Benchmark geometry is not ready (snapshot %s): %d/%d graph nodes have bounds, %d use current Slate "
+				"tick "
+				"geometry, and %d of %d linked pins have no captured anchor. Wait for one editor frame and retry."
+			),
+			DescribeSnapshotStatus(Geometry.Status),
+			Counts.MeasuredNodes,
+			Counts.MeasurableNodes,
+			Counts.SlateSizedNodes,
+			Counts.UnanchoredLinkedPins,
+			Counts.LinkedPins
+		)
 	);
-	return false;
 }
 
 void FGraphFormatterBenchmarkRun::AddReferencedObjects(FReferenceCollector& Collector)
@@ -1167,17 +1518,16 @@ void FGraphFormatterBenchmarkRun::AddReferencedObjects(FReferenceCollector& Coll
 
 FString FGraphFormatterBenchmarkRun::GetReferencerName() const { return TEXT("FGraphFormatterBenchmarkRun"); }
 
-bool FGraphFormatterBenchmarkRun::RefreshRenderedResults(
-	const TConstArrayView<TSharedPtr<SGraphEditor>> GraphEditors, FString& OutError
+TValueOrError<void, FString> FGraphFormatterBenchmarkRun::RefreshRenderedResults(
+	const TConstArrayView<TSharedPtr<SGraphEditor>> GraphEditors
 )
 {
 	const int32 ExpectedPaneCount = Candidates.Num() + 1;
 	if (OriginalGraph == nullptr || Candidates.IsEmpty() || GraphEditors.Num() != ExpectedPaneCount)
 	{
-		OutError = FString::Printf(
-			TEXT("The benchmark needs one original and %d rendered candidate graph panes."), Candidates.Num()
+		return MakeError(
+			FString::Printf(TEXT("The benchmark needs one original and %d rendered candidate graph panes."), Candidates.Num())
 		);
-		return false;
 	}
 
 	TArray<K2::FGraphGeometrySnapshot> RenderedGeometry;
@@ -1189,35 +1539,31 @@ bool FGraphFormatterBenchmarkRun::RefreshRenderedResults(
 		UEdGraph* Graph = Index == 0 ? OriginalGraph : Candidates[Index - 1].Graph;
 		if (Panel == nullptr || Graph == nullptr)
 		{
-			OutError = FString::Printf(TEXT("Benchmark pane %d is unavailable."), Index + 1);
-			return false;
+			return MakeError(FString::Printf(TEXT("Benchmark pane %d is unavailable."), Index + 1));
 		}
 		K2::FGraphGeometrySnapshot Geometry = K2::FGraphGeometrySnapshot::Capture(*Panel);
-		FString GeometryError;
-		if (!FGraphFormatterBenchmark::ValidateGeometryForComparison(*Graph, Geometry, GeometryError))
+		TValueOrError<void, FString> Valid = FGraphFormatterBenchmark::ValidateGeometryForComparison(*Graph, Geometry);
+		if (Valid.HasError())
 		{
-			OutError = FString::Printf(TEXT("Benchmark pane %d: %s"), Index + 1, *GeometryError);
-			return false;
+			return MakeError(FString::Printf(TEXT("Benchmark pane %d: %s"), Index + 1, *Valid.GetError()));
 		}
 		RenderedGeometry.Add(MoveTemp(Geometry));
 	}
 
 	OriginalGeometry = MoveTemp(RenderedGeometry[0]);
 	const FGraphBenchmarkBaseline Baseline = CaptureBaseline(*OriginalGraph);
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
-	OriginalMetrics = MeasureGraphQuality(*OriginalGraph, OriginalGeometry, Baseline, Settings.K2LayoutCellSize);
+	OriginalMetrics = MeasureGraphQuality(*OriginalGraph, OriginalGeometry, Baseline, CellSize);
 	for (int32 Index = 0; Index < Candidates.Num(); ++Index)
 	{
 		FBenchmarkCandidate& Candidate = Candidates[Index];
 		Candidate.Geometry = MoveTemp(RenderedGeometry[Index + 1]);
-		Candidate.Metrics = MeasureGraphQuality(*Candidate.Graph, Candidate.Geometry, Baseline, Settings.K2LayoutCellSize);
+		Candidate.Metrics = MeasureGraphQuality(*Candidate.Graph, Candidate.Geometry, Baseline, CellSize);
 		EvaluateReadabilitySafety(Candidate, OriginalMetrics);
 	}
-	OutError.Reset();
-	return true;
+	return MakeValue();
 }
 
-bool FGraphFormatterBenchmarkRun::SaveManifest(FString& OutError) const
+TValueOrError<void, FString> FGraphFormatterBenchmarkRun::SaveManifest() const
 {
 	IFileManager::Get().MakeDirectory(*ReportDirectory, true);
 	const TSharedRef<FJsonObject> Json = MakeShared<FJsonObject>();
@@ -1238,48 +1584,18 @@ bool FGraphFormatterBenchmarkRun::SaveManifest(FString& OutError) const
 	Json->SetObjectField(TEXT("original_metrics"), MetricsToJson(OriginalMetrics));
 	Json->SetObjectField(TEXT("source_geometry"), GeometryToJson(OriginalGeometry));
 	Json->SetObjectField(TEXT("original_screenshot"), ScreenshotToJson(OriginalScreenshotFilename, OriginalScreenshotSize));
-	TArray<TSharedPtr<FJsonValue>> RunDiagnosticValues;
-	for (const FString& Diagnostic : Diagnostics)
-	{
-		RunDiagnosticValues.Add(MakeShared<FJsonValueString>(Diagnostic));
-	}
-	Json->SetArrayField(TEXT("diagnostics"), RunDiagnosticValues);
+	Json->SetArrayField(TEXT("diagnostics"), StringsToJsonArray(Diagnostics));
 	TArray<TSharedPtr<FJsonValue>> CandidateValues;
 	for (const FBenchmarkCandidate& Candidate : Candidates)
 	{
-		TSharedPtr<FJsonObject> CandidateJson = MakeShared<FJsonObject>();
-		CandidateJson->SetStringField(TEXT("blind_label"), Candidate.BlindLabel);
-		CandidateJson->SetStringField(TEXT("backend_id"), BackendStableId(Candidate.Backend));
-		CandidateJson->SetStringField(TEXT("backend"), DescribeBackend(Candidate.Backend));
-		CandidateJson->SetBoolField(TEXT("succeeded"), Candidate.bSucceeded);
-		CandidateJson->SetBoolField(TEXT("topology_preserved"), Candidate.bTopologyPreserved);
-		CandidateJson->SetBoolField(TEXT("readability_safety_passed"), Candidate.bReadabilitySafetyPassed);
-		CandidateJson->SetBoolField(TEXT("valid"), Candidate.IsValid());
-		CandidateJson->SetBoolField(TEXT("layout_changed"), Candidate.HasLayoutChange());
-		CandidateJson->SetStringField(TEXT("outcome"), CandidateOutcomeStableId(Candidate.GetOutcome()));
-		CandidateJson->SetNumberField(TEXT("duration_ms"), Candidate.DurationMilliseconds);
-		CandidateJson->SetObjectField(TEXT("metrics"), MetricsToJson(Candidate.Metrics));
-		CandidateJson->SetObjectField(TEXT("geometry"), GeometryToJson(Candidate.Geometry));
-		CandidateJson->SetObjectField(TEXT("configuration"), StringMapToJson(Candidate.Configuration));
-		CandidateJson->SetObjectField(TEXT("numeric_configuration"), NumberMapToJson(Candidate.NumericConfiguration));
-		CandidateJson->SetObjectField(TEXT("telemetry"), NumberMapToJson(Candidate.Telemetry));
-		CandidateJson->SetObjectField(
-			TEXT("screenshot"), ScreenshotToJson(Candidate.ScreenshotFilename, Candidate.ScreenshotSize)
-		);
-		TArray<TSharedPtr<FJsonValue>> DiagnosticValues;
-		for (const FString& Diagnostic : Candidate.Diagnostics)
-		{
-			DiagnosticValues.Add(MakeShared<FJsonValueString>(Diagnostic));
-		}
-		CandidateJson->SetArrayField(TEXT("diagnostics"), DiagnosticValues);
-		CandidateValues.Add(MakeShared<FJsonValueObject>(CandidateJson));
+		CandidateValues.Add(MakeShared<FJsonValueObject>(CandidateToJson(Candidate)));
 	}
 	Json->SetArrayField(TEXT("candidates"), CandidateValues);
-	return SaveJson(FPaths::Combine(ReportDirectory, TEXT("run.json")), Json, OutError);
+	return SaveJson(FPaths::Combine(ReportDirectory, TEXT("run.json")), Json);
 }
 
-bool FGraphFormatterBenchmarkRun::SaveBallot(
-	const TMap<FString, TSet<FString>>& Choices, const bool bMappingRevealed, FString& OutError
+TValueOrError<void, FString> FGraphFormatterBenchmarkRun::SaveBallot(
+	const TMap<FString, TSet<FString>>& Choices, const EBallotMapping Mapping
 ) const
 {
 	IFileManager::Get().MakeDirectory(*ReportDirectory, true);
@@ -1288,7 +1604,7 @@ bool FGraphFormatterBenchmarkRun::SaveBallot(
 	Json->SetStringField(TEXT("run_id"), RunId);
 	Json->SetStringField(TEXT("source_asset"), SourceAssetPath);
 	Json->SetStringField(TEXT("source_graph"), SourceGraphName);
-	Json->SetBoolField(TEXT("mapping_revealed_before_save"), bMappingRevealed);
+	Json->SetBoolField(TEXT("mapping_revealed_before_save"), Mapping == EBallotMapping::Revealed);
 	Json->SetStringField(TEXT("saved_utc"), FDateTime::UtcNow().ToIso8601());
 	const TSharedPtr<FJsonObject> ChoiceJson = MakeShared<FJsonObject>();
 	const TSharedPtr<FJsonObject> ResolvedChoiceJson = MakeShared<FJsonObject>();
@@ -1317,12 +1633,10 @@ bool FGraphFormatterBenchmarkRun::SaveBallot(
 	}
 	Json->SetObjectField(TEXT("choices"), ChoiceJson);
 	Json->SetObjectField(TEXT("resolved_choices"), ResolvedChoiceJson);
-	return SaveJson(FPaths::Combine(ReportDirectory, TEXT("ballot.json")), Json, OutError);
+	return SaveJson(FPaths::Combine(ReportDirectory, TEXT("ballot.json")), Json);
 }
 
-TSharedPtr<FGraphFormatterBenchmarkRun> FGraphFormatterBenchmark::CreateRun(
-	SGraphEditor& SourceEditor, UObject& ContextObject, FString& OutError
-)
+FBenchmarkRunOrError FGraphFormatterBenchmark::CreateRun(SGraphEditor& SourceEditor, UObject& ContextObject)
 {
 	UEdGraph* SourceGraph = SourceEditor.GetCurrentGraph();
 	UBlueprint* SourceBlueprint = Cast<UBlueprint>(&ContextObject);
@@ -1332,82 +1646,96 @@ TSharedPtr<FGraphFormatterBenchmarkRun> FGraphFormatterBenchmark::CreateRun(
 	}
 	if (SourceGraph == nullptr || SourceBlueprint == nullptr)
 	{
-		OutError = TEXT("The active editor is not showing a Blueprint-owned graph.");
-		return nullptr;
+		return MakeError(TEXT("The active editor is not showing a Blueprint-owned graph."));
 	}
-	TSet<UEdGraphNode*> SourceScope;
-	if (!BuildScope(*SourceGraph, SourceScope))
+	if (!BenchmarkScope(*SourceGraph).IsSet())
 	{
-		OutError = TEXT("The active graph is not a supported K2 graph with at least two semantic nodes.");
-		return nullptr;
+		return MakeError(TEXT("The active graph is not a supported K2 graph with at least two semantic nodes."));
 	}
-
 	SGraphPanel* SourcePanel = SourceEditor.GetGraphPanel();
-	if (SourcePanel == nullptr)
-	{
-		OutError = TEXT("The active graph panel is unavailable.");
-		return nullptr;
-	}
+	if (SourcePanel == nullptr) { return MakeError(TEXT("The active graph panel is unavailable.")); }
 	const K2::FGraphGeometrySnapshot SourceGeometry = K2::FGraphGeometrySnapshot::Capture(*SourcePanel);
-	if (!ValidateGeometryForComparison(*SourceGraph, SourceGeometry, OutError)) { return nullptr; }
-
-	return BuildRun(*SourceBlueprint, *SourceGraph, SourceGeometry, true, OutError);
+	TValueOrError<void, FString> Valid = ValidateGeometryForComparison(*SourceGraph, SourceGeometry);
+	if (Valid.HasError()) { return MakeError(Valid.StealError()); }
+	return BuildRun(*SourceBlueprint, *SourceGraph, SourceGeometry, ERunManifest::Write);
 }
 
-TSharedPtr<FGraphFormatterBenchmarkRun> FGraphFormatterBenchmark::CreateHeadlessRun(
-	UBlueprint& SourceBlueprint, UEdGraph& SourceGraph, const K2::FGraphGeometrySnapshot& SourceGeometry, FString& OutError
+FBenchmarkRunOrError FGraphFormatterBenchmark::CreateHeadlessRun(
+	UBlueprint& SourceBlueprint, UEdGraph& SourceGraph, const K2::FGraphGeometrySnapshot& SourceGeometry
 )
-{ return BuildRun(SourceBlueprint, SourceGraph, SourceGeometry, false, OutError); }
+{ return BuildRun(SourceBlueprint, SourceGraph, SourceGeometry, ERunManifest::Skip); }
 
-bool FGraphFormatterBenchmark::Open(SGraphEditor& SourceEditor, UObject& ContextObject, FString& OutError)
+namespace BenchmarkPrivate
 {
-	const TSharedPtr<FGraphFormatterBenchmarkRun> Run = CreateRun(SourceEditor, ContextObject, OutError);
-	if (Run.IsValid())
-	{
-		OpenRunWindow(Run);
-		return true;
-	}
-	if (!OutError.StartsWith(TEXT("Benchmark geometry")) || !FSlateApplication::IsInitialized()) { return false; }
+[[nodiscard]]
+bool IsGeometryNotReady(const FString& Error)
+{ return Error.StartsWith(TEXT("Benchmark geometry")); }
 
-	SGraphPanel* SourcePanel = SourceEditor.GetGraphPanel();
-	if (SourcePanel == nullptr) { return false; }
-	SourcePanel->Update();
-	const TWeakPtr<SGraphEditor> WeakEditor = StaticCastSharedRef<SGraphEditor>(SourceEditor.AsShared());
-	const TWeakObjectPtr<UObject> WeakContext(&ContextObject);
-	const TSharedRef<FDelegateHandle> RetryHandle = MakeShared<FDelegateHandle>();
-	const TSharedRef<int32> RetryAttempts = MakeShared<int32>(0);
-	*RetryHandle = FSlateApplication::Get().OnPostTick().AddLambda(
-		[WeakEditor, WeakContext, RetryHandle, RetryAttempts](float)
-		{
-			const TSharedPtr<SGraphEditor> Editor = WeakEditor.Pin();
-			UObject* Context = WeakContext.Get();
-			if (!Editor.IsValid() || Context == nullptr)
-			{
-				FSlateApplication::Get().OnPostTick().Remove(*RetryHandle);
-				return;
-			}
-			++*RetryAttempts;
-			FString RetryError;
-			const TSharedPtr<FGraphFormatterBenchmarkRun> RetryRun = CreateRun(*Editor, *Context, RetryError);
-			if (RetryRun.IsValid())
-			{
-				FSlateApplication::Get().OnPostTick().Remove(*RetryHandle);
-				OpenRunWindow(RetryRun);
-				return;
-			}
-			if (RetryError.StartsWith(TEXT("Benchmark geometry")) && *RetryAttempts < 2)
-			{
-				if (SGraphPanel* Panel = Editor->GetGraphPanel()) { Panel->Update(); }
-				return;
-			}
-			FSlateApplication::Get().OnPostTick().Remove(*RetryHandle);
-			FMessageDialog::Open(
-				EAppMsgType::Ok,
-				FText::FromString(FString::Printf(TEXT("Graph Formatter comparison could not start.\n\n%s"), *RetryError))
-			);
-		}
+constexpr int32 MaximumGeometryRetries = 2;
+
+struct FOpenRetry
+{
+	TWeakPtr<SGraphEditor> Editor;
+	TWeakObjectPtr<UObject> Context;
+	TSharedRef<FDelegateHandle> Handle = MakeShared<FDelegateHandle>();
+	int32 Attempts = 0;
+};
+
+void StopRetry(const FOpenRetry& Retry) { FSlateApplication::Get().OnPostTick().Remove(*Retry.Handle); }
+
+void RetryOpen(const TSharedRef<FOpenRetry>& Retry)
+{
+	const TSharedPtr<SGraphEditor> Editor = Retry->Editor.Pin();
+	UObject* Context = Retry->Context.Get();
+	if (!Editor.IsValid() || Context == nullptr)
+	{
+		StopRetry(*Retry);
+		return;
+	}
+	++Retry->Attempts;
+	FBenchmarkRunOrError Run = FGraphFormatterBenchmark::CreateRun(*Editor, *Context);
+	if (Run.HasValue())
+	{
+		StopRetry(*Retry);
+		OpenRunWindow(Run.GetValue());
+		return;
+	}
+	if (IsGeometryNotReady(Run.GetError()) && Retry->Attempts < MaximumGeometryRetries)
+	{
+		if (SGraphPanel* Panel = Editor->GetGraphPanel()) { Panel->Update(); }
+		return;
+	}
+	StopRetry(*Retry);
+	FMessageDialog::Open(
+		EAppMsgType::Ok,
+		FText::FromString(FString::Printf(TEXT("Graph Formatter comparison could not start.\n\n%s"), *Run.GetError()))
 	);
-	OutError.Reset();
-	return true;
+}
+
+void ScheduleOpenRetry(SGraphEditor& SourceEditor, UObject& ContextObject)
+{
+	const TSharedRef<FOpenRetry> Retry = MakeShared<FOpenRetry>();
+	Retry->Editor = StaticCastSharedRef<SGraphEditor>(SourceEditor.AsShared());
+	Retry->Context = &ContextObject;
+	*Retry->Handle = FSlateApplication::Get().OnPostTick().AddLambda([Retry](float) { RetryOpen(Retry); });
+}
+} // namespace BenchmarkPrivate
+
+TValueOrError<void, FString> FGraphFormatterBenchmark::Open(SGraphEditor& SourceEditor, UObject& ContextObject)
+{
+	FBenchmarkRunOrError Run = CreateRun(SourceEditor, ContextObject);
+	if (Run.HasValue())
+	{
+		OpenRunWindow(Run.GetValue());
+		return MakeValue();
+	}
+	SGraphPanel* SourcePanel = SourceEditor.GetGraphPanel();
+	if (!IsGeometryNotReady(Run.GetError()) || !FSlateApplication::IsInitialized() || SourcePanel == nullptr)
+	{
+		return MakeError(Run.StealError());
+	}
+	SourcePanel->Update();
+	ScheduleOpenRetry(SourceEditor, ContextObject);
+	return MakeValue();
 }
 } // namespace GraphFormatter::Benchmark

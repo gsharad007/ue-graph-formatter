@@ -1,12 +1,62 @@
-﻿/*---------------------------------------------------------------------------------------------
+/*---------------------------------------------------------------------------------------------
  *  Copyright (c) Howaajin. All rights reserved.
  *  Licensed under the MIT License. See License in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
 #include "PriorityPositioningStrategy.h"
-#include "FormatterGraph.h"
-#include "FormatterSettings.h"
 #include "EvenlyPlaceStrategy.h"
+#include "FormatterGraph.h"
+
+namespace
+{
+enum class EPrioritySlotFit : uint8
+{
+	Fits,
+	Overlaps,
+};
+
+struct FPrioritySlot
+{
+	EPrioritySlotFit Fit = EPrioritySlotFit::Fits;
+	float Y = 0.0f;
+	float Barycenter = 0.0f;
+};
+
+struct FPriorityNeighbours
+{
+	const FFormatterNode* Previous = nullptr;
+	const FFormatterNode* Next = nullptr;
+};
+
+[[nodiscard]]
+FPriorityNeighbours FindPriorityNeighbours(const TArray<FFormatterNode*>& Slots, const int32 Index)
+{
+	FPriorityNeighbours Result;
+	if (Slots.IsValidIndex(Index - 1)) { Result.Previous = Slots[Index - 1]; }
+	if (Slots.IsValidIndex(Index + 1)) { Result.Next = Slots[Index + 1]; }
+	return Result;
+}
+
+[[nodiscard]]
+FPrioritySlot FitPriorityNodeInSlot(
+	const FPriorityNeighbours& Neighbours, const FFormatterNode& Node, const float Barycenter, const float NodeGap
+)
+{
+	const FFormatterNode* Previous = Neighbours.Previous;
+	const FFormatterNode* Next = Neighbours.Next;
+	if (Previous == nullptr && Next == nullptr) { return { EPrioritySlotFit::Fits, Barycenter, Barycenter }; }
+	const float MostDown = Next != nullptr ? Next->GetPosition().Y - Node.Size.Y - NodeGap : 0.0f;
+	const float MostUp = Previous != nullptr ? Previous->GetPosition().Y + Previous->Size.Y + NodeGap : 0.0f;
+	if (Previous == nullptr) { return { EPrioritySlotFit::Fits, FMath::Min(Barycenter, MostDown), Barycenter }; }
+	if (Next == nullptr) { return { EPrioritySlotFit::Fits, FMath::Max(MostUp, Barycenter), Barycenter }; }
+	if (MostDown < MostUp)
+	{
+		const float Overlap = MostUp - MostDown;
+		return { EPrioritySlotFit::Overlaps, Overlap, MostDown + Overlap / 2.0f };
+	}
+	return { EPrioritySlotFit::Fits, FMath::Clamp(Barycenter, MostUp, MostDown), Barycenter };
+}
+} // namespace
 
 static FBox2D PlaceNodeInLayer(TArray<FFormatterNode*>& Layer)
 {
@@ -48,54 +98,6 @@ static bool GetBarycenter(FFormatterNode* Node, EEdGraphPinDirection Direction, 
 	return true;
 }
 
-static bool GetClosestPositionToBarycenter(
-	const TArray<FFormatterNode*>& Slots, int32 Previous, int32 Next, FFormatterNode* Node, float& Barycenter, float& Y
-)
-{
-	const UFormatterSettings& Settings = *GetDefault<UFormatterSettings>();
-	FFormatterNode* PreviousNode = nullptr;
-	bool bUpFree = false;
-	if (Previous < 0 || Slots[Previous] == nullptr) { bUpFree = true; }
-	else
-	{
-		PreviousNode = Slots[Previous];
-	}
-	FFormatterNode* NextNode = nullptr;
-	bool bDownFree = false;
-	if (Next >= Slots.Num() || Slots[Next] == nullptr) { bDownFree = true; }
-	else
-	{
-		NextNode = Slots[Next];
-	}
-	if (bUpFree && bDownFree)
-	{
-		Y = Barycenter;
-		return true;
-	}
-	if (bUpFree)
-	{
-		const float MostDown = NextNode->GetPosition().Y - Node->Size.Y - Settings.VerticalSpacing;
-		Y = FMath::Min(Barycenter, MostDown);
-		return true;
-	}
-	if (bDownFree)
-	{
-		const float MostUp = PreviousNode->GetPosition().Y + PreviousNode->Size.Y + Settings.VerticalSpacing;
-		Y = FMath::Max(MostUp, Barycenter);
-		return true;
-	}
-	const float MostDown = NextNode->GetPosition().Y - Node->Size.Y - Settings.VerticalSpacing;
-	const float MostUp = PreviousNode->GetPosition().Y + PreviousNode->Size.Y + Settings.VerticalSpacing;
-	if (MostDown < MostUp)
-	{
-		Y = MostUp - MostDown;
-		Barycenter = MostDown + Y / 2.0f;
-		return false;
-	}
-	Y = FMath::Clamp(Barycenter, MostUp, MostDown);
-	return true;
-}
-
 static void ShiftInLayer(TArray<FFormatterNode*> Slots, int32 Index, float Distance)
 {
 	for (int32 i = 0; i < Index; i++)
@@ -110,97 +112,76 @@ static void ShiftInLayer(TArray<FFormatterNode*> Slots, int32 Index, float Dista
 	}
 }
 
-static void PositioningSweep(
-	TArray<TArray<FFormatterNode*>>& InLayeredNodes, EEdGraphPinDirection Direction, const TArray<FBox2D>& LayersBound
+static void PlacePriorityLayer(
+	const TArray<FFormatterNode*>& CurrentLayer, EEdGraphPinDirection Direction, const FBox2D& LayerBound, const float NodeGap
 )
 {
-	int32 StartIndex, EndIndex, Step;
-	if (Direction == EGPD_Input)
+	TArray<FFormatterNode*> Slots;
+	Slots.SetNumZeroed(CurrentLayer.Num());
+	TArray<FFormatterNode*> PriorityList = CurrentLayer;
+	for (auto Node : CurrentLayer)
 	{
-		StartIndex = 1;
-		EndIndex = InLayeredNodes.Num();
-		Step = 1;
+		Node->PositioningPriority = Node->CalcPriority(Direction);
 	}
-	else
+	PriorityList.Sort([](const FFormatterNode& A, const FFormatterNode& B)
+					  { return A.PositioningPriority > B.PositioningPriority; });
+	for (auto Node : PriorityList)
 	{
-		StartIndex = InLayeredNodes.Num() - 2;
-		EndIndex = -1;
-		Step = -1;
-	}
-	for (int32 i = StartIndex; i != EndIndex; i += Step)
-	{
-		auto CurrentLayer = InLayeredNodes[i];
-		auto PreviousLayer = InLayeredNodes[i - Step];
-		TArray<FFormatterNode*> Slots;
-		Slots.SetNumZeroed(CurrentLayer.Num());
-		TArray<FFormatterNode*> PriorityList = CurrentLayer;
-		for (auto Node : CurrentLayer)
+		float Barycenter;
+		const bool IsConnected = GetBarycenter(Node, Direction, Barycenter);
+		FVector2D Position = IsConnected ? LayerBound.Min : LayerBound.Max - FVector2D(Node->Size.X, 0);
+		const int32 Index = CurrentLayer.Find(Node);
+		const FPrioritySlot Slot = FitPriorityNodeInSlot(FindPriorityNeighbours(Slots, Index), *Node, Barycenter, NodeGap);
+		if (Slot.Fit == EPrioritySlotFit::Fits) { Position.Y = Slot.Y; }
+		else
 		{
-			Node->PositioningPriority = Node->CalcPriority(Direction);
+			ShiftInLayer(Slots, Index, Slot.Y / 2.0f);
+			Position.Y = Slot.Barycenter;
 		}
-		PriorityList.Sort([](const FFormatterNode& A, const FFormatterNode& B)
-						  { return A.PositioningPriority > B.PositioningPriority; });
-		FVector2D Position;
-		for (auto Node : PriorityList)
-		{
-			float Barycenter;
-			const bool IsConnected = GetBarycenter(Node, Direction, Barycenter);
-			if (IsConnected) { Position = LayersBound[i].Min; }
-			else
-			{
-				Position = LayersBound[i].Max - FVector2D(Node->Size.X, 0);
-			}
-			const int32 Index = CurrentLayer.Find(Node);
-			const int32 Previous = Index - 1;
-			const int32 Next = Index + 1;
-			float OutY;
-			if (GetClosestPositionToBarycenter(Slots, Previous, Next, Node, Barycenter, OutY)) { Position.Y = OutY; }
-			else
-			{
-				ShiftInLayer(Slots, Index, OutY / 2.0f);
-				Position.Y = Barycenter;
-			}
-			Slots[Index] = Node;
-			Node->SetPosition(Position);
-		}
+		Slots[Index] = Node;
+		Node->SetPosition(Position);
 	}
 }
 
-FPriorityPositioningStrategy::FPriorityPositioningStrategy(TArray<TArray<FFormatterNode*>>& InLayeredNodes)
+static void PositioningSweep(
+	TArray<TArray<FFormatterNode*>>& InLayeredNodes,
+	EEdGraphPinDirection Direction,
+	const TArray<FBox2D>& LayersBound,
+	const float NodeGap
+)
+{
+	const int32 StartIndex = Direction == EGPD_Input ? 1 : InLayeredNodes.Num() - 2;
+	const int32 EndIndex = Direction == EGPD_Input ? InLayeredNodes.Num() : -1;
+	const int32 Step = Direction == EGPD_Input ? 1 : -1;
+	for (int32 i = StartIndex; i != EndIndex; i += Step)
+	{
+		PlacePriorityLayer(InLayeredNodes[i], Direction, LayersBound[i], NodeGap);
+	}
+}
+
+FPriorityPositioningStrategy::FPriorityPositioningStrategy(
+	TArray<TArray<FFormatterNode*>>& InLayeredNodes, const FFormatterLayoutSettings& Settings
+)
 	: IPositioningStrategy(InLayeredNodes)
 {
 	if (InLayeredNodes.Num() < 2)
 	{
-		FEvenlyPlaceStrategy LeftToRightPositioningStrategy(InLayeredNodes);
+		FEvenlyPlaceStrategy LeftToRightPositioningStrategy(InLayeredNodes, Settings);
 		TotalBound = LeftToRightPositioningStrategy.GetTotalBound();
 		return;
 	}
-	ensure(InLayeredNodes[0].Num() > 0);
-	FFormatterNode* FirstNode = InLayeredNodes[0][0];
+	FFormatterNode* FirstNode = FindFirstNode(InLayeredNodes);
+	if (FirstNode == nullptr) { return; }
 	const FVector2D OldPosition = FirstNode->GetPosition();
-	const auto LayersBound = FFormatterGraph::CalculateLayersBound(InLayeredNodes);
+	const FVector2D LayerGap = Settings.LayerGap(EFormatterLayoutDirection::Horizontal, EFormatterGraphKind::Ordinary);
+	const auto LayersBound = FFormatterGraph::CalculateLayersBound(InLayeredNodes, LayerGap);
 	for (auto& Layer : InLayeredNodes)
 	{
 		PlaceNodeInLayer(Layer);
 	}
-	PositioningSweep(InLayeredNodes, EGPD_Input, LayersBound);
-	PositioningSweep(InLayeredNodes, EGPD_Output, LayersBound);
-	PositioningSweep(InLayeredNodes, EGPD_Input, LayersBound);
-
-	FBox2D Bound(ForceInit);
-	const FVector2D NewPosition = FirstNode->GetPosition();
-	for (int32 i = 0; i < InLayeredNodes.Num(); i++)
-	{
-		const FVector2D Offset = OldPosition - NewPosition;
-		for (auto Node : InLayeredNodes[i])
-		{
-			Node->SetPosition(Node->GetPosition() + Offset);
-			if (Bound.bIsValid) { Bound += FBox2D(Node->GetPosition(), Node->GetPosition() + Node->Size); }
-			else
-			{
-				Bound = FBox2D(Node->GetPosition(), Node->GetPosition() + Node->Size);
-			}
-		}
-	}
-	TotalBound = Bound;
+	const float NodeGap = Settings.VerticalSpacing;
+	PositioningSweep(InLayeredNodes, EGPD_Input, LayersBound, NodeGap);
+	PositioningSweep(InLayeredNodes, EGPD_Output, LayersBound, NodeGap);
+	PositioningSweep(InLayeredNodes, EGPD_Input, LayersBound, NodeGap);
+	TotalBound = ShiftLayersAndBound(InLayeredNodes, OldPosition - FirstNode->GetPosition());
 }

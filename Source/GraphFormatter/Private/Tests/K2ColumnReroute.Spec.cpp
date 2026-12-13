@@ -17,8 +17,6 @@
 
 namespace GraphFormatter::K2::ColumnRerouteTests
 {
-// Two columns sit between a source at X 0 and a destination at X 900. Column A owns X 200..400
-// and has a node below the lane; column B owns X 550..700 and has a node above it.
 const FVector2D ColumnA{ 200.0, 400.0 };
 const FVector2D ColumnB{ 550.0, 700.0 };
 const FBox2D NodeInColumnA{
@@ -73,10 +71,6 @@ FReroutePlan PlanEdge(const FRerouteEdge& Edge) const
 	return FK2RerouteRouter::Plan(MakeArrayView(&Edge, 1), Obstacles, Scope, Settings, 16.0);
 }
 
-/**
- * A wire from a knot right of both columns back to a knot left of them. Both endpoint knots are
- * obstacles, so a lane on the endpoints' own row would pass through them.
- */
 FRerouteEdge MakeBackwardEdge()
 {
 	UK2Node_Knot* Late = AddKnot(FVector2D{ 900.0, 88.0 });
@@ -108,7 +102,6 @@ FRerouteEdge MakeBackwardEdge()
 	return Edge;
 }
 
-/** Index of the first waypoint at (X, LaneY), or INDEX_NONE. */
 static int32 FindKnot(const TArray<FVector2D>& Waypoints, const double X, const double LaneY)
 {
 	return Waypoints.IndexOfByPredicate(
@@ -250,8 +243,6 @@ void FK2ColumnRerouteSpec::Define()
 	It(TEXT("Given a clear gutter nearer than the outer channels when a backward wire is planned then it runs in the gutter"),
 	   [this]()
 	   {
-		   // Far blockers push the generic channels to Y -680 and 880; Y 400 is clear of every
-		   // obstacle's 48-unit clearance, the nearest being column A's node ending at 300.
 		   for (const FBox2D& Blocker : {
 					FBox2D{ FVector2D{ 300.0, -600.0 }, FVector2D{ 350.0, -500.0 } },
 					FBox2D{ FVector2D{ 300.0, 700.0 },  FVector2D{ 350.0, 800.0 }  }

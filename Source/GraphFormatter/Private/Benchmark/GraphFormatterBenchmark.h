@@ -8,6 +8,7 @@
 #include "Benchmark/GraphFormatterBenchmarkMetrics.h"
 #include "CoreMinimal.h"
 #include "K2/GraphGeometrySnapshot.h"
+#include "Templates/ValueOrError.h"
 #include "UObject/GCObject.h"
 
 class SGraphEditor;
@@ -29,7 +30,23 @@ enum class EBenchmarkCandidateOutcome : uint8
 	ValidLayoutChange,
 	SafeNoOp,
 	Invalid,
+	Unsupported,
 };
+
+enum class EBallotMapping : uint8
+{
+	Hidden,
+	Revealed,
+};
+
+enum class ELayoutChange : uint8
+{
+	Unchanged,
+	Changed,
+};
+
+[[nodiscard]]
+ELayoutChange DetectLayoutChange(const UEdGraph& Original, const UEdGraph& Candidate);
 
 [[nodiscard]]
 const TCHAR* DescribeBackend(EFormatterBackend Backend) noexcept;
@@ -47,11 +64,13 @@ struct FBenchmarkCandidate
 	UEdGraph* Graph = nullptr;
 	K2::FGraphGeometrySnapshot Geometry;
 	FGraphQualityMetrics Metrics;
+	ELayoutChange LayoutChange = ELayoutChange::Unchanged;
 	double DurationMilliseconds = 0.0;
 	bool bSucceeded = false;
 	bool bTopologyPreserved = false;
-	/** False when rendered metrics show a hard readability regression relative to the original. */
 	bool bReadabilitySafetyPassed = true;
+	// The backend does not handle this input (for example a graph with no execution root); that is not a layout failure.
+	bool bUnsupportedInput = false;
 	FString ScreenshotFilename;
 	FIntPoint ScreenshotSize = FIntPoint::ZeroValue;
 	TMap<FString, FString> Configuration;
@@ -64,21 +83,17 @@ struct FBenchmarkCandidate
 	{ return bSucceeded && bTopologyPreserved && bReadabilitySafetyPassed; }
 
 	[[nodiscard]]
-	bool HasLayoutChange() const noexcept
-	{
-		return Metrics.MovedSemanticNodeCount > 0 || Metrics.MovedRerouteNodeCount > 0
-			|| Metrics.AddedRerouteNodeCount > 0;
-	}
-
-	[[nodiscard]]
 	EBenchmarkCandidateOutcome GetOutcome() const noexcept
 	{
-		if (!IsValid()) { return EBenchmarkCandidateOutcome::Invalid; }
-		return HasLayoutChange() ? EBenchmarkCandidateOutcome::ValidLayoutChange : EBenchmarkCandidateOutcome::SafeNoOp;
+		if (!IsValid())
+		{
+			return bUnsupportedInput ? EBenchmarkCandidateOutcome::Unsupported : EBenchmarkCandidateOutcome::Invalid;
+		}
+		return LayoutChange == ELayoutChange::Changed ? EBenchmarkCandidateOutcome::ValidLayoutChange
+													  : EBenchmarkCandidateOutcome::SafeNoOp;
 	}
 };
 
-/** Owns read-only transient Blueprint copies for one source-preserving, blinded comparison run. */
 class FGraphFormatterBenchmarkRun final
 	: public FGCObject
 	, public TSharedFromThis<FGraphFormatterBenchmarkRun>
@@ -88,6 +103,7 @@ public:
 	FString SourceAssetPath;
 	FString SourceGraphName;
 	FString ReportDirectory;
+	int32 CellSize = 0;
 	TObjectPtr<UBlueprint> OriginalBlueprint;
 	UEdGraph* OriginalGraph = nullptr;
 	K2::FGraphGeometrySnapshot OriginalGeometry;
@@ -101,35 +117,34 @@ public:
 	virtual FString GetReferencerName() const override;
 
 	[[nodiscard]]
-	bool SaveBallot(const TMap<FString, TSet<FString>>& Choices, bool bMappingRevealed, FString& OutError) const;
+	TValueOrError<void, FString> SaveBallot(const TMap<FString, TSet<FString>>& Choices, EBallotMapping Mapping) const;
 
 	[[nodiscard]]
-	bool SaveManifest(FString& OutError) const;
+	TValueOrError<void, FString> SaveManifest() const;
 
-	/** Recaptures the original and every candidate pane, then recomputes metrics from real Slate geometry. */
 	[[nodiscard]]
-	bool RefreshRenderedResults(TConstArrayView<TSharedPtr<SGraphEditor>> GraphEditors, FString& OutError);
+	TValueOrError<void, FString> RefreshRenderedResults(TConstArrayView<TSharedPtr<SGraphEditor>> GraphEditors);
 };
+
+using FBenchmarkRunOrError = TValueOrError<TSharedRef<FGraphFormatterBenchmarkRun>, FString>;
 
 class FGraphFormatterBenchmark
 {
 public:
-	/** Opens a blinded original plus A/B/C/D judge window. The source Blueprint is never modified. */
 	[[nodiscard]]
-	static bool Open(SGraphEditor& SourceEditor, UObject& ContextObject, FString& OutError);
+	static TValueOrError<void, FString> Open(SGraphEditor& SourceEditor, UObject& ContextObject);
 
-	/** Creates the transient run without Slate UI; used by automation tests. */
 	[[nodiscard]]
-	static TSharedPtr<FGraphFormatterBenchmarkRun> CreateRun(SGraphEditor& SourceEditor, UObject& ContextObject, FString& OutError);
+	static FBenchmarkRunOrError CreateRun(SGraphEditor& SourceEditor, UObject& ContextObject);
 
-	/** Runs the same backends from supplied headless geometry without writing report files. */
 	[[nodiscard]]
-	static TSharedPtr<FGraphFormatterBenchmarkRun> CreateHeadlessRun(
-		UBlueprint& SourceBlueprint, UEdGraph& SourceGraph, const K2::FGraphGeometrySnapshot& SourceGeometry, FString& OutError
+	static FBenchmarkRunOrError CreateHeadlessRun(
+		UBlueprint& SourceBlueprint, UEdGraph& SourceGraph, const K2::FGraphGeometrySnapshot& SourceGeometry
 	);
 
-	/** Rejects misleading benchmark snapshots while allowing disconnected test graphs to have no pin anchors. */
 	[[nodiscard]]
-	static bool ValidateGeometryForComparison(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry, FString& OutError);
+	static TValueOrError<void, FString> ValidateGeometryForComparison(
+		const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry
+	);
 };
 } // namespace GraphFormatter::Benchmark

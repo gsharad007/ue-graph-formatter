@@ -4,7 +4,7 @@
 > one constraint ruleset with a Document and a Tidy style, no comparison gate or fallback.
 
 This document is the source-of-truth behavioral contract for Blueprint/K2
-formatting in Labrador. The checked-in [`Labrador/.graphformatter`](../../../../.graphformatter)
+formatting in Labrador. The checked-in [`Labrador/.graph-format`](../../../../.graph-format)
 file selects the project policy in the same way that `.clang-format` selects a
 source-formatting policy. Editor preferences remain useful for local experiments,
 but the project style wins while **Use Project Formatting Style** is enabled.
@@ -16,11 +16,13 @@ but the project style wins while **Use Project Formatting Style** is enabled.
    independently safe subset of its moves, only when the readability gate finds no
    new protected defect. A rejected candidate is a deliberate no-op with a
    diagnostic; it is not permission to apply a known-worse drawing.
-2. **Keep semantics and presentation separate.** **Format Graph** may move nodes
+2. **Keep semantics and presentation separate.** Formatting may move nodes
    and resize affected comments, but it does not add, remove, or reconnect semantic
-   nodes. **Format + Route Wires** may additionally add formatter-owned
-   `UK2Node_Knot` presentation nodes. Formatter-owned reroute chains collapse to
-   their original logical edge for topology comparison.
+   nodes. Routing (**+ Route Wires**, or `RouteWiresOnFormat = true`) may
+   additionally add formatter-owned `UK2Node_Knot` presentation nodes and, with
+   `ReplaceAuthoredReroutes = true`, replace author data reroute nets by direct
+   links. Reroute chains collapse to their original logical edge for topology
+   comparison.
 3. **Treat execution islands as document subsections.** A subsection is an
    execution-only weakly connected component, normally rooted at an event,
    callback, function entry, or other node with execution output and no linked
@@ -59,8 +61,8 @@ but the project style wins while **Use Project Formatting Style** is enabled.
 9. **Do not insert `Sequence` during formatting.** Adding a `Sequence` can change
    control-flow semantics and debugging order. It belongs in a separate,
    explicitly requested semantic-refactor command with its own proof and undo
-   boundary. `AllowSequenceInsertion=true` is therefore rejected by the style
-   loader.
+   boundary. No style key can turn it on; the removed key
+   `AllowSequenceInsertion = true` is rejected by the style loader.
 10. **Require determinism and a constrained fixed point.** Canonical Reflow
     rebuilds its complete plan in memory until a second build returns the same
     positions. Preserve Human Layout rebuilds its preferred plan after each
@@ -168,19 +170,31 @@ decision, not a relaxation of a protected safety gate.
 
 ## Project style
 
-Version 1 accepts these rules:
+Version 1 accepts these rules. Every formatting value comes from `.graph-format` files; there are
+no per-user settings. `GraphFormatter.ShowSettings [/Game/Folder]` in the editor prints every key
+with its value, source, default and help; `Labrador/.graph-format` lists all of them
+([no per-user settings](FORMATTING_STYLES.md#no-per-user-settings-owner-2026-12-09)).
 
 | Rule | Meaning |
 |---|---|
 | `LayoutMode` | `CanonicalReflow` or `PreserveHumanLayout`. |
-| `MinimumColumnGapCells` | Minimum whole major-grid cells between execution columns. |
-| `MinimumProviderGapCells` | Minimum whole major-grid cells around pure providers. |
-| `SubsectionGapCells` | Minimum whole major-grid cells between complete subsection bounds. |
+| `PreserveLayoutMethod` | With `PreserveHumanLayout`: `RebuildEachGroup` (default) or `MinimalMoves`; was the console switch `GraphFormatter.Layout.PreserveLayoutUsesReflowRules`. |
+| `ColumnGap` | Graph units between execution columns, at least one cell. Replaces `MinimumColumnGapCells` (only `1` still loads, with a note). Labrador: 160. |
+| `DataNodeGapCells` (earlier `MinimumDataNodeGapCells`, `MinimumProviderGapCells`) | Whole major-grid cells around data nodes (nodes with no exec pins). |
+| `CellSize`, `CommentPadding`, `ObstacleClearance`, `RouteSearchStep` | Graph units. Labrador: 128, 64, 48, 32. |
+| `GridSnap`, `CrossingReductionSweeps`, `WorkBudgetPerPass`, `RouteDataWires`, `LongDataWireColumns` | Per-user editor settings until 2026-12-09. |
+| `GenericAlgorithm`, `GenericLayerGap`, `GenericNodeGap`, `GenericCommentPadding`, `GenericCrossingReductionSweeps`, `GenericGroupBlueprintInputs`, `GenericInputGroupSpacingScale` | The generic layout (non-Blueprint graphs, and Blueprint selections the Blueprint layout cannot take); per-user editor settings until 2026-12-09. |
+| `EventGroupGridCells` (earlier `SubsectionGapCells`) | Whole major-grid cells between complete event group bounds; with `EventGroupMinGapCells` above 0, the spacing of the lines a later group starts on. |
+| `EventGroupMinGapCells` (earlier `SubsectionMinGapCells`) | 0: a fixed `EventGroupGridCells` gap. N: a later group starts on the next `EventGroupGridCells` line at least N cells below the previous one. Labrador: 2. |
+| `BoundEventColumn` | `Origin` (default): delegate wires move no subsection. `BeforeBinder`: a bound event read after its binder ends one cell left of the Bind node. |
+| `BoundEventOrder` | `AfterBinder` (default since 2026-12-11; replaces the `BoundEventAfterBindNode` experiment): an event bound by a Bind node in another event group comes right after that group. `EntryOrder`: the event keeps its `EntryOrder` place. |
 | `RouteWiresOnFormat` | Whether ordinary formatting may invoke topology-changing rerouting. Labrador sets this `true` (owner decision 2026-11-27). |
-| `RequireFixedPoint` | Require the selected layout mode to converge in memory before mutation. |
-| `AllowSequenceInsertion` | Reserved semantic-refactor policy; version 1 rejects `true`. |
+| `ReplaceAuthoredReroutes` (earlier `CleanUpReroutes`) | A routed Canonical Reflow format first replaces author data reroute nets by direct links, in the same Undo step; the router then adds reroutes for the new layout. Commented, snapped and exec reroutes stay. Labrador sets this `true` (owner, 2026-12-07); a folder file can set it `false`. |
+| `RequireStableResult` (earlier `RequireFixedPoint`) | Require the selected layout mode to give the same layout when formatted again in memory, before the graph changes. |
+| `AllowSequenceInsertion` | Removed 2026-12-09. `false` loads with a note to delete the line; `true` is rejected. |
 | `InheritParentConfig`, `DisableFormat` | Per-folder lookup and opt-out; see [document rules](DOCUMENT_LAYOUT_RULES.md#style-files). |
-| `SubsectionOrder`, `EntryOrder`, `AlignSubsectionBounds`, `SubsectionDataFlow`, `DocumentOrigin`, `InputLayout`, `BranchSliceGapCells`, `ColumnReroutes`, `MaxRerouteKnotsPerWire` | Document rules R2-R8; see [document rules](DOCUMENT_LAYOUT_RULES.md). |
+| `EventGroupOrder`, `EntryOrder`, `AlignEventGroupBounds`, `EventGroupDataFlow`, `DocumentOrigin`, `InputLayout`, `BranchPathGapCells`, `ColumnReroutes`, `MaxReroutesPerWire`, `LaneBranchReroute`, `LaneReroutes`, `WireModel`, `LaneRowSpacing` | Document rules R2-R8; see [document rules](DOCUMENT_LAYOUT_RULES.md) and [names](FORMATTING_STYLES.md#names-owner-request-2026-12-09) for the keys renamed on 2026-12-09. |
+| `BranchPathClearsOverlapsOnly`, `BranchPathPacking`, `JoinedNodesOnMainLineSide`, `UnwiredExecInputBesideReader`, `EndNodesOnPinRows`, `NestedCommentsGrowParents`, `CommentSplitSkipsRerouteOnlyParts`, `AuthoredRerouteStaysInComment`, `LaneMaxDistanceCells`, `LaneEndsAtPreviousColumn`, `WiresFromOnePinShareLane`, `SharedLaneSingleSide`, `LaneClearsOnlyNearReroutes`, `LaneClimbsToUpperReaders`, `LaneBundlesFromOneNode`, `ReserveRowsForDataWires`, `NearMissWireTakesLane`, `LaneEndsWithCornerReroute`, `CornerClimbInColumnGap` | Console switches until 2026-12-09, now file keys with the same defaults; `LaneRulePreset` (old) sets the four lane keys. See ShowSettings for one-line help. |
 
 Unknown rules, unsupported versions, invalid values, and semantic Sequence
 insertion fail closed before graph mutation. Safety invariants are not
