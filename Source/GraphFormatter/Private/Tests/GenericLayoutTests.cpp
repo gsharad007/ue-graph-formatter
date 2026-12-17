@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See LICENSE in the plugin root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "FormatterGraph.h"
 
@@ -62,13 +59,12 @@ private:
 
 FFormatterPin* AddNativePin(FFormatterNode& Node, const EFormatterPinDirection Direction, const FVector2D Offset)
 {
-	FFormatterPin* Pin = new FFormatterPin();
+	TUniquePtr<FFormatterPin> Pin = MakeUnique<FFormatterPin>();
 	Pin->Guid = FGuid::NewGuid();
 	Pin->Direction = Direction;
 	Pin->OwningNode = &Node;
 	Pin->NodeOffset = Offset;
-	Node.AddPin(Pin);
-	return Pin;
+	return Node.AddPin(MoveTemp(Pin));
 }
 
 void ConnectNative(FFormatterNode& From, FFormatterNode& To)
@@ -367,7 +363,7 @@ private:
 [[nodiscard]]
 TMap<void*, FBox2D> FormatAdapterGraph(const TSet<UEdGraphNode*>& Nodes)
 {
-	const TUniquePtr<FFormatterGraph> Graph(UEGraphAdapter::Build(Nodes, FFormatterGraphConfig()));
+	const TUniquePtr<FFormatterGraph> Graph = UEGraphAdapter::Build(Nodes, FFormatterGraphConfig());
 	Graph->Format();
 	return Graph->GetBoundMap();
 }

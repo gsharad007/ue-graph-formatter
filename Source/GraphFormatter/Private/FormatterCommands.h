@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #pragma once
 
@@ -30,7 +27,6 @@ public:
 	TSharedPtr<FUICommandInfo> TidyGraphWithRouting;
 	TSharedPtr<FUICommandInfo> TidyGraphKeepWires;
 
-	TSharedPtr<FUICommandInfo> CompareFormatters;
 	TSharedPtr<FUICommandInfo> StraightenConnections;
 	TSharedPtr<FUICommandInfo> PlaceBlock;
 	virtual void RegisterCommands() override;

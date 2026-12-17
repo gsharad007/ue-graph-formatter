@@ -18,8 +18,7 @@ In the Blueprint editor toolbar (icons only; hover for the name):
 | Button | What it does |
 |---|---|
 | Format Graph | Lays out the graph (or the selected nodes) with the folder's rules. |
-| Format arrow | + Route Wires (add reroute nodes), Without New Reroutes, + Local Variables (disabled, not implemented), Compare A/B/C/D. |
-| Compare A/B/C/D | Opens a blind side-by-side of four formatters on a copy. Your graph is not changed. |
+| Format arrow | + Route Wires (add reroute nodes), Without New Reroutes, + Local Variables (disabled, not implemented). |
 | Tidy Graph (broom) | Keeps each event group where you put it and repairs overlaps and wires. |
 | Tidy arrow | The same three wire choices for Tidy. |
 | Flat Spline Rendering | Draws wires the other way from the folder's `WireDrawing` rule. Moves nothing. This editor session only; nothing is saved. |

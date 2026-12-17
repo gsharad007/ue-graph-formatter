@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "FormatterGraph.h"
 
@@ -52,32 +49,33 @@ FFormatterNode::FFormatterNode(const FFormatterNode& Other)
 	, Size(Other.Size)
 	, PathDepth(Other.PathDepth)
 	, IndexInLayer(Other.IndexInLayer)
+	, PositioningPriority(Other.PositioningPriority)
 	, Position(Other.Position)
 {
-	if (Other.SubGraph != nullptr) { SubGraph = Other.SubGraph->Clone(); }
-	else
+	if (Other.SubGraph != nullptr)
 	{
-		SubGraph = nullptr;
+		SubGraphStorage = Other.SubGraph->Clone();
+		SubGraph = SubGraphStorage.Get();
 	}
 	for (auto Pin : Other.InPins)
 	{
-		auto NewPin = new FFormatterPin;
+		auto NewPin = MakeUnique<FFormatterPin>();
 		NewPin->Guid = Pin->Guid;
 		NewPin->OriginalPin = Pin->OriginalPin;
 		NewPin->Direction = Pin->Direction;
 		NewPin->OwningNode = this;
 		NewPin->NodeOffset = Pin->NodeOffset;
-		InPins.Add(NewPin);
+		InPins.Add(StorePin(MoveTemp(NewPin)));
 	}
 	for (auto Pin : Other.OutPins)
 	{
-		auto NewPin = new FFormatterPin;
+		auto NewPin = MakeUnique<FFormatterPin>();
 		NewPin->Guid = Pin->Guid;
 		NewPin->OriginalPin = Pin->OriginalPin;
 		NewPin->Direction = Pin->Direction;
 		NewPin->OwningNode = this;
 		NewPin->NodeOffset = Pin->NodeOffset;
-		OutPins.Add(NewPin);
+		OutPins.Add(StorePin(MoveTemp(NewPin)));
 	}
 }
 
@@ -90,31 +88,31 @@ FFormatterNode::FFormatterNode()
 {
 }
 
-FFormatterNode* FFormatterNode::CreateDummy()
+TUniquePtr<FFormatterNode> FFormatterNode::CreateDummy()
 {
-	auto DummyNode = new FFormatterNode();
-	auto InPin = new FFormatterPin;
+	auto DummyNode = MakeUnique<FFormatterNode>();
+	auto InPin = MakeUnique<FFormatterPin>();
 	InPin->Guid = FGuid::NewGuid();
 	InPin->OriginalPin = nullptr;
 	InPin->Direction = EFormatterPinDirection::In;
-	InPin->OwningNode = DummyNode;
+	InPin->OwningNode = DummyNode.Get();
 	InPin->NodeOffset = FVector2D::ZeroVector;
 
-	auto OutPin = new FFormatterPin;
+	auto OutPin = MakeUnique<FFormatterPin>();
 	OutPin->Guid = FGuid::NewGuid();
 	OutPin->OriginalPin = nullptr;
 	OutPin->Direction = EFormatterPinDirection::Out;
-	OutPin->OwningNode = DummyNode;
+	OutPin->OwningNode = DummyNode.Get();
 	OutPin->NodeOffset = FVector2D::ZeroVector;
 
-	DummyNode->InPins.Add(InPin);
-	DummyNode->OutPins.Add(OutPin);
+	DummyNode->InPins.Add(DummyNode->StorePin(MoveTemp(InPin)));
+	DummyNode->OutPins.Add(DummyNode->StorePin(MoveTemp(OutPin)));
 	return DummyNode;
 }
 
 void FFormatterNode::Connect(FFormatterPin* SourcePin, FFormatterPin* TargetPin, float Weight)
 {
-	const auto Edge = new FFormatterEdge;
+	FFormatterEdge* Edge = EdgeStorage.Add_GetRef(MakeUnique<FFormatterEdge>()).Get();
 	Edge->From = SourcePin;
 	Edge->To = TargetPin;
 	Edge->Weight = Weight;
@@ -129,33 +127,26 @@ void FFormatterNode::Disconnect(FFormatterPin* SourcePin, FFormatterPin* TargetP
 {
 	const auto Predicate = [SourcePin, TargetPin](const FFormatterEdge* Edge)
 	{ return Edge->From == SourcePin && Edge->To == TargetPin; };
-	if (SourcePin->Direction == EFormatterPinDirection::Out)
-	{
-		const auto Index = OutEdges.IndexOfByPredicate(Predicate);
-		if (Index != INDEX_NONE)
-		{
-			delete OutEdges[Index];
-			OutEdges.RemoveAt(Index);
-		}
-	}
-	else
-	{
-		const auto Index = InEdges.IndexOfByPredicate(Predicate);
-		if (Index != INDEX_NONE)
-		{
-			delete InEdges[Index];
-			InEdges.RemoveAt(Index);
-		}
-	}
+	TArray<FFormatterEdge*>& Edges = SourcePin->Direction == EFormatterPinDirection::Out ? OutEdges : InEdges;
+	const auto Index = Edges.IndexOfByPredicate(Predicate);
+	if (Index == INDEX_NONE) { return; }
+	const FFormatterEdge* Removed = Edges[Index];
+	Edges.RemoveAt(Index);
+	EdgeStorage.RemoveAll([Removed](const TUniquePtr<FFormatterEdge>& Owned) { return Owned.Get() == Removed; });
 }
 
-void FFormatterNode::AddPin(FFormatterPin* Pin)
+FFormatterPin* FFormatterNode::StorePin(TUniquePtr<FFormatterPin> Pin)
+{ return PinStorage.Add_GetRef(MoveTemp(Pin)).Get(); }
+
+FFormatterPin* FFormatterNode::AddPin(TUniquePtr<FFormatterPin> Pin)
 {
-	if (Pin->Direction == EFormatterPinDirection::In) { InPins.Add(Pin); }
+	FFormatterPin* Stored = StorePin(MoveTemp(Pin));
+	if (Stored->Direction == EFormatterPinDirection::In) { InPins.Add(Stored); }
 	else
 	{
-		OutPins.Add(Pin);
+		OutPins.Add(Stored);
 	}
+	return Stored;
 }
 
 TArray<FFormatterNode*> FFormatterNode::GetSuccessors() const
@@ -340,26 +331,7 @@ int32 FFormatterNode::CalcPriority(EEdGraphPinDirection Direction) const
 	return Direction == EGPD_Output ? OutEdges.Num() : InEdges.Num();
 }
 
-FFormatterNode::~FFormatterNode()
-{
-	for (auto Edge : InEdges)
-	{
-		delete Edge;
-	}
-	for (auto Edge : OutEdges)
-	{
-		delete Edge;
-	}
-	for (auto Pin : InPins)
-	{
-		delete Pin;
-	}
-	for (auto Pin : OutPins)
-	{
-		delete Pin;
-	}
-	delete SubGraph;
-}
+FFormatterNode::~FFormatterNode() = default;
 
 void FFormatterNode::InitPosition(FVector2D InPosition) { Position = InPosition; }
 
@@ -372,30 +344,31 @@ void FFormatterNode::SetPosition(FVector2D InPosition)
 
 FVector2D FFormatterNode::GetPosition() const { return Position; }
 
-void FFormatterNode::SetSubGraph(FFormatterGraph* InSubGraph)
+void FFormatterNode::SetSubGraph(TUniquePtr<FFormatterGraph> InSubGraph)
 {
-	SubGraph = InSubGraph;
+	SubGraphStorage = MoveTemp(InSubGraph);
+	SubGraph = SubGraphStorage.Get();
 	auto SubGraphInPins = SubGraph->GetInputPins();
 	auto SubGraphOutPins = SubGraph->GetOutputPins();
 	for (auto Pin : SubGraphInPins)
 	{
-		auto NewPin = new FFormatterPin();
+		auto NewPin = MakeUnique<FFormatterPin>();
 		NewPin->Guid = Pin->Guid;
 		NewPin->OwningNode = this;
 		NewPin->Direction = Pin->Direction;
 		NewPin->NodeOffset = Pin->NodeOffset;
 		NewPin->OriginalPin = Pin->OriginalPin;
-		InPins.Add(NewPin);
+		InPins.Add(StorePin(MoveTemp(NewPin)));
 	}
 	for (auto Pin : SubGraphOutPins)
 	{
-		auto NewPin = new FFormatterPin();
+		auto NewPin = MakeUnique<FFormatterPin>();
 		NewPin->Guid = Pin->Guid;
 		NewPin->OwningNode = this;
 		NewPin->Direction = Pin->Direction;
 		NewPin->NodeOffset = Pin->NodeOffset;
 		NewPin->OriginalPin = Pin->OriginalPin;
-		OutPins.Add(NewPin);
+		OutPins.Add(StorePin(MoveTemp(NewPin)));
 	}
 }
 
@@ -493,12 +466,12 @@ void FConnectedGraph::RemoveNode(FFormatterNode* NodeToRemove)
 		OriginalPinsMap.Remove(Pin->OriginalPin);
 		PinsMap.Remove(Pin->Guid);
 	}
-	delete NodeToRemove;
+	OwnedNodes.RemoveAll([NodeToRemove](const TUniquePtr<FFormatterNode>& Owned) { return Owned.Get() == NodeToRemove; });
 }
 
 void FConnectedGraph::RemoveCycle()
 {
-	auto ClonedGraph = new FConnectedGraph(*this);
+	const TUniquePtr<FConnectedGraph> ClonedGraph = MakeUnique<FConnectedGraph>(*this);
 	while (auto SourceNode = ClonedGraph->FindSourceNode())
 	{
 		ClonedGraph->RemoveNode(SourceNode);
@@ -518,7 +491,6 @@ void FConnectedGraph::RemoveCycle()
 		}
 		ClonedGraph->RemoveNode(MedianNode);
 	}
-	delete ClonedGraph;
 }
 
 FFormatterNode* FConnectedGraph::FindSourceNode() const
@@ -601,21 +573,23 @@ FFormatterGraph::FFormatterGraph(const FFormatterGraphConfig& InConfig)
 {
 }
 
-void FFormatterGraph::AddNode(FFormatterNode* InNode)
+FFormatterNode* FFormatterGraph::AddNode(TUniquePtr<FFormatterNode> InNode)
 {
-	Nodes.Add(InNode);
-	NodesMap.Add(InNode->Guid, InNode);
-	if (InNode->SubGraph != nullptr) { SubGraphs.Add(InNode->Guid, InNode->SubGraph); }
-	for (auto Pin : InNode->InPins)
+	FFormatterNode* Node = OwnedNodes.Add_GetRef(MoveTemp(InNode)).Get();
+	Nodes.Add(Node);
+	NodesMap.Add(Node->Guid, Node);
+	if (Node->SubGraph != nullptr) { SubGraphs.Add(Node->Guid, Node->SubGraph); }
+	for (auto Pin : Node->InPins)
 	{
 		if (Pin->OriginalPin != nullptr) { OriginalPinsMap.Add(Pin->OriginalPin, Pin); }
 		PinsMap.Add(Pin->Guid, Pin);
 	}
-	for (auto Pin : InNode->OutPins)
+	for (auto Pin : Node->OutPins)
 	{
 		if (Pin->OriginalPin != nullptr) { OriginalPinsMap.Add(Pin->OriginalPin, Pin); }
 		PinsMap.Add(Pin->Guid, Pin);
 	}
+	return Node;
 }
 
 void FFormatterGraph::SetPosition(const FVector2D& Position)
@@ -636,8 +610,7 @@ FFormatterGraph::FFormatterGraph(const FFormatterGraph& Other)
 {
 	for (auto Node : Other.Nodes)
 	{
-		FFormatterNode* Cloned = new FFormatterNode(*Node);
-		AddNode(Cloned);
+		AddNode(MakeUnique<FFormatterNode>(*Node));
 	}
 	for (auto Node : Other.Nodes)
 	{
@@ -656,48 +629,38 @@ FFormatterGraph::FFormatterGraph(const FFormatterGraph& Other)
 	}
 }
 
-FFormatterGraph::~FFormatterGraph()
-{
-	if (NodeOwnership == EFormatterNodeOwnership::Released) { return; }
+FFormatterGraph::~FFormatterGraph() = default;
 
-	for (auto Node : Nodes)
-	{
-		delete Node;
-	}
+TArray<TUniquePtr<FFormatterNode>> FFormatterGraph::ReleaseNodes()
+{
+	Nodes.Reset();
+	NodesMap.Reset();
+	SubGraphs.Reset();
+	PinsMap.Reset();
+	OriginalPinsMap.Reset();
+	return MoveTemp(OwnedNodes);
 }
 
-TArray<FFormatterNode*> FFormatterGraph::ReleaseNodes()
+TUniquePtr<FFormatterGraph> FFormatterGraph::Clone() { return nullptr; }
+
+void FDisconnectedGraph::AddGraph(TUniquePtr<FFormatterGraph> Graph) { ConnectedGraphs.Push(MoveTemp(Graph)); }
+
+TArray<TUniquePtr<FFormatterNode>> FDisconnectedGraph::ReleaseNodes()
 {
-	NodeOwnership = EFormatterNodeOwnership::Released;
-	return Nodes;
-}
-
-FFormatterGraph* FFormatterGraph::Clone() { return nullptr; }
-
-void FDisconnectedGraph::AddGraph(FFormatterGraph* Graph) { ConnectedGraphs.Push(Graph); }
-
-TArray<FFormatterNode*> FDisconnectedGraph::ReleaseNodes()
-{
-	TArray<FFormatterNode*> Released = FFormatterGraph::ReleaseNodes();
-	for (FFormatterGraph* Graph : ConnectedGraphs)
+	TArray<TUniquePtr<FFormatterNode>> Released = FFormatterGraph::ReleaseNodes();
+	for (const TUniquePtr<FFormatterGraph>& Graph : ConnectedGraphs)
 	{
 		Released.Append(Graph->ReleaseNodes());
 	}
 	return Released;
 }
 
-FDisconnectedGraph::~FDisconnectedGraph()
-{
-	for (auto Graph : ConnectedGraphs)
-	{
-		delete Graph;
-	}
-}
+FDisconnectedGraph::~FDisconnectedGraph() = default;
 
 TMap<void*, FVector2D> FDisconnectedGraph::GetPinsOffset()
 {
 	TMap<void*, FVector2D> Result;
-	for (auto Graph : ConnectedGraphs)
+	for (const TUniquePtr<FFormatterGraph>& Graph : ConnectedGraphs)
 	{
 		auto SubBound = Graph->GetTotalBound();
 		auto Offset = SubBound.Min - GetTotalBound().Min;
@@ -714,7 +677,7 @@ TMap<void*, FVector2D> FDisconnectedGraph::GetPinsOffset()
 TArray<FFormatterPin*> FDisconnectedGraph::GetInputPins() const
 {
 	TSet<FFormatterPin*> Result;
-	for (auto Graph : ConnectedGraphs)
+	for (const TUniquePtr<FFormatterGraph>& Graph : ConnectedGraphs)
 	{
 		Result.Append(Graph->GetInputPins());
 	}
@@ -724,7 +687,7 @@ TArray<FFormatterPin*> FDisconnectedGraph::GetInputPins() const
 TArray<FFormatterPin*> FDisconnectedGraph::GetOutputPins() const
 {
 	TSet<FFormatterPin*> Result;
-	for (auto Graph : ConnectedGraphs)
+	for (const TUniquePtr<FFormatterGraph>& Graph : ConnectedGraphs)
 	{
 		Result.Append(Graph->GetOutputPins());
 	}
@@ -734,7 +697,7 @@ TArray<FFormatterPin*> FDisconnectedGraph::GetOutputPins() const
 TSet<void*> FDisconnectedGraph::GetOriginalNodes() const
 {
 	TSet<void*> Result;
-	for (auto Graph : ConnectedGraphs)
+	for (const TUniquePtr<FFormatterGraph>& Graph : ConnectedGraphs)
 	{
 		Result.Append(Graph->GetOriginalNodes());
 	}
@@ -751,7 +714,7 @@ void FDisconnectedGraph::Format()
 	const bool bVertical = GetLayoutDirection() == EFormatterLayoutDirection::Vertical;
 	const int32 ComponentGap = GetSettings().VerticalSpacing;
 	FBox2D PreBound(ForceInit);
-	for (auto Graph : ConnectedGraphs)
+	for (const TUniquePtr<FFormatterGraph>& Graph : ConnectedGraphs)
 	{
 		Graph->Format();
 
@@ -776,7 +739,7 @@ void FDisconnectedGraph::Format()
 
 void FDisconnectedGraph::OffsetBy(const FVector2D& InOffset)
 {
-	for (auto Graph : ConnectedGraphs)
+	for (const TUniquePtr<FFormatterGraph>& Graph : ConnectedGraphs)
 	{
 		Graph->OffsetBy(InOffset);
 	}
@@ -786,7 +749,7 @@ void FDisconnectedGraph::OffsetBy(const FVector2D& InOffset)
 TMap<void*, FBox2D> FDisconnectedGraph::GetBoundMap()
 {
 	TMap<void*, FBox2D> Result;
-	for (auto Graph : ConnectedGraphs)
+	for (const TUniquePtr<FFormatterGraph>& Graph : ConnectedGraphs)
 	{
 		Result.Append(Graph->GetBoundMap());
 	}
@@ -824,7 +787,7 @@ int32 FConnectedGraph::AssignPathDepthForNodes() const
 	return LongestPath;
 }
 
-FFormatterGraph* FConnectedGraph::Clone() { return new FConnectedGraph(*this); }
+TUniquePtr<FFormatterGraph> FConnectedGraph::Clone() { return MakeUnique<FConnectedGraph>(*this); }
 
 TArray<FFormatterNode*> FConnectedGraph::GetLeavesWithPathDepth0() const
 {
@@ -906,8 +869,7 @@ void FConnectedGraph::AddDummyNodes()
 			}
 			for (auto Edge : LongEdges)
 			{
-				auto dummyNode = FFormatterNode::CreateDummy();
-				AddNode(dummyNode);
+				FFormatterNode* dummyNode = AddNode(FFormatterNode::CreateDummy());
 				Node->Connect(Edge->From, dummyNode->InPins[0], Edge->Weight);
 				dummyNode->Connect(dummyNode->InPins[0], Edge->From, Edge->Weight);
 				dummyNode->Connect(dummyNode->OutPins[0], Edge->To, Edge->Weight);

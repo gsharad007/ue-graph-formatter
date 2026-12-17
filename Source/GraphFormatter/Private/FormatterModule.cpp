@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "CoreMinimal.h"
 
@@ -20,7 +17,6 @@
 #include "Toolkits/AssetEditorToolkit.h"
 #include "Widgets/Docking/SDockTab.h"
 
-#include "Benchmark/GraphFormatterBenchmark.h"
 #include "FormatChoice.h"
 #include "Formatter.h"
 #include "FormatterCommands.h"
@@ -214,12 +210,22 @@ TOptional<FResolvedGraphTarget> ResolveFormattableTarget(const TSharedPtr<const 
 [[nodiscard]]
 const UEdGraph* FormattableGraph(const TSharedPtr<const FFormatterCommandContext>& Context)
 {
+	struct FFrameCache
+	{
+		uint64 Frame = TNumericLimits<uint64>::Max();
+		const FFormatterCommandContext* Key = nullptr;
+		TWeakObjectPtr<const UEdGraph> Graph;
+	};
+	static FFrameCache Cache;
+	if (Cache.Frame == GFrameCounter && Cache.Key == Context.Get()) { return Cache.Graph.Get(); }
 	const TOptional<FResolvedGraphTarget> Target = ResolveFormattableTarget(Context);
-	return Target.IsSet() ? Target->Editor->GetCurrentGraph() : nullptr;
+	const UEdGraph* Graph = Target.IsSet() ? Target->Editor->GetCurrentGraph() : nullptr;
+	Cache = { GFrameCounter, Context.Get(), Graph };
+	return Graph;
 }
 
 bool CanExecuteGraphCommand(const TSharedPtr<const FFormatterCommandContext> Context)
-{ return ResolveFormattableTarget(Context).IsSet(); }
+{ return FormattableGraph(Context) != nullptr; }
 
 bool CanExecuteFormatChoice(const TSharedPtr<const FFormatterCommandContext> Context, const GraphFormatter::FFormatChoice Choice)
 {
@@ -228,12 +234,6 @@ bool CanExecuteFormatChoice(const TSharedPtr<const FFormatterCommandContext> Con
 	return Graph != nullptr
 		&& GraphFormatter::ChoiceAvailability(Choice, GraphFormatter::GraphFamilyOf(Graph->GetSchema()))
 			   == EChoiceAvailability::Available;
-}
-
-bool CanExecuteK2GraphCommand(const TSharedPtr<const FFormatterCommandContext> Context)
-{
-	const UEdGraph* Graph = FormattableGraph(Context);
-	return Graph != nullptr && GraphFormatter::GraphFamilyOf(Graph->GetSchema()) == GraphFormatter::EGraphFamily::Blueprint;
 }
 
 void PrepareGraphCommand(UObject* Object, SGraphEditor* Editor)
@@ -260,20 +260,6 @@ void ExecutePlaceBlock(const TSharedPtr<const FFormatterCommandContext> Context)
 
 	PrepareGraphCommand(Target->Object, Target->Editor);
 	FFormatter::Instance().PlaceBlock();
-}
-
-void ExecuteCompareFormatters(const TSharedPtr<const FFormatterCommandContext> Context)
-{
-	const TOptional<FResolvedGraphTarget> Target = ResolveGraphTarget(Context);
-	if (!Target.IsSet() || Target->Editor == nullptr || Target->Object == nullptr) { return; }
-
-	const TValueOrError<void, FString> Opened =
-		GraphFormatter::Benchmark::FGraphFormatterBenchmark::Open(*Target->Editor, *Target->Object);
-	if (Opened.HasError())
-	{
-		UE_LOG(LogGraphFormatter, Warning, TEXT("Could not start formatter comparison: %s"), *Opened.GetError());
-		FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(Opened.GetError()));
-	}
 }
 
 void ToggleWireDrawing(const TSharedPtr<const FFormatterCommandContext> Context, const TWeakPtr<FFormatterWireDrawing> WireDrawing)
@@ -347,7 +333,7 @@ TArray<TSharedPtr<FUICommandInfo>> MappedFormatterCommands()
 		Commands.FormatGraph,           Commands.FormatGraphWithRouting,
 		Commands.FormatGraphKeepWires,  Commands.TidyGraph,
 		Commands.TidyGraphWithRouting,  Commands.TidyGraphKeepWires,
-		Commands.CompareFormatters,     Commands.PlaceBlock,
+		Commands.PlaceBlock,
 		Commands.StraightenConnections,
 	};
 }
@@ -359,11 +345,6 @@ void MapToolCommands(
 )
 {
 	const FFormatterCommands& Commands = FFormatterCommands::Get();
-	CommandList.MapAction(
-		Commands.CompareFormatters,
-		FExecuteAction::CreateStatic(&ExecuteCompareFormatters, Context),
-		FCanExecuteAction::CreateStatic(&CanExecuteK2GraphCommand, Context)
-	);
 	CommandList.MapAction(
 		Commands.PlaceBlock,
 		FExecuteAction::CreateStatic(&ExecutePlaceBlock, Context),

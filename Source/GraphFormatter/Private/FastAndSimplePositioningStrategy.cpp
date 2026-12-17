@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "FastAndSimplePositioningStrategy.h"
 #include "FormatterGraph.h"
@@ -430,7 +427,7 @@ void FFastAndSimplePositioningStrategy::PlaceLayers(const TArray<FBox2D>& Layers
 				pX = &Y;
 				pY = &X;
 			}
-			if (Node->InEdges.Num() == 0)
+			if (Node->GetInEdges().Num() == 0)
 			{
 				if (bHorizontalDirection) { *pX = LayersBound[i].Max.X - Node->Size.X; }
 				else

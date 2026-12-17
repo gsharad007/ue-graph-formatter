@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "FormatterBlueprintLibrary.h"
 
@@ -10,20 +7,6 @@
 
 namespace
 {
-[[nodiscard]]
-FFormatterNode* FindLiveNode(const UFormatterNode* Node)
-{
-	const UFormatterGraph* Owner = Node != nullptr ? Cast<UFormatterGraph>(Node->GetOuter()) : nullptr;
-	return Owner != nullptr && Owner->Graph != nullptr ? Node->Node : nullptr;
-}
-
-[[nodiscard]]
-FFormatterPin* FindLivePin(const UFormatterPin* Pin)
-{
-	const UFormatterNode* Owner = Pin != nullptr ? Cast<UFormatterNode>(Pin->GetOuter()) : nullptr;
-	return FindLiveNode(Owner) != nullptr ? Pin->Pin : nullptr;
-}
-
 TArray<TSet<FFormatterNode*>> FindIsolated(const TArray<FFormatterNode*>& Nodes)
 {
 	TArray<TSet<FFormatterNode*>> Result;
@@ -70,21 +53,23 @@ void SortByReadingOrder(TArray<FFormatterNode*>& Nodes, const EFormatterLayoutDi
 }
 
 [[nodiscard]]
-FFormatterGraph* BuildIsolatedGraph(const TArray<FFormatterNode*>& Nodes, const FFormatterGraphConfig& Config)
+TUniquePtr<FFormatterGraph> BuildIsolatedGraph(
+	const TArray<FFormatterNode*>& Nodes, TMap<FFormatterNode*, TUniquePtr<FFormatterNode>>& Released, const FFormatterGraphConfig& Config
+)
 {
 	const TArray<TSet<FFormatterNode*>> Components = FindIsolated(Nodes);
-	if (Components.IsEmpty()) { return new FFormatterGraph(Config); }
-	const auto MakeConnected = [&Config](const TSet<FFormatterNode*>& Component)
+	if (Components.IsEmpty()) { return MakeUnique<FFormatterGraph>(Config); }
+	const auto MakeConnected = [&Config, &Released](const TSet<FFormatterNode*>& Component)
 	{
-		FConnectedGraph* Connected = new FConnectedGraph(Config);
+		TUniquePtr<FConnectedGraph> Connected = MakeUnique<FConnectedGraph>(Config);
 		for (FFormatterNode* Node : Component)
 		{
-			Connected->AddNode(Node);
+			Connected->AddNode(Released.FindAndRemoveChecked(Node));
 		}
 		return Connected;
 	};
 	if (Components.Num() == 1) { return MakeConnected(Components[0]); }
-	FDisconnectedGraph* Disconnected = new FDisconnectedGraph(Config);
+	TUniquePtr<FDisconnectedGraph> Disconnected = MakeUnique<FDisconnectedGraph>(Config);
 	for (const TSet<FFormatterNode*>& Component : Components)
 	{
 		Disconnected->AddGraph(MakeConnected(Component));
@@ -92,21 +77,51 @@ FFormatterGraph* BuildIsolatedGraph(const TArray<FFormatterNode*>& Nodes, const 
 	return Disconnected;
 }
 
+constexpr int32 MaxLibraryOrderingIterations = 100;
+
 [[nodiscard]]
 FFormatterLayoutSettings WithLibrarySettings(FFormatterLayoutSettings Layout, const FGraphFormatterSettings& Settings)
 {
 	Layout.HorizontalSpacing = Settings.HorizontalSpacing;
 	Layout.VerticalSpacing = Settings.VerticalSpacing;
-	Layout.MaxOrderingIterations = Settings.MaxOrderingIterations;
+	Layout.MaxOrderingIterations = FMath::Clamp(Settings.MaxOrderingIterations, 0, MaxLibraryOrderingIterations);
 	Layout.PositioningAlgorithm = Settings.PositioningAlgorithm;
 	return Layout;
 }
 } // namespace
 
+FFormatterNode* UGraphLayoutLibrary::FindLiveNode(const UFormatterNode* Node)
+{
+	const UFormatterGraph* Owner = Node != nullptr ? Cast<UFormatterGraph>(Node->GetOuter()) : nullptr;
+	return Owner != nullptr && Owner->Graph != nullptr ? Node->Node : nullptr;
+}
+
+FFormatterPin* UGraphLayoutLibrary::FindLivePin(const UFormatterPin* Pin)
+{
+	const UFormatterNode* Owner = Pin != nullptr ? Cast<UFormatterNode>(Pin->GetOuter()) : nullptr;
+	return FindLiveNode(Owner) != nullptr ? Pin->Pin : nullptr;
+}
+
+void UGraphLayoutLibrary::FormatWrapped(UFormatterGraph& Graph)
+{
+	TArray<TUniquePtr<FFormatterNode>> Owned = Graph.Graph->ReleaseNodes();
+	Graph.Graph.Reset();
+	TArray<FFormatterNode*> Nodes;
+	TMap<FFormatterNode*, TUniquePtr<FFormatterNode>> Released;
+	for (TUniquePtr<FFormatterNode>& Node : Owned)
+	{
+		FFormatterNode* Key = Node.Get();
+		Nodes.Add(Key);
+		Released.Add(Key, MoveTemp(Node));
+	}
+	SortByReadingOrder(Nodes, Graph.Config.LayoutDirection);
+	Graph.Graph = BuildIsolatedGraph(Nodes, Released, Graph.Config);
+	Graph.Graph->Format();
+}
+
 void UFormatterGraph::BeginDestroy()
 {
-	delete Graph;
-	Graph = nullptr;
+	Graph.Reset();
 	Super::BeginDestroy();
 }
 
@@ -114,15 +129,14 @@ UFormatterGraph* UGraphLayoutLibrary::CreateGraph(EFormatterLayoutDirection InLa
 {
 	UFormatterGraph* FormatterGraph = NewObject<UFormatterGraph>(GetTransientPackage());
 	FormatterGraph->Config.LayoutDirection = InLayoutDirection;
-	FormatterGraph->Graph = new FFormatterGraph(FormatterGraph->Config);
+	FormatterGraph->Graph = MakeUnique<FFormatterGraph>(FormatterGraph->Config);
 	return FormatterGraph;
 }
 
 void UGraphLayoutLibrary::DestroyGraph(UFormatterGraph* Graph)
 {
 	if (!Graph) { return; }
-	delete Graph->Graph;
-	Graph->Graph = nullptr;
+	Graph->Graph.Reset();
 	Graph->NodeWrappers.Empty();
 }
 
@@ -136,19 +150,19 @@ UFormatterNode* UGraphLayoutLibrary::AddNode(UFormatterGraph* Graph, FVector2D P
 		);
 		return nullptr;
 	}
-	FFormatterNode* Node = new FFormatterNode();
+	TUniquePtr<FFormatterNode> Node = MakeUnique<FFormatterNode>();
 	Node->Size = Size;
 	Node->SetPosition(Position);
 	if (SubGraph)
 	{
-		Node->SetSubGraph(SubGraph->Graph);
-		SubGraph->Graph = nullptr;
+		FormatWrapped(*SubGraph);
+		Node->SetSubGraph(MoveTemp(SubGraph->Graph));
 		Graph->NodeWrappers.Append(SubGraph->NodeWrappers);
 	}
 	UFormatterNode* FormatterNode = NewObject<UFormatterNode>(Graph);
-	FormatterNode->Node = Node;
+	FormatterNode->Node = Node.Get();
 	Node->OriginalNode = FormatterNode;
-	Graph->Graph->AddNode(Node);
+	Graph->Graph->AddNode(MoveTemp(Node));
 	Graph->NodeWrappers.Add(FormatterNode);
 	return FormatterNode;
 }
@@ -157,15 +171,15 @@ UFormatterPin* UGraphLayoutLibrary::AddPin(UFormatterNode* Node, FVector2D Offse
 {
 	FFormatterNode* LiveNode = FindLiveNode(Node);
 	if (LiveNode == nullptr) { return nullptr; }
-	FFormatterPin* Pin = new FFormatterPin();
+	TUniquePtr<FFormatterPin> Pin = MakeUnique<FFormatterPin>();
 	Pin->Guid = FGuid::NewGuid();
 	Pin->Direction = Direction;
 	Pin->NodeOffset = Offset;
 	Pin->OwningNode = LiveNode;
 	UFormatterPin* FormatterPin = NewObject<UFormatterPin>(Node);
-	FormatterPin->Pin = Pin;
+	FormatterPin->Pin = Pin.Get();
 	Pin->OriginalPin = FormatterPin;
-	LiveNode->AddPin(Pin);
+	LiveNode->AddPin(MoveTemp(Pin));
 	Node->PinWrappers.Add(FormatterPin);
 	return FormatterPin;
 }
@@ -200,11 +214,7 @@ void UGraphLayoutLibrary::ApplySettings(UFormatterGraph* Graph, const FGraphForm
 void UGraphLayoutLibrary::Format(UFormatterGraph* Graph)
 {
 	if (!Graph || !Graph->Graph) { return; }
-	TArray<FFormatterNode*> Nodes = Graph->Graph->ReleaseNodes();
-	delete Graph->Graph;
-	SortByReadingOrder(Nodes, Graph->Config.LayoutDirection);
-	Graph->Graph = BuildIsolatedGraph(Nodes, Graph->Config);
-	Graph->Graph->Format();
+	FormatWrapped(*Graph);
 }
 
 FBox2D UGraphLayoutLibrary::GetTotalBound(UFormatterGraph* Graph)

@@ -8,13 +8,3 @@ README.md
 Docs/
 Tools/
 UPSTREAM.md
-Resources/ElkJs/package/README.md
-Resources/ElkJs/package/package.json
-Resources/ElkJs/UPSTREAM.md
-Source/GraphFormatterAdaptagrams/README.md
-Source/GraphFormatterAdaptagrams/Private/ThirdParty/Adaptagrams/libavoid/README
-Source/GraphFormatterAdaptagrams/Private/ThirdParty/Adaptagrams/libavoid/Doxyfile
-Source/GraphFormatterAdaptagrams/Private/ThirdParty/Adaptagrams/libavoid/Makefile.am
-Source/GraphFormatterAdaptagrams/Private/ThirdParty/Adaptagrams/libavoid/libavoid.pc.in
-Source/GraphFormatterAdaptagrams/Private/ThirdParty/Adaptagrams/libavoid/libavoid.sln
-Source/GraphFormatterAdaptagrams/Private/ThirdParty/Adaptagrams/libavoid/doc/

@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "Formatter.h"
 #include "FormatterCommands.h"
@@ -823,7 +820,7 @@ TArray<TPair<UEdGraphNode*, FBox2D>> FFormatter::ComputeGenericLayout(
 ) const
 {
 	const FFormatterGraphConfig Config{ LayoutDirectionOf(*this), EFormatterGraphKind::Ordinary, Settings };
-	const TUniquePtr<FFormatterGraph> Graph(UEGraphAdapter::Build(Nodes, Config));
+	const TUniquePtr<FFormatterGraph> Graph = UEGraphAdapter::Build(Nodes, Config);
 	if (IsBehaviorTree) { Graph->NodeComparer = &CompareBehaviorTreeNodes; }
 	Graph->Format();
 	return ChangedLayoutBounds(Graph->GetBoundMap());

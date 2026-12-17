@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See LICENSE in the plugin root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "Scorecard/GraphFormatterScorecard.h"
 
@@ -1425,14 +1422,24 @@ void RunScorecard(const TArray<FString>& Arguments)
 void ScheduleScorecard(const TArray<FString>& Arguments)
 {
 	constexpr int32 FramesToWait = 30;
+	constexpr int32 FramesBeforeGivingUp = 600;
 	TSharedRef<int32> FramesLeft = MakeShared<int32>(FramesToWait);
+	TSharedRef<int32> FramesWaited = MakeShared<int32>(0);
 	FTSTicker::GetCoreTicker().AddTicker(
 		FTickerDelegate::CreateLambda(
-			[Arguments, FramesLeft](float)
+			[Arguments, FramesLeft, FramesWaited](float)
 			{
-				if (--(*FramesLeft) > 0 || FAppStyle::GetFloat(TEXT("Graph.Panel.GridRulePeriod")) <= 0.0f)
+				const bool bStyleReady = FAppStyle::GetFloat(TEXT("Graph.Panel.GridRulePeriod")) > 0.0f;
+				if (--(*FramesLeft) > 0 || !bStyleReady)
 				{
-					return true;
+					if (++(*FramesWaited) < FramesBeforeGivingUp) { return true; }
+					UE_LOG(LogGraphFormatter, Error, TEXT("Scorecard: the editor style never became ready; nothing was measured."));
+					FString Line = FString::Join(Arguments, TEXT(" "));
+					if (SplitQuitSuffix(Line) == EQuitWhenDone::Quit)
+					{
+						FPlatformMisc::RequestExit(false, TEXT("GraphFormatter.Scorecard"));
+					}
+					return false;
 				}
 				UE_LOG(
 				LogGraphFormatter,

@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "UEGraphAdapter.h"
 
@@ -85,34 +82,42 @@ void MarkAdapterComponent(FFormatterNode& Start, const int32 Component, TMap<FFo
 }
 
 [[nodiscard]]
-FConnectedGraph* MakeAdapterComponentGraph(const TArray<FFormatterNode*>& Component, const FFormatterGraphConfig& Config)
+TUniquePtr<FConnectedGraph> MakeAdapterComponentGraph(
+	const TArray<FFormatterNode*>& Component,
+	const FFormatterGraphConfig& Config,
+	TMap<FFormatterNode*, TUniquePtr<FFormatterNode>>& Released
+)
 {
-	FConnectedGraph* Graph = new FConnectedGraph(Config);
+	TUniquePtr<FConnectedGraph> Graph = MakeUnique<FConnectedGraph>(Config);
 	for (FFormatterNode* Node : Component)
 	{
-		Graph->AddNode(Node);
+		Graph->AddNode(Released.FindAndRemoveChecked(Node));
 	}
 	return Graph;
 }
 } // namespace
 
-FFormatterGraph* UEGraphAdapter::Build(const TSet<UEdGraphNode*>& Nodes, const FFormatterGraphConfig& Config)
+TUniquePtr<FFormatterGraph> UEGraphAdapter::Build(const TSet<UEdGraphNode*>& Nodes, const FFormatterGraphConfig& Config)
 {
-	FConnectedGraph* Whole = BuildConnectedGraph(Nodes, Config);
-	const TArray<TArray<FFormatterNode*>> Components = FindComponents(Whole->Nodes);
+	TUniquePtr<FConnectedGraph> Whole = BuildConnectedGraph(Nodes, Config);
+	const TArray<TArray<FFormatterNode*>> Components = FindComponents(Whole->GetNodes());
 	if (Components.Num() <= 1) { return Whole; }
 
-	Whole->ReleaseNodes();
-	delete Whole;
-	FDisconnectedGraph* DisconnectedGraph = new FDisconnectedGraph(Config);
+	TMap<FFormatterNode*, TUniquePtr<FFormatterNode>> Released;
+	for (TUniquePtr<FFormatterNode>& Node : Whole->ReleaseNodes())
+	{
+		FFormatterNode* Key = Node.Get();
+		Released.Add(Key, MoveTemp(Node));
+	}
+	TUniquePtr<FDisconnectedGraph> DisconnectedGraph = MakeUnique<FDisconnectedGraph>(Config);
 	for (const TArray<FFormatterNode*>& Component : Components)
 	{
-		DisconnectedGraph->AddGraph(MakeAdapterComponentGraph(Component, Config));
+		DisconnectedGraph->AddGraph(MakeAdapterComponentGraph(Component, Config, Released));
 	}
 	return DisconnectedGraph;
 }
 
-TArray<TArray<FFormatterNode*>> UEGraphAdapter::FindComponents(const TArray<FFormatterNode*>& Nodes)
+TArray<TArray<FFormatterNode*>> UEGraphAdapter::FindComponents(TConstArrayView<FFormatterNode*> Nodes)
 {
 	TMap<FFormatterNode*, int32> ComponentOf;
 	int32 ComponentCount = 0;
@@ -150,33 +155,33 @@ TArray<UEdGraphNode_Comment*> UEGraphAdapter::GetSortedCommentNodes(const TSet<U
 	return CommentNodes;
 }
 
-FFormatterNode* UEGraphAdapter::CollapseCommentNode(
+TUniquePtr<FFormatterNode> UEGraphAdapter::CollapseCommentNode(
 	UEdGraphNode* CommentNode, const TSet<UEdGraphNode*>& NodesUnderComment, const FFormatterGraphConfig& ParentConfig
 )
 {
-	FFormatterNode* Node = FormatterNodeFromUEGraphNode(CommentNode);
+	TUniquePtr<FFormatterNode> Node = FormatterNodeFromUEGraphNode(CommentNode);
 	if (NodesUnderComment.Num() > 0)
 	{
-		FFormatterGraph* SubGraph = Build(NodesUnderComment, ParentConfig.WithKind(EFormatterGraphKind::Ordinary));
+		TUniquePtr<FFormatterGraph> SubGraph = Build(NodesUnderComment, ParentConfig.WithKind(EFormatterGraphKind::Ordinary));
 		const float BorderHeight = FFormatter::Instance().GetCommentNodeTitleHeight(CommentNode);
 		const int32 Border = ParentConfig.Settings.CommentBorder;
 		SubGraph->SetBorder(Border, BorderHeight + Border, Border, Border);
-		Node->SetSubGraph(SubGraph);
+		Node->SetSubGraph(MoveTemp(SubGraph));
 	}
 	return Node;
 }
 
-FFormatterNode* UEGraphAdapter::CollapseGroup(
+TUniquePtr<FFormatterNode> UEGraphAdapter::CollapseGroup(
 	UEdGraphNode* MainNode, const TSet<UEdGraphNode*>& Group, const FFormatterGraphConfig& ParentConfig
 )
 {
-	FFormatterNode* Node = new FFormatterNode();
+	TUniquePtr<FFormatterNode> Node = MakeUnique<FFormatterNode>();
 	Node->Guid = MainNode->NodeGuid;
 	Node->SetPosition(FVector2D(MainNode->NodePosX, MainNode->NodePosY));
 	Node->OriginalNode = MainNode;
-	FConnectedGraph* SubGraph = BuildConnectedGraph(Group, ParentConfig.WithKind(EFormatterGraphKind::ParameterGroup));
-	Node->SetSubGraph(SubGraph);
+	TUniquePtr<FConnectedGraph> SubGraph = BuildConnectedGraph(Group, ParentConfig.WithKind(EFormatterGraphKind::ParameterGroup));
 	SubGraph->SetBorder(0, 0, 0, 0);
+	Node->SetSubGraph(MoveTemp(SubGraph));
 	return Node;
 }
 
@@ -363,13 +368,12 @@ void UEGraphAdapter::BuildNodes(FFormatterGraph* Graph, TSet<UEdGraphNode*> Sele
 						{ return IsGraphNodeBefore(A, B, Graph->GetLayoutDirection()); });
 	for (auto Node : RemainingNodes)
 	{
-		FFormatterNode* NodeData = FormatterNodeFromUEGraphNode(Node);
-		Graph->AddNode(NodeData);
+		Graph->AddNode(FormatterNodeFromUEGraphNode(Node));
 	}
 }
 
 void UEGraphAdapter::BuildEdges(
-	const TArray<FFormatterNode*>& Nodes, const TMap<void*, FFormatterPin*>& PinsMap, const TSet<UEdGraphNode*>& SelectedNodes
+	TConstArrayView<FFormatterNode*> Nodes, const TMap<void*, FFormatterPin*>& PinsMap, const TSet<UEdGraphNode*>& SelectedNodes
 )
 {
 	for (FFormatterNode* Node : Nodes)
@@ -382,17 +386,12 @@ void UEGraphAdapter::BuildEdges(
 	}
 }
 
-void UEGraphAdapter::BuildNodesAndEdges(
-	FFormatterGraph* Graph,
-	TArray<FFormatterNode*>& Nodes,
-	const TMap<void*, FFormatterPin*>& PinsMap,
-	const TSet<UEdGraphNode*>& SelectedNodes
-)
+void UEGraphAdapter::BuildNodesAndEdges(FFormatterGraph* Graph, const TSet<UEdGraphNode*>& SelectedNodes)
 {
 	BuildNodes(Graph, SelectedNodes);
-	Nodes.Sort([Graph](const FFormatterNode& A, const FFormatterNode& B)
+	Graph->SortNodes([Graph](const FFormatterNode& A, const FFormatterNode& B)
 			   { return IsFormatterNodeBefore(A, B, Graph->GetLayoutDirection()); });
-	BuildEdges(Nodes, PinsMap, SelectedNodes);
+	BuildEdges(Graph->GetNodes(), Graph->GetOriginalPinsMap(), SelectedNodes);
 }
 
 static float GetEdgeWeight(UEdGraphPin* StartPin)
@@ -407,9 +406,9 @@ TArray<FFormatterEdge> UEGraphAdapter::GetEdgeForNode(
 )
 {
 	TArray<FFormatterEdge> Result;
-	if (Node->SubGraph)
+	if (Node->GetSubGraph())
 	{
-		const TSet<void*> InnerSelectedNodes = Node->SubGraph->GetOriginalNodes();
+		const TSet<void*> InnerSelectedNodes = Node->GetSubGraph()->GetOriginalNodes();
 		TArray<UEdGraphNode*> SortedInnerNodes;
 		SortedInnerNodes.Reserve(InnerSelectedNodes.Num());
 		for (void* InnerNode : InnerSelectedNodes)
@@ -417,7 +416,7 @@ TArray<FFormatterEdge> UEGraphAdapter::GetEdgeForNode(
 			SortedInnerNodes.Add(static_cast<UEdGraphNode*>(InnerNode));
 		}
 		SortedInnerNodes.Sort([Node](const UEdGraphNode& A, const UEdGraphNode& B)
-							  { return IsGraphNodeBefore(A, B, Node->SubGraph->GetLayoutDirection()); });
+							  { return IsGraphNodeBefore(A, B, Node->GetSubGraph()->GetLayoutDirection()); });
 		for (UEdGraphNode* SelectedNode : SortedInnerNodes)
 		{
 			for (auto Pin : SelectedNode->Pins)
@@ -465,12 +464,11 @@ bool UEGraphAdapter::HasExecPin(const UEdGraphNode* Node)
 	return false;
 }
 
-FFormatterNode* UEGraphAdapter::FormatterNodeFromUEGraphNode(UEdGraphNode* InNode)
+TUniquePtr<FFormatterNode> UEGraphAdapter::FormatterNodeFromUEGraphNode(UEdGraphNode* InNode)
 {
-	FFormatterNode* Node = new FFormatterNode();
+	TUniquePtr<FFormatterNode> Node = MakeUnique<FFormatterNode>();
 	Node->Guid = InNode->NodeGuid;
 	Node->OriginalNode = InNode;
-	Node->SubGraph = nullptr;
 	Node->Size = FFormatter::Instance().GetNodeSize(InNode);
 	Node->PathDepth = 0;
 	Node->SetPosition(FVector2D(InNode->NodePosX, InNode->NodePosY));
@@ -478,24 +476,20 @@ FFormatterNode* UEGraphAdapter::FormatterNodeFromUEGraphNode(UEdGraphNode* InNod
 	{
 		UEdGraphPin* Pin = InNode->Pins[PinOrdinal];
 		if (!Pin) { continue; }
-		auto NewPin = new FFormatterPin;
+		auto NewPin = MakeUnique<FFormatterPin>();
 		NewPin->Guid = MakeStablePinGuid(*InNode, *Pin, PinOrdinal);
 		NewPin->OriginalPin = Pin;
 		NewPin->Direction = Pin->Direction == EGPD_Input ? EFormatterPinDirection::In : EFormatterPinDirection::Out;
-		NewPin->OwningNode = Node;
+		NewPin->OwningNode = Node.Get();
 		NewPin->NodeOffset = FFormatter::Instance().GetPinOffset(Pin);
-		if (Pin->Direction == EGPD_Input) { Node->InPins.Add(NewPin); }
-		else
-		{
-			Node->OutPins.Add(NewPin);
-		}
+		Node->AddPin(MoveTemp(NewPin));
 	}
 	return Node;
 }
 
-FConnectedGraph* UEGraphAdapter::BuildConnectedGraph(const TSet<UEdGraphNode*>& SelectedNodes, const FFormatterGraphConfig& Config)
+TUniquePtr<FConnectedGraph> UEGraphAdapter::BuildConnectedGraph(const TSet<UEdGraphNode*>& SelectedNodes, const FFormatterGraphConfig& Config)
 {
-	FConnectedGraph* Graph = new FConnectedGraph(Config);
-	BuildNodesAndEdges(Graph, Graph->Nodes, Graph->OriginalPinsMap, SelectedNodes);
+	TUniquePtr<FConnectedGraph> Graph = MakeUnique<FConnectedGraph>(Config);
+	BuildNodesAndEdges(Graph.Get(), SelectedNodes);
 	return Graph;
 }

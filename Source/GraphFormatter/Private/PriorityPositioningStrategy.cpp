@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "PriorityPositioningStrategy.h"
 #include "EvenlyPlaceStrategy.h"
@@ -79,7 +76,7 @@ static bool GetBarycenter(FFormatterNode* Node, EEdGraphPinDirection Direction, 
 {
 	float ToLayerYSum = 0.0f;
 	float SelfYSum = 0.0f;
-	const auto& Edges = Direction == EGPD_Output ? Node->OutEdges : Node->InEdges;
+	const TConstArrayView<FFormatterEdge*> Edges = Direction == EGPD_Output ? Node->GetOutEdges() : Node->GetInEdges();
 	if (Edges.Num() == 0)
 	{
 		Barycenter = Node->GetPosition().Y;

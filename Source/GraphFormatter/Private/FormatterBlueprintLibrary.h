@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #pragma once
 
@@ -34,6 +31,13 @@ class UFormatterPin : public UObject
 	GENERATED_BODY()
 
 public:
+	[[nodiscard]]
+	const FFormatterPin* GetPin() const
+	{ return Pin; }
+
+private:
+	friend class UGraphLayoutLibrary;
+
 	FFormatterPin* Pin = nullptr;
 };
 
@@ -43,10 +47,17 @@ class UFormatterNode : public UObject
 	GENERATED_BODY()
 
 public:
-	FFormatterNode* Node = nullptr;
+	[[nodiscard]]
+	const FFormatterNode* GetNode() const
+	{ return Node; }
 
 	UPROPERTY()
 	TArray<TObjectPtr<UFormatterPin>> PinWrappers;
+
+private:
+	friend class UGraphLayoutLibrary;
+
+	FFormatterNode* Node = nullptr;
 };
 
 UCLASS(BlueprintType, Category = "Graph Formatter")
@@ -57,11 +68,19 @@ class UFormatterGraph : public UObject
 public:
 	virtual void BeginDestroy() override;
 
-	FFormatterGraph* Graph = nullptr;
+	[[nodiscard]]
+	const FFormatterGraph* GetGraph() const
+	{ return Graph.Get(); }
+
 	FFormatterGraphConfig Config;
 
 	UPROPERTY()
 	TArray<TObjectPtr<UFormatterNode>> NodeWrappers;
+
+private:
+	friend class UGraphLayoutLibrary;
+
+	TUniquePtr<FFormatterGraph> Graph;
 };
 
 UCLASS(BlueprintType, Category = "Graph Formatter")
@@ -99,4 +118,11 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Graph Formatter")
 	static TMap<UFormatterNode*, FBox2D> GetBoundMap(UFormatterGraph* Graph);
+
+private:
+	[[nodiscard]]
+	static FFormatterNode* FindLiveNode(const UFormatterNode* Node);
+	[[nodiscard]]
+	static FFormatterPin* FindLivePin(const UFormatterPin* Pin);
+	static void FormatWrapped(UFormatterGraph& Graph);
 };

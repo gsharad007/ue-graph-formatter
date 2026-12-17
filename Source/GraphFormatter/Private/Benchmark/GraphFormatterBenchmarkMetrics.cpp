@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "Benchmark/GraphFormatterBenchmarkMetrics.h"
 
@@ -444,5 +441,108 @@ FGraphQualityMetrics MeasureGraphQuality(
 	MetricsPrivate::MeasureWireMetrics(Wires, Inputs, Metrics);
 	Metrics.CompositePenalty = MetricsPrivate::CalculateCompositePenalty(Metrics);
 	return Metrics;
+}
+
+namespace
+{
+struct FComparisonGeometryCounts
+{
+	int32 MeasurableNodes = 0;
+	int32 MeasuredNodes = 0;
+	int32 SlateSizedNodes = 0;
+	int32 LinkedPins = 0;
+	int32 UnanchoredLinkedPins = 0;
+};
+
+enum class EComparisonGeometry : uint8
+{
+	Ready,
+	Incomplete,
+};
+
+void CountLinkedPinAnchors(const UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry, FComparisonGeometryCounts& Counts)
+{
+	// WHY: ResolvePinAnchor places knot pins at the knot centre, and detached capture records no knot pin anchors.
+	if (Node.IsA<UK2Node_Knot>()) { return; }
+	for (const UEdGraphPin* Pin : Node.Pins)
+	{
+		if (Pin == nullptr || Pin->bHidden || Pin->LinkedTo.IsEmpty()) { continue; }
+		++Counts.LinkedPins;
+		Counts.UnanchoredLinkedPins += Geometry.FindPin(Pin) == nullptr ? 1 : 0;
+	}
+}
+
+void CountComparisonNode(const UEdGraphNode& Node, const K2::FGraphGeometrySnapshot& Geometry, FComparisonGeometryCounts& Counts)
+{
+	++Counts.MeasurableNodes;
+	if (const K2::FGraphNodeGeometrySnapshot* NodeGeometry = Geometry.FindNode(&Node))
+	{
+		const K2::EGraphNodeSizeSource SizeSource = NodeGeometry->SizeSource;
+		Counts.MeasuredNodes += NodeGeometry->HasBounds() ? 1 : 0;
+		Counts.SlateSizedNodes += SizeSource == K2::EGraphNodeSizeSource::SlateGeometry
+									   || SizeSource == K2::EGraphNodeSizeSource::DetachedWidget
+									? 1
+									: 0;
+	}
+	CountLinkedPinAnchors(Node, Geometry, Counts);
+}
+
+[[nodiscard]]
+FComparisonGeometryCounts CountComparisonGeometry(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry)
+{
+	FComparisonGeometryCounts Counts;
+	for (const TObjectPtr<UEdGraphNode>& NodePointer : Graph.Nodes)
+	{
+		const UEdGraphNode* Node = NodePointer.Get();
+		if (Node != nullptr && !Node->IsA<UEdGraphNode_Comment>()) { CountComparisonNode(*Node, Geometry, Counts); }
+	}
+	return Counts;
+}
+
+[[nodiscard]]
+EComparisonGeometry JudgeComparisonGeometry(const FComparisonGeometryCounts& Counts, const K2::FGraphGeometrySnapshot& Geometry)
+{
+	const bool bReady = Geometry.IsReady() && Counts.MeasuredNodes == Counts.MeasurableNodes
+					 && Counts.SlateSizedNodes > 0 && Counts.UnanchoredLinkedPins == 0;
+	return bReady ? EComparisonGeometry::Ready : EComparisonGeometry::Incomplete;
+}
+
+[[nodiscard]]
+const TCHAR* DescribeSnapshotStatus(const K2::EGraphGeometrySnapshotStatus Status) noexcept
+{
+	switch (Status)
+	{
+		case K2::EGraphGeometrySnapshotStatus::Ready:
+			return TEXT("ready");
+		case K2::EGraphGeometrySnapshotStatus::NeedsRetry:
+			return TEXT("waiting for Slate geometry");
+		case K2::EGraphGeometrySnapshotStatus::InvalidInput:
+			return TEXT("invalid input");
+	}
+	return TEXT("unknown");
+}
+} // namespace
+
+TValueOrError<void, FString> ValidateGeometryForComparison(
+	const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry
+)
+{
+	const FComparisonGeometryCounts Counts = CountComparisonGeometry(Graph, Geometry);
+	if (JudgeComparisonGeometry(Counts, Geometry) == EComparisonGeometry::Ready) { return MakeValue(); }
+	return MakeError(
+		FString::Printf(
+			TEXT(
+				"Benchmark geometry is not ready (snapshot %s): %d/%d graph nodes have bounds, %d use current Slate "
+				"tick "
+				"geometry, and %d of %d linked pins have no captured anchor. Wait for one editor frame and retry."
+			),
+			DescribeSnapshotStatus(Geometry.Status),
+			Counts.MeasuredNodes,
+			Counts.MeasurableNodes,
+			Counts.SlateSizedNodes,
+			Counts.UnanchoredLinkedPins,
+			Counts.LinkedPins
+		)
+	);
 }
 } // namespace GraphFormatter::Benchmark

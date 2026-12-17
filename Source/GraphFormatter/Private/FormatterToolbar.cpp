@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See LICENSE in the plugin root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "FormatterToolbar.h"
 
@@ -26,7 +23,6 @@ struct FOptionsEntries
 	TSharedPtr<FUICommandInfo> Primary;
 	TSharedPtr<FUICommandInfo> RouteWires;
 	TSharedPtr<FUICommandInfo> KeepWires;
-	TSharedPtr<FUICommandInfo> Compare;
 	FText LocalVariablesLabel;
 	FText ArrowToolTip;
 };
@@ -52,14 +48,12 @@ FOptionsEntries EntriesFor(const EOptionsMenu Menu)
 		return { Commands.TidyGraph,
 				 Commands.TidyGraphWithRouting,
 				 Commands.TidyGraphKeepWires,
-				 nullptr,
 				 LOCTEXT("TidyLocalVariables", "Tidy + Local Variables"),
 				 LOCTEXT("TidyOptions", "Tidy options") };
 	}
 	return { Commands.FormatGraph,
 			 Commands.FormatGraphWithRouting,
 			 Commands.FormatGraphKeepWires,
-			 Commands.CompareFormatters,
 			 LOCTEXT("FormatLocalVariables", "Format + Local Variables"),
 			 LOCTEXT("FormatOptions", "Format options") };
 }
@@ -170,11 +164,6 @@ void FillOptionsMenu(FMenuBuilder& Builder, const EOptionsMenu Menu)
 		),
 		ToolbarPrivate::EditorIcon("Graph.Function.FunctionLocalVariableIcon"),
 		FUIAction(FExecuteAction(), FCanExecuteAction::CreateStatic(&ToolbarPrivate::IsNeverAvailable))
-	);
-	if (!Entries.Compare.IsValid()) { return; }
-	Builder.AddSeparator();
-	Builder.AddMenuEntry(
-		Entries.Compare, NAME_None, TAttribute<FText>(), TAttribute<FText>(), ToolbarPrivate::EditorIcon("BlueprintDif.HorizontalDiff")
 	);
 }
 } // namespace GraphFormatter

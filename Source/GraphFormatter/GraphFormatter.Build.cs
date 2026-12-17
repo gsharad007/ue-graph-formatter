@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 namespace UnrealBuildTool.Rules
 {
@@ -13,11 +10,7 @@ namespace UnrealBuildTool.Rules
 		{
 			PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 			PublicIncludePaths.Add(ModuleDirectory);
-			PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "Private", "ThirdParty", "BlueprintAutoLayout"));
-			PrivateDefinitions.Add("BLUEPRINTAUTOLAYOUT_API=");
-			PrivateIncludePathModuleNames.Add("GraphFormatterAdaptagrams");
 			PrivateIncludePathModuleNames.Add("KismetCompiler");
-			DynamicallyLoadedModuleNames.Add("GraphFormatterAdaptagrams");
 
 			PrivateDependencyModuleNames.AddRange(
 				new string[]

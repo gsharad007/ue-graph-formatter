@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See LICENSE in the plugin root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "K2/K2GraphFormatter.h"
 

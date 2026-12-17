@@ -1,13 +1,10 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "K2/K2GraphFormatter.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
-#include "Benchmark/GraphFormatterBenchmark.h"
+#include "Benchmark/GraphFormatterBenchmarkMetrics.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
 #include "EdGraph/EdGraphPin.h"
@@ -235,7 +232,7 @@ public:
 
 		const FGraphGeometrySnapshot Geometry = FGraphGeometrySnapshot::Capture(*Panel);
 		const TValueOrError<void, FString> Valid =
-			Benchmark::FGraphFormatterBenchmark::ValidateGeometryForComparison(*WorkingGraph, Geometry);
+			Benchmark::ValidateGeometryForComparison(*WorkingGraph, Geometry);
 		if (Valid.HasError()) { return RetryOrFail(Test, Valid.GetError()); }
 
 		if (Stage == EStage::InitialFormat)
@@ -383,7 +380,7 @@ bool FLoomLiftCatWalkLiveSlateCommand::Update()
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FLoomLiftCatWalkLiveSlateRegressionTest,
 	"Project.Unit Tests.GraphFormatter.K2.LiveSlate.LoomLiftCatWalkEventGraph",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FLoomLiftCatWalkLiveSlateRegressionTest::RunTest(const FString& Parameters)

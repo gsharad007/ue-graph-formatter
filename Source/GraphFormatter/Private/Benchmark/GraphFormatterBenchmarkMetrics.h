@@ -1,11 +1,9 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Templates/ValueOrError.h"
 
 class UEdGraph;
 
@@ -59,4 +57,7 @@ FGraphBenchmarkBaseline CaptureBaseline(const UEdGraph& Graph);
 FGraphQualityMetrics MeasureGraphQuality(
 	const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry, const FGraphBenchmarkBaseline& Baseline, double GridSize
 );
+
+[[nodiscard]]
+TValueOrError<void, FString> ValidateGeometryForComparison(const UEdGraph& Graph, const K2::FGraphGeometrySnapshot& Geometry);
 } // namespace GraphFormatter::Benchmark

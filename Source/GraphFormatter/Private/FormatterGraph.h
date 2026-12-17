@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #pragma once
 
@@ -67,12 +64,6 @@ struct FFormatterGraphConfig
 	FFormatterGraphConfig WithKind(EFormatterGraphKind InGraphKind) const;
 };
 
-enum class EFormatterNodeOwnership : uint8
-{
-	Owned,
-	Released,
-};
-
 class FFormatterPin
 {
 public:
@@ -103,7 +94,8 @@ public:
 class FFormatterNode
 {
 public:
-	static FFormatterNode* CreateDummy();
+	[[nodiscard]]
+	static TUniquePtr<FFormatterNode> CreateDummy();
 	static TArray<FFormatterEdge*> GetEdgeBetweenTwoLayer(
 		const TArray<FFormatterNode*>& LowerLayer,
 		const TArray<FFormatterNode*>& UpperLayer,
@@ -118,17 +110,7 @@ public:
 
 	void* OriginalNode = nullptr;
 
-	FFormatterGraph* SubGraph = nullptr;
-
 	FVector2D Size;
-
-	TArray<FFormatterEdge*> InEdges;
-
-	TArray<FFormatterEdge*> OutEdges;
-
-	TArray<FFormatterPin*> InPins;
-
-	TArray<FFormatterPin*> OutPins;
 
 	int32 PathDepth;
 
@@ -142,7 +124,7 @@ public:
 	~FFormatterNode();
 	void Connect(FFormatterPin* SourcePin, FFormatterPin* TargetPin, float Weight = 1);
 	void Disconnect(FFormatterPin* SourcePin, FFormatterPin* TargetPin);
-	void AddPin(FFormatterPin* Pin);
+	FFormatterPin* AddPin(TUniquePtr<FFormatterPin> Pin);
 	TArray<FFormatterNode*> GetSuccessors() const;
 	TArray<FFormatterNode*> GetPredecessors() const;
 	bool IsSource() const;
@@ -170,13 +152,40 @@ public:
 	void InitPosition(FVector2D InPosition);
 	void SetPosition(FVector2D InPosition);
 	FVector2D GetPosition() const;
-	void SetSubGraph(FFormatterGraph* InSubGraph);
+	void SetSubGraph(TUniquePtr<FFormatterGraph> InSubGraph);
+	[[nodiscard]]
+	FFormatterGraph* GetSubGraph() const
+	{ return SubGraph; }
+	[[nodiscard]]
+	TConstArrayView<FFormatterEdge*> GetInEdges() const
+	{ return InEdges; }
+	[[nodiscard]]
+	TConstArrayView<FFormatterEdge*> GetOutEdges() const
+	{ return OutEdges; }
+	[[nodiscard]]
+	TConstArrayView<FFormatterPin*> GetInPins() const
+	{ return InPins; }
+	[[nodiscard]]
+	TConstArrayView<FFormatterPin*> GetOutPins() const
+	{ return OutPins; }
 	void UpdatePinsOffset(FVector2D Border);
 	friend class FConnectedGraph;
+	friend class FFormatterGraph;
 
 private:
+	FFormatterPin* StorePin(TUniquePtr<FFormatterPin> Pin);
+
+	FFormatterGraph* SubGraph = nullptr;
+	TArray<FFormatterEdge*> InEdges;
+	TArray<FFormatterEdge*> OutEdges;
+	TArray<FFormatterPin*> InPins;
+	TArray<FFormatterPin*> OutPins;
+
 	float OrderValue{ 0.0f };
 	FVector2D Position;
+	TArray<TUniquePtr<FFormatterPin>> PinStorage;
+	TArray<TUniquePtr<FFormatterEdge>> EdgeStorage;
+	TUniquePtr<FFormatterGraph> SubGraphStorage;
 };
 
 class FFormatterGraph
@@ -187,12 +196,14 @@ public:
 
 	FFormatterGraph(const FFormatterGraph& Other);
 	virtual ~FFormatterGraph();
-	virtual TArray<FFormatterNode*> ReleaseNodes();
-	virtual FFormatterGraph* Clone();
+	[[nodiscard]]
+	virtual TArray<TUniquePtr<FFormatterNode>> ReleaseNodes();
+	[[nodiscard]]
+	virtual TUniquePtr<FFormatterGraph> Clone();
 
 	explicit FFormatterGraph(const FFormatterGraphConfig& InConfig);
 
-	void AddNode(FFormatterNode* InNode);
+	FFormatterNode* AddNode(TUniquePtr<FFormatterNode> InNode);
 
 	virtual TMap<void*, FVector2D> GetPinsOffset() { return {}; }
 
@@ -226,10 +237,24 @@ public:
 	EFormatterLayoutDirection GetLayoutDirection() const
 	{ return Config.LayoutDirection; }
 	bool (*NodeComparer)(const FFormatterNode& A, const FFormatterNode& B) = nullptr;
-	TMap<void*, FFormatterPin*> OriginalPinsMap;
-	TArray<FFormatterNode*> Nodes;
+
+	[[nodiscard]]
+	TConstArrayView<FFormatterNode*> GetNodes() const
+	{ return Nodes; }
+	[[nodiscard]]
+	const TMap<void*, FFormatterPin*>& GetOriginalPinsMap() const
+	{ return OriginalPinsMap; }
+
+	template<typename TPredicate>
+	void SortNodes(TPredicate Predicate)
+	{
+		Nodes.Sort(MoveTemp(Predicate));
+	}
 
 protected:
+	TMap<void*, FFormatterPin*> OriginalPinsMap;
+	TArray<FFormatterNode*> Nodes;
+	TArray<TUniquePtr<FFormatterNode>> OwnedNodes;
 	TMap<FGuid, FFormatterNode*> NodesMap;
 	TMap<FGuid, FFormatterGraph*> SubGraphs;
 	TMap<FGuid, FFormatterPin*> PinsMap;
@@ -239,18 +264,18 @@ protected:
 
 private:
 	FFormatterGraphConfig Config;
-	EFormatterNodeOwnership NodeOwnership = EFormatterNodeOwnership::Owned;
 };
 
 class FDisconnectedGraph : public FFormatterGraph
 {
-	TArray<FFormatterGraph*> ConnectedGraphs;
+	TArray<TUniquePtr<FFormatterGraph>> ConnectedGraphs;
 
 public:
 	explicit FDisconnectedGraph(const FFormatterGraphConfig& InConfig);
-	void AddGraph(FFormatterGraph* Graph);
+	void AddGraph(TUniquePtr<FFormatterGraph> Graph);
 	virtual ~FDisconnectedGraph() override;
-	virtual TArray<FFormatterNode*> ReleaseNodes() override;
+	[[nodiscard]]
+	virtual TArray<TUniquePtr<FFormatterNode>> ReleaseNodes() override;
 	virtual TMap<void*, FVector2D> GetPinsOffset() override;
 	virtual TArray<FFormatterPin*> GetInputPins() const override;
 	virtual TArray<FFormatterPin*> GetOutputPins() const override;
@@ -265,7 +290,8 @@ class FConnectedGraph : public FFormatterGraph
 public:
 	explicit FConnectedGraph(const FFormatterGraphConfig& InConfig);
 	FConnectedGraph(const FConnectedGraph& Other);
-	virtual FFormatterGraph* Clone() override;
+	[[nodiscard]]
+	virtual TUniquePtr<FFormatterGraph> Clone() override;
 	void RemoveNode(FFormatterNode* NodeToRemove);
 	virtual void Format() override;
 	virtual TMap<void*, FBox2D> GetBoundMap() override;

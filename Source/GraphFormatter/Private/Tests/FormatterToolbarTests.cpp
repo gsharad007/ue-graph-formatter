@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See LICENSE in the plugin root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "FormatterToolbar.h"
 
@@ -166,7 +163,7 @@ bool FFormatterToolbarOtherEditorTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	TestEqual(
-		TEXT("Tidy, reroute options, Compare and Flat Spline need a Blueprint graph"),
+		TEXT("Tidy, reroute options and Flat Spline need a Blueprint graph"),
 		ToolbarFor(EToolbarScope::OtherGraphEditor),
 		FString(TEXT("FormatGraph"))
 	);
@@ -175,7 +172,7 @@ bool FFormatterToolbarOtherEditorTest::RunTest(const FString& Parameters)
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FFormatterToolbarMenusTest,
-	"Project.Unit Tests.GraphFormatter.Toolbar.OptionsOfferRerouteChoicesDisabledLocalVariablesAndCompare",
+	"Project.Unit Tests.GraphFormatter.Toolbar.OptionsOfferRerouteChoicesAndDisabledLocalVariables",
 	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
 )
 
@@ -183,9 +180,9 @@ bool FFormatterToolbarMenusTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	TestEqual(
-		TEXT("Format options end with Compare"),
+		TEXT("Format options"),
 		MenuFor(EOptionsMenu::Format),
-		FString(TEXT("FormatGraphWithRouting, FormatGraphKeepWires, Disabled, CompareFormatters"))
+		FString(TEXT("FormatGraphWithRouting, FormatGraphKeepWires, Disabled"))
 	);
 	TestEqual(
 		TEXT("Tidy options"), MenuFor(EOptionsMenu::Tidy), FString(TEXT("TidyGraphWithRouting, TidyGraphKeepWires, Disabled"))

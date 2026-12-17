@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "K2/K2ExecutionSpine.h"
 
@@ -275,10 +272,17 @@ const UEdGraphPin* FindSpineExecutionOutput(const UEdGraphNode& Node)
 
 bool IsSpineExecutionPin(const UEdGraphPin& Pin)
 {
+	const UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
+	const bool bNeedsOutput = Node != nullptr && Pin.Direction == EGPD_Output && IsSpineExecPin(Pin) && !Pin.LinkedTo.IsEmpty();
+	return IsSpineExecutionPin(Pin, bNeedsOutput ? FindSpineExecutionOutput(*Node) : nullptr);
+}
+
+bool IsSpineExecutionPin(const UEdGraphPin& Pin, const UEdGraphPin* SpineOutput)
+{
 	if (!IsSpineExecPin(Pin) || Pin.LinkedTo.IsEmpty()) { return false; }
 	const UEdGraphNode* Node = Pin.GetOwningNodeUnchecked();
 	if (Node == nullptr) { return false; }
-	if (Pin.Direction == EGPD_Output) { return FindSpineExecutionOutput(*Node) == &Pin; }
+	if (Pin.Direction == EGPD_Output) { return SpineOutput == &Pin; }
 	for (const UEdGraphPin* Candidate : Node->Pins)
 	{
 		if (Candidate != nullptr && Candidate->Direction == EGPD_Input && IsSpineExecPin(*Candidate)

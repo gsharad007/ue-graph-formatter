@@ -4,11 +4,8 @@
 
 The selected production architecture is a deterministic, native C++ Blueprint/K2 layout core plus a
 separate, conservative native wire router. The production formatting path has no Java, JavaScript,
-.NET, GPL, LGPL, or EPL layout dependency. The plugin now also ships two explicitly optional benchmark
-oracles: LGPL Adaptagrams/libavoid in a separate dynamically loaded editor DLL, and the unmodified
-EPL-2.0 elkjs bundle launched out of process through a local Node.js runtime. Neither is used by the
-production command. They exist so independent placement and routing results can be compared on real
-graphs. The design borrows proven ideas from ELK Layered, Graphviz/dot, Sugiyama-style layered drawing,
+.NET, GPL, LGPL, or EPL layout dependency. The earlier comparison backends (Blueprint Auto Layout,
+Adaptagrams/libavoid and elkjs/ELK Layered) and the Compare window were removed. The design borrows proven ideas from ELK Layered, Graphviz/dot, Sugiyama-style layered drawing,
 and object-avoiding connector routers, but owns the Unreal-specific semantic model, transactions,
 geometry capture, and topology safety.
 
@@ -597,10 +594,7 @@ The current architecture intentionally does not promise the following:
   automation require exact target binding; layout-core correctness cannot compensate for formatting
   the wrong visible graph.
 - **Licenses are not performance features.** ELK, OGDF, Graphviz, MSAGL, or dagre should not be
-  vendored casually because a screenshot looked good. The benchmark-only libavoid integration is
-  isolated in its own dynamically loaded LGPL DLL; the benchmark-only elkjs bundle is pinned, unmodified,
-  separately noticed, and launched out of process. Neither is part of the production formatter. Any
-  backend must pass the same topology, determinism, integration, and distribution gates.
+  vendored casually because a screenshot looked good. Any backend must pass the same topology, determinism, integration, and distribution gates.
 
 ## Roadmap to "god mode"
 
@@ -648,18 +642,7 @@ incremental scope selection, and interactive preview rather than basic mental-ma
 ### Phase 4: evidence-driven tuning (started)
 
 - Grow the real Blueprint corpus and store per-graph metrics.
-- Use the implemented blinded original/A/B/C/D window to compare the native formatter, the pinned MIT
-  Blueprint Auto Layout implementation, native placement plus isolated libavoid routing, and pinned
-  elkjs/ELK Layered placement plus orthogonal routing. Persist per-criterion ballots, objective metrics,
-  geometry/configuration provenance, and all five judged PNG panes; treat backends as oracles, not
-  production requirements. Refuse fallback-only source captures, recapture metrics from the rendered
-  result panes, and use one common zoom factor for all five images. The libavoid adapter routes only
-  defect wires and validates the exact external proposal through the production rendered-spline safety
-  gate. Blueprint Auto Layout consumes captured source pin offsets instead of silently estimating every
-  pin in its transient graph. ELK receives measured node sizes and fixed linked-pin ports, K2-weighted
-  execution/model-order/spacing constraints, and preserves its exact JSON input, output, and process log
-  for audit. Hard readability regressions are labelled invalid rather than hidden behind a successful
-  backend return code.
+- Compare candidate layouts with the scorecard tooling (`Tools/Scorecard`) and objective metrics.
 - Keep Graphviz as an offline oracle candidate only if a later experiment justifies its integration and
   runtime cost.
 - Run repeated human reviews focused on scan time and error rate, not only compactness.

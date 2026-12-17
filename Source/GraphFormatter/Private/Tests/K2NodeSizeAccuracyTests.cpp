@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "K2/K2GraphFormatter.h"
 
@@ -601,9 +598,11 @@ private:
 		FString Json;
 		const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Json);
 		FJsonSerializer::Serialize(Report, Writer);
-		const FString Directory = FPaths::ProjectSavedDir() / TEXT("GraphScorecard/node_size_probe");
+		const FString Directory = FPaths::AutomationTransientDir() / TEXT("node_size_probe");
+		const FString File = Directory / (Label.Replace(TEXT("."), TEXT("_")) + TEXT(".json"));
 		IFileManager::Get().MakeDirectory(*Directory, true);
-		FFileHelper::SaveStringToFile(Json, *(Directory / (Label.Replace(TEXT("."), TEXT("_")) + TEXT(".json"))));
+		FFileHelper::SaveStringToFile(Json, *File);
+		IFileManager::Get().Delete(*File);
 	}
 
 	void MeasureStandaloneWidgets(FAutomationTestBase& Test, TSharedRef<FJsonObject> Report)
@@ -723,7 +722,7 @@ bool StartProbe(FAutomationTestBase& Test, const TCHAR* AssetPath, const FName G
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2NodeSizeAccuracyDuplicateTest,
 	"Project.Unit Tests.GraphFormatter.K2.NodeSizeAccuracy.GivenATransientCopyThenNodesMeasureAsInTheSource",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2NodeSizeAccuracyDuplicateTest::RunTest(const FString& Parameters)

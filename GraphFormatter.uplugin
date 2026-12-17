@@ -5,11 +5,7 @@
 	"FriendlyName": "GraphFormatter",
 	"Description": "Deterministic, execution-first graph layout with readable data grouping, grid alignment, and opt-in K2 reroute generation.",
 	"Category": "Tools",
-	"CreatedBy": "Howaajin",
-	"CreatedByURL": "https://github.com/howaajin/graphformatter",
-	"DocsURL": "https://github.com/howaajin/graphformatter/blob/master/README.md",
-	"MarketplaceURL": "com.epicgames.launcher://ue/marketplace/content/297159d6d3f4425b9c095b18a811a401",
-	"SupportURL": "https://github.com/howaajin/graphformatter/issues",
+	"CreatedBy": "sharad",
 	"EnabledByDefault": true,
 	"CanContainContent": false,
 	"IsBetaVersion": false,
@@ -20,16 +16,6 @@
 			"Name": "GraphFormatter",
 			"Type": "Editor",
 			"LoadingPhase": "PostEngineInit",
-			"PlatformAllowList": [
-				"Win64",
-				"Mac",
-				"Linux"
-			]
-		},
-		{
-			"Name": "GraphFormatterAdaptagrams",
-			"Type": "Editor",
-			"LoadingPhase": "None",
 			"PlatformAllowList": [
 				"Win64",
 				"Mac",

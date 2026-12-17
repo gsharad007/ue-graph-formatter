@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "K2/K2GraphFormatter.h"
 
@@ -105,7 +102,7 @@ UEdGraph* FindGraph(UBlueprint& Blueprint, const TCHAR* Name)
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(
 	FK2FallbackShapeTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.FallbackShape",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 void FK2FallbackShapeTest::GetTests(TArray<FString>& OutBeautifiedNames, TArray<FString>& OutTestCommands) const
@@ -297,7 +294,7 @@ TOptional<FBudgetRun> FormatWithBudget(const FCase& Case, const int32 Budget)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2FallbackBudgetTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.FallbackBudget.UnprovenFixedPointIsNeverAdopted",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2FallbackBudgetTest::RunTest(const FString& Parameters)

@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #pragma once
 
@@ -32,4 +29,7 @@ const UEdGraphPin* FindSpineExecutionOutput(const UEdGraphNode& Node);
 
 [[nodiscard]]
 bool IsSpineExecutionPin(const UEdGraphPin& Pin);
+
+[[nodiscard]]
+bool IsSpineExecutionPin(const UEdGraphPin& Pin, const UEdGraphPin* SpineOutput);
 } // namespace GraphFormatter::K2

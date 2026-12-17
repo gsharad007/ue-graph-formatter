@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #pragma once
 
@@ -78,14 +75,23 @@ struct FFormatter
 	static SGraphEditor* FindGraphEditorForTopLevelWindow();
 	static SGraphEditor* FindGraphEditorByCursor();
 
+	[[nodiscard]]
 	SGraphPanel* GetCurrentPanel() const;
+	[[nodiscard]]
 	SGraphNode* GetWidget(const UEdGraphNode* Node) const;
+	[[nodiscard]]
 	TSet<UEdGraphNode*> GetAllNodes() const;
+	[[nodiscard]]
 	float GetCommentNodeTitleHeight(const UEdGraphNode* Node) const;
+	[[nodiscard]]
 	FVector2D GetNodeSize(const UEdGraphNode* Node) const;
+	[[nodiscard]]
 	FVector2D GetNodePosition(const UEdGraphNode* Node) const;
+	[[nodiscard]]
 	FVector2D GetPinOffset(const UEdGraphPin* Pin) const;
+	[[nodiscard]]
 	FSlateRect GetNodesBound(const TSet<UEdGraphNode*>& Nodes) const;
+	[[nodiscard]]
 	TSet<UEdGraphNode*> GetNodesUnderComment(const UEdGraphNode_Comment* CommentNode) const;
 
 	[[nodiscard]]

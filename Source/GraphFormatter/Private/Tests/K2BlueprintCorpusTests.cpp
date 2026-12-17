@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "K2/K2GraphFormatter.h"
 
@@ -1769,7 +1766,7 @@ void VerifyRoutedReadabilityDoesNotRegress(
 IMPLEMENT_COMPLEX_AUTOMATION_TEST(
 	FK2BlueprintCorpusModesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.BlueprintModes",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 void FK2BlueprintCorpusModesTest::GetTests(TArray<FString>& OutBeautifiedNames, TArray<FString>& OutTestCommands) const
@@ -2274,7 +2271,7 @@ bool FK2BlueprintCorpusModesTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusElseIfChainStaysStraightTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.ElseIfChain.Lever3StaysStraight",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusElseIfChainStaysStraightTest::RunTest(const FString& Parameters)
@@ -2461,7 +2458,7 @@ private:
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusRerouteStaysInCommentTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.RerouteStaysInComment.DomeExperienceCamera",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusRerouteStaysInCommentTest::RunTest(const FString& Parameters)
@@ -2549,7 +2546,7 @@ bool FK2CorpusRerouteStaysInCommentTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusSplitDropsRerouteOnlyPiecesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.SplitDropsRerouteOnlyPieces.VisitFeature",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusSplitDropsRerouteOnlyPiecesTest::RunTest(const FString& Parameters)
@@ -2634,7 +2631,7 @@ bool FK2CorpusSplitDropsRerouteOnlyPiecesTest::RunTest(const FString& Parameters
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusRankLoopBodiesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.RankLoopBodies.LookAtLocation",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusRankLoopBodiesTest::RunTest(const FString& Parameters)
@@ -3113,7 +3110,7 @@ FTwoPressOutcome FormatTwice(
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusLaneRetryTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.LaneRetry.TetherSurfaceValid",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusLaneRetryTest::RunTest(const FString& Parameters)
@@ -3164,7 +3161,7 @@ bool FK2CorpusLaneRetryTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusMergeReroutesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.MergeReroutes.MenuForPCAndScopeActor",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusMergeReroutesTest::RunTest(const FString& Parameters)
@@ -3215,7 +3212,7 @@ bool FK2CorpusMergeReroutesTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusSharedSourceLanesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.SharedSourceLanes.InventoryBox",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusSharedSourceLanesTest::RunTest(const FString& Parameters)
@@ -3262,7 +3259,7 @@ bool FK2CorpusSharedSourceLanesTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusSharedLaneEventGroupTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.SharedSourceLanes.ZiplineEventGroup",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusSharedLaneEventGroupTest::RunTest(const FString& Parameters)
@@ -3333,7 +3330,7 @@ const UEdGraph* LoadCorpusGraph(FAutomationTestBase& Test, const TCHAR* ObjectPa
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusStackFootprintAnchorsTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.StackFootprintAnchors.TriangulatorConvertMesh",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusStackFootprintAnchorsTest::RunTest(const FString& Parameters)
@@ -3368,7 +3365,7 @@ bool FK2CorpusStackFootprintAnchorsTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusNestedCommentsGrowParentsTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.NestedCommentsGrowParents.Dial",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusNestedCommentsGrowParentsTest::RunTest(const FString& Parameters)
@@ -3398,7 +3395,7 @@ bool FK2CorpusNestedCommentsGrowParentsTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusSecondFormatOwnLanesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.SecondFormat.DirectWireIgnoresOwnLanes",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusSecondFormatOwnLanesTest::RunTest(const FString& Parameters)
@@ -3432,7 +3429,7 @@ bool FK2CorpusSecondFormatOwnLanesTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusBoundEventsFollowBinderTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.BoundEventsFollowBinder.TravelBubble",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusBoundEventsFollowBinderTest::RunTest(const FString& Parameters)
@@ -3471,7 +3468,7 @@ bool FK2CorpusBoundEventsFollowBinderTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusBoundEventNearBinderTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.BoundEventsFollowBinder.GrimReaperHandTool",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusBoundEventNearBinderTest::RunTest(const FString& Parameters)
@@ -3514,7 +3511,7 @@ bool FK2CorpusBoundEventNearBinderTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusTidyKeepsAuthoredFramesTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.TidyKeepsAuthoredFrames.Notifications",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusTidyKeepsAuthoredFramesTest::RunTest(const FString& Parameters)
@@ -3556,7 +3553,7 @@ bool FK2CorpusTidyKeepsAuthoredFramesTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusPlannedVersusAppliedScoreTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.Score.PlannedVersusAppliedMatchesTheResult",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusPlannedVersusAppliedScoreTest::RunTest(const FString& Parameters)
@@ -3619,7 +3616,7 @@ bool FK2CorpusPlannedVersusAppliedScoreTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusLanesNearerSideTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.LanesNearerSide.PushCommands",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusLanesNearerSideTest::RunTest(const FString& Parameters)
@@ -3672,7 +3669,7 @@ bool FK2CorpusLanesNearerSideTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2WorseThanAuthoredRuleTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.WorseThanAuthored.Rule",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2WorseThanAuthoredRuleTest::RunTest(const FString& Parameters)
@@ -3706,7 +3703,7 @@ bool FK2WorseThanAuthoredRuleTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2WorseThanAuthoredUndoTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.WorseThanAuthored.GravityAnchorCanInteractOneUndo",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2WorseThanAuthoredUndoTest::RunTest(const FString& Parameters)
@@ -3778,7 +3775,7 @@ bool FK2WorseThanAuthoredUndoTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusStraightLaneCornerTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.StraightLaneCorner.GetPOIEncounterSkillCheck",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusStraightLaneCornerTest::RunTest(const FString& Parameters)
@@ -3874,7 +3871,7 @@ bool FK2CorpusStraightLaneCornerTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusStraightLaneCornerGutterTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.StraightLaneCorner.GutterClimbTravelBubbleGate",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusStraightLaneCornerGutterTest::RunTest(const FString& Parameters)
@@ -3917,7 +3914,7 @@ bool FK2CorpusStraightLaneCornerGutterTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusLaneChainsStraightFirstTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.LaneChainsStraightFirst.PickRandomGridLocation",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusLaneChainsStraightFirstTest::RunTest(const FString& Parameters)
@@ -3960,7 +3957,7 @@ bool FK2CorpusLaneChainsStraightFirstTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusAuthoredLanesNearerSideTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.AuthoredLanesNearerSide.SortedByIntegrityLoss",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusAuthoredLanesNearerSideTest::RunTest(const FString& Parameters)
@@ -4017,7 +4014,7 @@ bool SetRun121Switches(FScopedExperimentSwitches& Switches)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusLoopBodySpineTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.LoopBodySpine.SortedByIntegrityLoss",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusLoopBodySpineTest::RunTest(const FString& Parameters)
@@ -4064,7 +4061,7 @@ bool FK2CorpusLoopBodySpineTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusReroutesStayInSliceTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.ReroutesStayInSlice.DeployablePlatform",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusReroutesStayInSliceTest::RunTest(const FString& Parameters)
@@ -4115,7 +4112,7 @@ bool FK2CorpusReroutesStayInSliceTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FK2CorpusEventNodeOnGridTest,
 	"Project.Unit Tests.GraphFormatter.K2Corpus.AlignEventNode.GrimReaperHandTool",
-	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+	EAutomationTestFlags::StressFilter | EAutomationTestFlags::EditorContext
 )
 
 bool FK2CorpusEventNodeOnGridTest::RunTest(const FString& Parameters)

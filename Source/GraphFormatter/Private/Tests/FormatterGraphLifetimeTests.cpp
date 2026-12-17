@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- * Copyright (c) GraphFormatter contributors. All rights reserved.
- * Licensed under the MIT License. See LICENSE in the plugin root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "FormatterBlueprintLibrary.h"
 
@@ -150,14 +147,14 @@ bool FFormatterGraphFormatTwiceTest::RunTest(const FString& Parameters)
 	const FLongEdgeGraph Fixture = MakeLongEdgeGraph();
 
 	UGraphLayoutLibrary::Format(Fixture.Graph);
-	TestEqual(TEXT("first Format adds one dummy node for the long edge"), Fixture.Graph->Graph->Nodes.Num(), 4);
+	TestEqual(TEXT("first Format adds one dummy node for the long edge"), Fixture.Graph->GetGraph()->GetNodes().Num(), 4);
 	TestVerticalLayerOrder(*this, Fixture, TEXT("first Format"));
 
 	UGraphLayoutLibrary::Format(Fixture.Graph);
 	TestVerticalLayerOrder(*this, Fixture, TEXT("second Format"));
 
 	UGraphLayoutLibrary::DestroyGraph(Fixture.Graph);
-	TestNull(TEXT("DestroyGraph clears the native graph"), Fixture.Graph->Graph);
+	TestNull(TEXT("DestroyGraph clears the native graph"), Fixture.Graph->GetGraph());
 	return true;
 }
 
@@ -182,7 +179,7 @@ bool FFormatterGraphNullAndDestroyedTest::RunTest(const FString& Parameters)
 		TEXT("AddNode works on a live graph"), UGraphLayoutLibrary::AddNode(Graph, FVector2D::ZeroVector, LifetimeNodeSize)
 	);
 	UGraphLayoutLibrary::DestroyGraph(Graph);
-	TestNull(TEXT("DestroyGraph clears the native graph"), Graph->Graph);
+	TestNull(TEXT("DestroyGraph clears the native graph"), Graph->GetGraph());
 
 	UGraphLayoutLibrary::DestroyGraph(Graph);
 	UGraphLayoutLibrary::Format(Graph);
@@ -216,8 +213,8 @@ bool FFormatterGraphSubGraphOwnershipTest::RunTest(const FString& Parameters)
 	UFormatterPin* OuterIn = UGraphLayoutLibrary::AddPin(Outer, FVector2D(60.0, 0.0), EFormatterPinDirection::In);
 	AddExpectedMessagePlain(TEXT("Connect: the pins belong to different graphs"), ELogVerbosity::Warning);
 	UGraphLayoutLibrary::Connect(InnerOut, OuterIn);
-	TestEqual(TEXT("a cross-graph edge is not created"), InnerTop->Node->OutEdges.Num(), 1);
-	TestEqual(TEXT("a cross-graph edge has no reverse side"), Outer->Node->InEdges.Num(), 0);
+	TestEqual(TEXT("a cross-graph edge is not created"), InnerTop->GetNode()->GetOutEdges().Num(), 1);
+	TestEqual(TEXT("a cross-graph edge has no reverse side"), Outer->GetNode()->GetInEdges().Num(), 0);
 	UGraphLayoutLibrary::DestroyGraph(Other);
 
 	UFormatterGraph* Parent = UGraphLayoutLibrary::CreateGraph(EFormatterLayoutDirection::Vertical);
@@ -230,16 +227,16 @@ bool FFormatterGraphSubGraphOwnershipTest::RunTest(const FString& Parameters)
 	);
 	UFormatterNode* Group = UGraphLayoutLibrary::AddNode(Parent, FVector2D::ZeroVector, LifetimeNodeSize, SubGraph);
 	TestNotNull(TEXT("a formatted graph can be attached as a sub-graph"), Group);
-	TestNull(TEXT("the node owns the sub-graph after attach"), SubGraph->Graph);
+	TestNull(TEXT("the node owns the sub-graph after attach"), SubGraph->GetGraph());
 	TestNull(
 		TEXT("an attached sub-graph cannot be attached again"),
 		UGraphLayoutLibrary::AddNode(Parent, FVector2D::ZeroVector, LifetimeNodeSize, SubGraph)
 	);
 
 	UGraphLayoutLibrary::Format(Parent);
-	if (TestNotNull(TEXT("the parent graph survives Format"), Parent->Graph))
+	if (TestNotNull(TEXT("the parent graph survives Format"), Parent->GetGraph()))
 	{
-		TestEqual(TEXT("sub-graph nodes are not owned by the parent"), Parent->Graph->Nodes.Num(), 1);
+		TestEqual(TEXT("sub-graph nodes are not owned by the parent"), Parent->GetGraph()->GetNodes().Num(), 1);
 	}
 	const TMap<UFormatterNode*, FBox2D> Bounds = UGraphLayoutLibrary::GetBoundMap(Parent);
 	TestTrue(TEXT("the group node has a bound"), Bounds.Contains(Group));
@@ -249,7 +246,7 @@ bool FFormatterGraphSubGraphOwnershipTest::RunTest(const FString& Parameters)
 
 	UGraphLayoutLibrary::DestroyGraph(SubGraph);
 	UGraphLayoutLibrary::DestroyGraph(Parent);
-	TestNull(TEXT("DestroyGraph clears the parent graph"), Parent->Graph);
+	TestNull(TEXT("DestroyGraph clears the parent graph"), Parent->GetGraph());
 	return true;
 }
 

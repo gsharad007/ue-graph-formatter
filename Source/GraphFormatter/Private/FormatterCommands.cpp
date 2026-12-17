@@ -1,7 +1,4 @@
-/*---------------------------------------------------------------------------------------------
- *  Copyright (c) Howaajin. All rights reserved.
- *  Licensed under the MIT License. See License in the project root for license information.
- *--------------------------------------------------------------------------------------------*/
+// Copyright Unknown Worlds, Inc. All rights reserved.
 
 #include "FormatterCommands.h"
 
@@ -55,14 +52,6 @@ void FFormatterCommands::RegisterCommands()
 		FInputChord()
 	);
 
-	UI_COMMAND(
-		CompareFormatters,
-		"Compare A/B/C/D",
-		"Open a blinded, source-preserving comparison between GraphFormatter, Blueprint Auto Layout, "
-		"Adaptagrams/libavoid, and ELK Layered",
-		EUserInterfaceActionType::Button,
-		FInputChord()
-	);
 	UI_COMMAND(
 		StraightenConnections,
 		"Flat Spline Rendering",
