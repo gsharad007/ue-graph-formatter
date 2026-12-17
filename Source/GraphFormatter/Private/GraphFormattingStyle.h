@@ -44,6 +44,13 @@ enum class EGraphReservedRows : uint8
 	RowsOnly = 2,
 };
 
+enum class EGraphEventGroupAlignment : uint8
+{
+	Off = 0,
+	GroupTop = 1,
+	EventNode = 2,
+};
+
 enum class EGraphWireDrawing : uint8
 {
 	Editor,
@@ -77,7 +84,7 @@ struct FGraphFormattingStyle
 	int32 LongDataWireColumns{ 3 };
 
 	bool bLifecycleEventGroupOrder{ false };
-	bool bAlignEventGroupBounds{ false };
+	EGraphEventGroupAlignment AlignEventGroupBounds{ EGraphEventGroupAlignment::Off };
 	bool bStartAtGraphOrigin{ false };
 	bool bStackInputsBelowReader{ false };
 	int32 BranchPathGapCells{ 0 };

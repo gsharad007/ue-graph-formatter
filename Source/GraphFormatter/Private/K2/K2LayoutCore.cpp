@@ -8081,7 +8081,12 @@ void FLayoutBuilder::PlaceInOpenUnwiredRow(
 
 void FLayoutBuilder::PlaceNewCellBand(FComponentState& Component, const FRect& Bounds, const double BandGap, FCellPackState& State)
 {
-	const double Top = CellBandTop(State, BandGap);
+	double Top = CellBandTop(State, BandGap);
+	if (Settings.bAnchorNodeOnCell && Component.AnchorNode != INDEX_NONE)
+	{
+		const double AnchorFromTop = Nodes[Component.AnchorNode].Position.Y - Bounds.Top;
+		Top = SnapUp(Top + AnchorFromTop, LayoutCell()) - AnchorFromTop;
+	}
 	const FVector2D Offset{ -Bounds.Left, Top - Bounds.Top };
 	OffsetComponent(Component, Offset);
 	State.PreviousBandBottom = Bounds.Bottom + Offset.Y;

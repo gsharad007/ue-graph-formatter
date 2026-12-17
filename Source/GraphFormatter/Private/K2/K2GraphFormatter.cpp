@@ -10926,7 +10926,8 @@ void FK2GraphFormatter::FFormatRun::ApplySpacingSettings()
 void FK2GraphFormatter::FFormatRun::ApplyStyleRuleSettings()
 {
 	LayoutSettings.bOrderSubsectionsByLifecycle = Style.bLifecycleEventGroupOrder;
-	LayoutSettings.bAlignSubsectionBoundsToCell = Style.bAlignEventGroupBounds;
+	LayoutSettings.bAlignSubsectionBoundsToCell = Style.AlignEventGroupBounds != GraphFormatter::EGraphEventGroupAlignment::Off;
+	LayoutSettings.bAnchorNodeOnCell = Style.AlignEventGroupBounds == GraphFormatter::EGraphEventGroupAlignment::EventNode;
 	LayoutSettings.bStackInputsBelowReader = Style.bStackInputsBelowReader;
 	LayoutSettings.BranchPathGapCells = Style.BranchPathGapCells;
 	LayoutSettings.bBranchSlicesClearOverlapOnly = Style.bBranchPathClearsOverlapsOnly;

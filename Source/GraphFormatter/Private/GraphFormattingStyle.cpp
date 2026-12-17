@@ -41,6 +41,13 @@ constexpr FGraphNamedChoice ReservedRowChoices[] = {
 	{ TEXT("On"),       1 },
 	{ TEXT("RowsOnly"), 2 },
 };
+constexpr FGraphNamedChoice EventGroupAlignmentChoices[] = {
+	{ TEXT("Off"),       static_cast<int32>(EGraphEventGroupAlignment::Off)       },
+	{ TEXT("GroupTop"),  static_cast<int32>(EGraphEventGroupAlignment::GroupTop)  },
+	{ TEXT("EventNode"), static_cast<int32>(EGraphEventGroupAlignment::EventNode) },
+	{ TEXT("false"),     static_cast<int32>(EGraphEventGroupAlignment::Off)       },
+	{ TEXT("true"),      static_cast<int32>(EGraphEventGroupAlignment::GroupTop)  },
+};
 constexpr FGraphNamedChoice WireDrawingChoices[] = {
 	{ TEXT("Editor"),   static_cast<int32>(EGraphWireDrawing::Editor)   },
 	{ TEXT("Straight"), static_cast<int32>(EGraphWireDrawing::Straight) },
@@ -87,7 +94,7 @@ constexpr FRuleInfo DocumentedRules[] = {
 	{ TEXT("EventGroupMinGapCells"),
      TEXT("Least free cells between two event groups: the next group starts on the first EventGroupGridCells row this far below. 0: a fixed EventGroupGridCells gap.")            },
 	{ TEXT("AlignEventGroupBounds"),
-     TEXT("true: the top-left corner of each event group, data nodes included, sits on the cell grid.")                                                                           },
+	     TEXT("Off: event groups are not aligned to the cell grid; GroupTop: the top-left corner of each event group, data nodes included, sits on the cell grid; EventNode: the event node itself sits on the cell grid and the group top edge may sit above it. false and true are accepted as Off and GroupTop.") },
 	{ TEXT("DocumentOrigin"),
      TEXT("GraphOrigin: a whole-graph format starts at (0, 0); AuthoredFirstRoot: where the first event was.")                                                                    },
 	{ TEXT("EventGroupDataFlow"),
@@ -353,7 +360,6 @@ constexpr FFlagRule FlagRules[] = {
      TEXT("MinimalMoves")																														 },
 	{ TEXT("GridSnap"),             &FGraphFormattingStyle::bKeepExecPinsInLine,            TEXT("KeepExecPinsInLine"), TEXT("EveryNode")         },
 	{ TEXT("EventGroupOrder"),      &FGraphFormattingStyle::bLifecycleEventGroupOrder,      TEXT("Lifecycle"),          TEXT("Authored")          },
-	TrueFalseRule(TEXT("AlignEventGroupBounds"), &FGraphFormattingStyle::bAlignEventGroupBounds),
 	{ TEXT("EventGroupDataFlow"),   &FGraphFormattingStyle::bEventGroupDataFlowShiftsRight, TEXT("ShiftRight"),         TEXT("Ignore")            },
 	{ TEXT("DocumentOrigin"),       &FGraphFormattingStyle::bStartAtGraphOrigin,            TEXT("GraphOrigin"),        TEXT("AuthoredFirstRoot") },
 	{ TEXT("BoundEventColumn"),     &FGraphFormattingStyle::bBoundEventsBeforeBinder,       TEXT("BeforeBinder"),       TEXT("Origin")            },
@@ -455,6 +461,7 @@ constexpr FChoiceListRule ChoiceListRules[] = {
 	ChoiceListRule<&FGraphFormattingStyle::BranchPathPacking>(TEXT("BranchPathPacking"), BranchPathPackingChoices),
 	ChoiceListRule<&FGraphFormattingStyle::LaneBundlesFromOneNode>(TEXT("LaneBundlesFromOneNode"), LaneBundleChoices),
 	ChoiceListRule<&FGraphFormattingStyle::ReserveRowsForDataWires>(TEXT("ReserveRowsForDataWires"), ReservedRowChoices),
+	ChoiceListRule<&FGraphFormattingStyle::AlignEventGroupBounds>(TEXT("AlignEventGroupBounds"), EventGroupAlignmentChoices),
 	ChoiceListRule<&FGraphFormattingStyle::WireDrawing>(TEXT("WireDrawing"), WireDrawingChoices),
 	ChoiceListRule<&FGraphFormattingStyle::GenericAlgorithm>(TEXT("GenericAlgorithm"), GenericAlgorithmChoices),
 };

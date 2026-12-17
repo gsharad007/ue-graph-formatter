@@ -37,6 +37,7 @@ FEvenlyPlaceStrategy::FEvenlyPlaceStrategy(TArray<TArray<FFormatterNode*>>& InLa
 	: IPositioningStrategy(InLayeredNodes)
 	, Settings(InSettings)
 {
+	if (InLayeredNodes.IsEmpty()) { return; }
 	FVector2D StartPosition;
 	const FFormatterNode* FirstNode = FindFirstNode(InLayeredNodes);
 	if (FirstNode != nullptr) { StartPosition = FirstNode->GetPosition(); }

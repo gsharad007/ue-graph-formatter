@@ -113,8 +113,10 @@ TOptional<FK2RerouteCleanup::FNet> FK2RerouteCleanup::RemovableNet(FGatheredNet 
 	if (Gathered.Removal == ENetRemoval::Kept || !bOneSource || Gathered.Net.Readers.IsEmpty()) { return {}; }
 	UEdGraphPin* Source = Gathered.Sources[0];
 	if (Source->Direction != EGPD_Output) { return {}; }
+	if (Source->GetOwningNode()->IsAutomaticallyPlacedGhostNode()) { return {}; }
 	for (const UEdGraphPin* Reader : Gathered.Net.Readers)
 	{
+		if (Reader->GetOwningNode()->IsAutomaticallyPlacedGhostNode()) { return {}; }
 		if (!IsDirectReader(Schema, *Source, *Reader)) { return {}; }
 	}
 	Gathered.Net.Source = Source;

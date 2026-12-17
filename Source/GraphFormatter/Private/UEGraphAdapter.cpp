@@ -16,12 +16,18 @@ namespace
 FGuid MakeStablePinGuid(const UEdGraphNode& Node, const UEdGraphPin& Pin, const int32 PinOrdinal)
 {
 #if WITH_EDITORONLY_DATA
-	if (Pin.PersistentGuid.IsValid()) { return Pin.PersistentGuid; }
+	const FGuid Declared = Pin.PersistentGuid.IsValid() ? Pin.PersistentGuid : Pin.PinId;
+#else
+	const FGuid Declared = Pin.PinId;
 #endif
-	if (Pin.PinId.IsValid()) { return Pin.PinId; }
-
 	const FString Seed = FString::Printf(
-		TEXT("%s|%d|%d|%s"), *Node.GetPathName(), PinOrdinal, static_cast<int32>(Pin.Direction.GetValue()), *Pin.PinName.ToString()
+		TEXT("%s|%s|%s|%d|%d|%s"),
+		*Node.GetPathName(),
+		*Node.NodeGuid.ToString(),
+		*Declared.ToString(),
+		PinOrdinal,
+		static_cast<int32>(Pin.Direction.GetValue()),
+		*Pin.PinName.ToString()
 	);
 	FGuid Result(
 		FCrc::StrCrc32(*(Seed + TEXT("|A"))),

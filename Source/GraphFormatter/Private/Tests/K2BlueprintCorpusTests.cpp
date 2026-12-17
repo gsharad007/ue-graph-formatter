@@ -4111,6 +4111,57 @@ bool FK2CorpusReroutesStayInSliceTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("with the switch on press two changes nothing"), On.bStable);
 	return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FK2CorpusEventNodeOnGridTest,
+	"Project.Unit Tests.GraphFormatter.K2Corpus.AlignEventNode.GrimReaperHandTool",
+	EAutomationTestFlags::ProductFilter | EAutomationTestFlags::EditorContext
+)
+
+bool FK2CorpusEventNodeOnGridTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	UBlueprint* Source = nullptr;
+	const UEdGraph* SourceGraph = LoadCorpusGraph(
+		*this, TEXT("/Game/Blueprints/GrimeReaperCleaning/BP_GrimReaperHandTool.BP_GrimReaperHandTool"), TEXT("EventGraph"), Source
+	);
+	if (SourceGraph == nullptr) { return false; }
+	for (const bool bEventOnGrid : { true, false })
+	{
+		UBlueprint* Working = DuplicateBlueprintKeepingName(*Source, TEXT("AlignEventNode"));
+		UEdGraph* Graph = Working != nullptr ? FindDuplicatedGraph(*Working, *SourceGraph) : nullptr;
+		TSet<UEdGraphNode*> Scope;
+		int32 RealNodeCount = 0;
+		if (Graph == nullptr || !BuildFormattingScope(*Graph, Scope, RealNodeCount)) { return false; }
+		const FGraphFormattingStyle::FScopedRuleOverride Rule(
+			bEventOnGrid ? TEXT("AlignEventGroupBounds = EventNode") : TEXT("AlignEventGroupBounds = GroupTop")
+		);
+		const FK2FormatResult Result =
+			FK2GraphFormatter::Format(*Graph, MeasureCorpusGeometry(*Graph), Scope, EK2WireRouting::Route);
+		if (!TestEqual(TEXT("the graph formats"), static_cast<int32>(Result.Status), static_cast<int32>(EK2FormatStatus::Formatted)))
+		{
+			return false;
+		}
+		int32 EventCount = 0;
+		int32 EventsOffGrid = 0;
+		for (const TObjectPtr<UEdGraphNode>& Node : Graph->Nodes)
+		{
+			if (Node == nullptr || !Node->IsA<UK2Node_Event>() && !Node->GetClass()->GetName().Contains(TEXT("CustomEvent")))
+			{
+				continue;
+			}
+			++EventCount;
+			EventsOffGrid += Node->NodePosY % FMath::RoundToInt(LayoutCellSize) != 0 ? 1 : 0;
+		}
+		TestTrue(TEXT("the graph has event nodes"), EventCount > 0);
+		if (bEventOnGrid) { TestEqual(TEXT("AlignEventGroupBounds = EventNode: every event row is on the grid"), EventsOffGrid, 0); }
+		else
+		{
+			TestTrue(TEXT("AlignEventGroupBounds = GroupTop: an event row is off the grid (the rule has an effect)"), EventsOffGrid > 0);
+		}
+	}
+	return true;
+}
 } // namespace GraphFormatter::K2::Tests
 
 #endif

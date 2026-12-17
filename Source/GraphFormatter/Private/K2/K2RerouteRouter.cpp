@@ -2954,7 +2954,11 @@ bool IsRoutableDirectLink(
 )
 {
 	if (OutputPin == nullptr || InputPin == nullptr) { return false; }
-	const bool bMergeInput = MergeInputs == EMergeInputs::Allow && Edge.bExecution && InputPin->LinkedTo.Num() > 1;
+	if (OutputPin->GetOwningNode()->IsAutomaticallyPlacedGhostNode() || InputPin->GetOwningNode()->IsAutomaticallyPlacedGhostNode())
+	{
+		return false;
+	}
+	const bool bMergeInput =MergeInputs == EMergeInputs::Allow && Edge.bExecution && InputPin->LinkedTo.Num() > 1;
 	return (InputPin->LinkedTo.Num() == 1 || bMergeInput) && HasExactMutualLink(*OutputPin, *InputPin);
 }
 

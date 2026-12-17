@@ -193,6 +193,7 @@ struct FLayoutSettings
 
 	bool bOrderSubsectionsByLifecycle{ false };
 	bool bAlignSubsectionBoundsToCell{ false };
+	bool bAnchorNodeOnCell{ false };
 	bool bStackInputsBelowReader{ false };
 	int32 BranchPathGapCells{ 0 };
 	bool bBranchSlicesClearOverlapOnly{ false };

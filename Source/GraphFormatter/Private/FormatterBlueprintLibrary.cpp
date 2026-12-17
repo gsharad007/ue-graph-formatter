@@ -175,6 +175,11 @@ void UGraphLayoutLibrary::Connect(UFormatterPin* From, UFormatterPin* To)
 	FFormatterPin* FromPin = FindLivePin(From);
 	FFormatterPin* ToPin = FindLivePin(To);
 	if (FromPin == nullptr || ToPin == nullptr) { return; }
+	if (FromPin->Direction == EFormatterPinDirection::In || ToPin->Direction == EFormatterPinDirection::Out)
+	{
+		UE_LOG(LogGraphFormatter, Warning, TEXT("Connect: the edge must run from an output pin to an input pin."));
+		return;
+	}
 	const UFormatterNode* FromNode = Cast<UFormatterNode>(From->GetOuter());
 	const UFormatterNode* ToNode = Cast<UFormatterNode>(To->GetOuter());
 	if (FromNode->GetOuter() != ToNode->GetOuter())

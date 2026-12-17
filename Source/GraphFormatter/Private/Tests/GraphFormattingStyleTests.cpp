@@ -35,7 +35,7 @@ bool FGraphFormattingProjectStyleTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("subsections shift right of data they read"), Style.bEventGroupDataFlowShiftsRight);
 	TestTrue(TEXT("project style requires an in-memory fixed point"), Style.bRequireStableResult);
 	TestTrue(TEXT("subsections follow lifecycle order"), Style.bLifecycleEventGroupOrder);
-	TestTrue(TEXT("subsection bounds start on the major grid"), Style.bAlignEventGroupBounds);
+	TestTrue(TEXT("the event node starts on the major grid"), Style.AlignEventGroupBounds == EGraphEventGroupAlignment::EventNode);
 	TestTrue(TEXT("a whole-graph format starts at the origin"), Style.bStartAtGraphOrigin);
 	TestTrue(TEXT("inputs stack from the consumer top"), Style.bStackInputsBelowReader);
 	TestEqual(TEXT("branch slices are two cells apart"), Style.BranchPathGapCells, 2);

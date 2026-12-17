@@ -378,7 +378,7 @@ void FGraphFormattingStyleDiscoverySpec::Define()
 				   TestEqual(TEXT("subsection minimum gap"), Style.EventGroupMinGapCells, 2);
 				   TestTrue(TEXT("bound events before their binder"), Style.bBoundEventsBeforeBinder);
 				   TestTrue(TEXT("lifecycle order"), Style.bLifecycleEventGroupOrder);
-				   TestTrue(TEXT("aligned bounds"), Style.bAlignEventGroupBounds);
+				   TestTrue(TEXT("aligned bounds"), Style.AlignEventGroupBounds == EGraphEventGroupAlignment::GroupTop);
 				   TestTrue(TEXT("graph origin"), Style.bStartAtGraphOrigin);
 				   TestTrue(TEXT("stacked inputs"), Style.bStackInputsBelowReader);
 				   TestEqual(TEXT("branch slices"), Style.BranchPathGapCells, 4);
